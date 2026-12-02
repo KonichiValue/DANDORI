@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/core/handoff_hook.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
