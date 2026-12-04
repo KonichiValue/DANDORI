@@ -653,7 +653,7 @@ html, body {
   // Boot the MCP Apps lifecycle handshake, then load the live board if tool-result hasn't arrived yet.
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "DANDORI Desk", version: "1.3.6" },
+    appInfo: { name: "DANDORI Desk", version: "1.3.7" },
     appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] }
   }).then(function (initRes) {
     if (initRes && initRes.hostContext) applyHostContext(initRes.hostContext);
