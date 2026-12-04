@@ -507,7 +507,7 @@ def model_id(family: str, version: str = "") -> str:
 
 # ---------------------------------------------------------------- prompts
 
-PRIVATE_KEYS = ("ask", "refresh", "prep", "post", "models", "_readme")
+PRIVATE_KEYS = ("ask", "refresh", "delta", "prep", "post", "models", "_readme")
 
 
 def context() -> str:

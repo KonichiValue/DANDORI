@@ -1122,6 +1122,14 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                 assignee = _task_assignee(r).strip()
                 mine = assignee.lower() in aliases
                 bt = tickets_by_gid.get(gid)
+                is_closed_board = (
+                    bt is not None
+                    and bool((bt.get("asana") or {}).get("completed"))
+                    and bool(r.get("completed"))
+                    and not any(B.is_open(i) for i in bt.get("items") or [])
+                )
+                if is_closed_board:
+                    continue
                 is_active_board = bt is not None and (
                     not (bt.get("asana") or {}).get("completed")
                     or any(B.is_open(i) for i in bt.get("items") or [])
@@ -1251,22 +1259,18 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                     continue
                 if tag == "slack_from_lead":
                     low_text = h["text"].lower()
+                    me_slack_id = str(settings.section("owner").get("slack_user_id") or "").strip().lower()
                     wakes_thread = (
                         bool(h["thread_ts"])
                         and (h["channel_id"], h["thread_ts"]) in meta["all_board_threads"]
                     )
                     mentions_board = any(n in low_text for n in board_needles if len(n) >= 2)
-                    in_work_chan = h["channel_id"] == prio_chan or any(
-                        h["channel_id"] == ch_id for ch_id, _ in meta["all_board_threads"]
+                    in_prio_chan = bool(prio_chan and h["channel_id"] == prio_chan)
+                    mentions_owner = (
+                        (me_slack_id and f"<@{me_slack_id}" in low_text)
+                        or (owner_first and len(owner_first) >= 3 and bool(re.search(rf"\b{re.escape(owner_first)}\b", low_text)))
                     )
-                    mentions_work = (
-                        "asana.com" in low_text
-                        or "cdl" in low_text
-                        or (owner_first and len(owner_first) >= 3 and owner_first in low_text)
-                        or (client_short and len(client_short) >= 2 and client_short in low_text)
-                        or (workstream_kw and len(workstream_kw) >= 3 and workstream_kw in low_text)
-                    )
-                    if not (in_work_chan or wakes_thread or mentions_board or mentions_work):
+                    if not (in_prio_chan or wakes_thread or mentions_board or mentions_owner):
                         swept_slack.add(h["key"])
                         continue
                 elif tag.startswith(("slack_chan:", "slack_hint:")):
@@ -1491,8 +1495,13 @@ def _log_run(outcome: str, took: float, stats: dict) -> None:
 def check(
     timeout: int = 180,
     on_proc: Callable[[subprocess.Popen | None], None] | None = None,
+    always_write_delta: bool = False,
 ) -> dict:
-    """Run Stage 1 scout now. Writes `scout-seen.json` (quiet) or `tmp/delta.json` (changed)."""
+    """Run Stage 1 scout now. Writes `scout-seen.json` (quiet) or `tmp/delta.json` (changed).
+
+    When `always_write_delta` is true (used by scout-backed Full Refresh), `tmp/delta.json`
+    is written even on a quiet pass so Stage 2 receives the verified-clean watermarks and
+    checked thread URLs without repeating ~60 read-only MCP polling calls."""
     import agent  # noqa: E402
 
     if not B.BOARD.exists():
@@ -1662,10 +1671,17 @@ def check(
         if not analysis["changed"]:
             seen["verified_clean_at"] = started_iso
             save_seen(seen)
-            DELTA.unlink(missing_ok=True)
+            if always_write_delta:
+                DELTA.parent.mkdir(parents=True, exist_ok=True)
+                tmp_d = DELTA.with_suffix(".tmp")
+                tmp_d.write_text(json.dumps(analysis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                tmp_d.replace(DELTA)
+            else:
+                DELTA.unlink(missing_ok=True)
             _log_run("quiet", took, stats)
             return {
                 "changed": False,
+                "delta_path": str(DELTA) if always_write_delta else "",
                 "checked_at": analysis["checked_at"],
                 "took_secs": took,
                 "calls": stats["calls"],
@@ -1731,6 +1747,19 @@ def check(
         }
     finally:
         LOCK.unlink(missing_ok=True)
+
+
+def record_self_asana_mod(mods: dict[str, str]) -> None:
+    """Record exact `modified_at` values from DANDORI's own Asana Status writes so the
+    next Stage 1 scout does not wake Stage 2 for a status change we just pushed."""
+    clean = {str(g): str(m) for g, m in (mods or {}).items() if g and m}
+    if not clean:
+        return
+    seen = load_seen()
+    swept_mod = dict(seen.get("swept_asana_mod") or {})
+    swept_mod.update(clean)
+    seen["swept_asana_mod"] = swept_mod
+    save_seen(seen)
 
 
 def record_full_refresh(when_iso: str = "") -> None:

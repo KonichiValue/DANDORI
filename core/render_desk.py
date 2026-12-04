@@ -108,14 +108,23 @@ def track_row(
     # today. Either reads red, so the time-critical row stands out of the list.
     hot = not st["closed"] and (due_kind == "now" or "today" in (due or "").lower())
     classes = " ".join(c for c in ("tr", group, "tr-hot" if hot else "") if c)
+    target_anchor = refs.get(ref, "")
+    note_html = f'<span class="tr-note">{sub}</span>' if sub else ""
+    title_inner = f'{esc(item.get("title"))}{note_html}'
+    if target_anchor:
+        title_html = (
+            f'<a class="tr-title" href="#{esc(target_anchor)}"'
+            f' data-job-link="{esc(item.get("id", ""))}">{title_inner}</a>'
+        )
+    else:
+        title_html = f'<span class="tr-title">{title_inner}</span>'
     return f"""
       <li class="{classes}" data-job="{esc(item.get("id", ""))}">
         <span class="tr-rank" title="Job {esc(item.get("id", "-"))}. It keeps this
         number until it closes, so &ldquo;done {esc(item.get("id", "-"))}&rdquo; in
         a chat is enough.">{esc(item.get("id", "-"))}</span>
         <span class="tr-tag">{esc(ref)}</span>
-        <a class="tr-title" href="#{esc(refs.get(ref, anchor(ref)))}">{esc(item.get("title"))}
-          {f'<span class="tr-note">{sub}</span>' if sub else ""}</a>
+        {title_html}
         <span class="when {due_kind}">{esc(due)}</span>
         {status_button(item, st, tone="grey" if queued_behind and not st["closed"] else "")}
         <span class="tr-min">{f"{esc(mins)} min" if mins and not st["closed"] else ""}</span>
@@ -1302,10 +1311,10 @@ def ticket_group(t: dict) -> str:
     has done their part and Asana still has it open, which is worth keeping in sight
     but not worth reading every morning. "closed" is finished on both sides.
     """
-    if (t.get("asana") or {}).get("completed") or t.get("closed"):
-        return "closed"
     if any(not state_of(i)["closed"] for i in t.get("items", [])):
         return "live"
+    if (t.get("asana") or {}).get("completed") or t.get("closed"):
+        return "closed"
     return "clear"
 
 
@@ -1339,7 +1348,6 @@ def render(data: dict) -> str:
         )
 
     tickets = sorted(data.get("tickets", []), key=ticket_order)
-    refs = {t.get("ref", ""): anchor(t.get("ref", "")) for t in tickets}
     # "Raise at the onsite" and "Raise at standup" are different instructions,
     # so the pill says which room it means.
     raise_label = f'Raise at {next_live(data).get("name", "standup").lower()}'
@@ -1348,6 +1356,12 @@ def render(data: dict) -> str:
     groups: dict[str, list[dict]] = {"live": [], "clear": [], "closed": []}
     for t in tickets:
         groups[ticket_group(t)].append(t)
+    # Only tickets rendered into the DOM get a `#t-...` anchor in `refs`, so
+    # closed/archived tickets never produce dead links in To do, week chips, or prioritization.
+    refs = {
+        t.get("ref", ""): anchor(t.get("ref", ""))
+        for t in groups["live"] + groups["clear"]
+    }
 
     def cards_for(rows: list[dict]) -> str:
         return "".join(

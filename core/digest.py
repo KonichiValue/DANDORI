@@ -44,7 +44,7 @@ import targets
 WRAP = 160
 ROOT = Path(__file__).resolve().parent
 BUDGET = 27_000
-SCALES = (1.0, 0.8, 0.65, 0.5, 0.35, 0.25, 0.2)
+SCALES = (1.0, 0.8, 0.65, 0.5, 0.35, 0.25, 0.2, 0.15)
 _scale = 1.0
 _lines: list[str] = []
 
@@ -398,9 +398,16 @@ def _slack_plan(b: dict, checked: str) -> None:
                  + f"  ({t.get('ref')}, last {last_str or '?'})")
     # A thread quiet for a month is not read whole, but its channel is searched,
     # so a reply that wakes it is still found.
-    for channel in sorted(old):
-        _out(f"     search in:<#{channel}> after:{after}  = wakes any thread here quiet over {SLACK_LIVE_DAYS} days")
+    if _scale <= 0.25 and old:
+        _out(
+            f"     search (after:{after}, wake threads quiet >{SLACK_LIVE_DAYS}d): "
+            + ", ".join(f"in:<#{ch}>" for ch in sorted(old))
+        )
+    else:
+        for channel in sorted(old):
+            _out(f"     search in:<#{channel}> after:{after}  = wakes any thread here quiet over {SLACK_LIVE_DAYS} days")
     seen_hints: set[str] = set()
+    hint_qs: list[str] = []
     for raw_ch in settings.section("slack").get("channel_hints") or []:
         clean_ch = re.sub(r"^#+", "", str(raw_ch or "").strip())
         if not clean_ch or clean_ch.lower() in seen_hints:
@@ -409,11 +416,15 @@ def _slack_plan(b: dict, checked: str) -> None:
             if clean_ch in old:
                 continue
             seen_hints.add(clean_ch.lower())
-            q_in = f"in:<#{clean_ch}>"
+            hint_qs.append(f"in:<#{clean_ch}>")
         else:
             seen_hints.add(clean_ch.lower())
-            q_in = f"in:#{clean_ch}"
-        _out(f"     search {q_in} after:{after}  = unlinked client/ops channel mention check")
+            hint_qs.append(f"in:#{clean_ch}")
+    if _scale <= 0.25 and hint_qs:
+        _out(f"     search (after:{after}, unlinked client/ops channels): " + ", ".join(hint_qs))
+    else:
+        for q_in in hint_qs:
+            _out(f"     search {q_in} after:{after}  = unlinked client/ops channel mention check")
     for cid, c_refs in sorted(targets.active_canvases(b).items()):
         _out(
             f"     read_canvas canvas_id={cid}  = check open canvas for {', '.join(c_refs)}"
@@ -767,6 +778,8 @@ def main() -> int:
                     help="print these tickets whole, as JSON, without their items")
     ap.add_argument("--delta", nargs="?", const="auto", metavar="PATH",
                     help="compact delta view from scout.py's delta.json (expands only moved/audit tickets)")
+    ap.add_argument("--scouted", nargs="?", const="auto", metavar="PATH",
+                    help="full-hygiene view backed by scout.py's delta.json (omits SWEEP PLAN, expands all open tickets)")
     args = ap.parse_args()
     full = args.full or args.everything
 
@@ -777,8 +790,9 @@ def main() -> int:
         print("\n".join(_lines))
         return code
     delta_data: dict | None = None
-    if args.delta:
-        dpath = settings.TMP_DIR / "delta.json" if args.delta == "auto" else Path(args.delta)
+    delta_arg = args.scouted or args.delta
+    if delta_arg:
+        dpath = settings.TMP_DIR / "delta.json" if delta_arg == "auto" else Path(delta_arg)
         if not dpath.exists() and (settings.TMP_DIR / dpath.name).exists():
             dpath = settings.TMP_DIR / dpath.name
         if dpath.exists():
@@ -789,7 +803,7 @@ def main() -> int:
     # --full is meant to be long; only the default print is held to the budget.
     for _scale in SCALES if not full else (1.0,):
         _lines.clear()
-        code = _board(b, args, full, delta_data)
+        code = _board(b, args, full, delta_data, expand_all=bool(args.scouted))
         if sum(len(x.encode("utf-8")) + 1 for x in _lines) <= BUDGET:
             break
     print("\n".join(_lines))
@@ -809,7 +823,7 @@ def _brief_and_rollups(b: dict, full: bool) -> None:
             if isinstance(ln, dict):
                 items_str = f" items={ln.get('items')}" if ln.get("items") else ""
                 ref_str = f" ref={ln.get('ref')}" if ln.get("ref") else ""
-                _out(f"  [{ln.get('kind', '?')}]{ref_str}{items_str} {_clip(ln.get('what'), 240, True)}")
+                _out(f"  [{ln.get('kind', '?')}]{ref_str}{items_str} {_clip(ln.get('what'), 240, full)}")
         _out()
 
     script = b.get("script") or {}
@@ -860,7 +874,10 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
 
     _out("DELTA FINDINGS  (pre-fetched by scout.py across all Asana & Slack sources)")
     _out("  Do NOT re-run the Asana census, Slack thread reads, or Slack searches already shown below.")
-    _out("  Only call get_task_stories / get_task / drive_read_file for the items listed under TO FETCH.")
+    if not delta.get("changed"):
+        _out(f"  Zero external changes detected at {delta.get('checked_at', '?')}. No Asana/Slack reads needed; focus on board hygiene, audit items, and stale prose.")
+    else:
+        _out("  Only call get_task_stories / get_task / drive_read_file for the items listed under TO FETCH.")
 
     story_gids: list[str] = []
     full_task_gids: list[str] = []
@@ -1112,7 +1129,13 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
     return expand
 
 
-def _board(b: dict, args: argparse.Namespace, full: bool, delta: dict | None = None) -> int:
+def _board(
+    b: dict,
+    args: argparse.Namespace,
+    full: bool,
+    delta: dict | None = None,
+    expand_all: bool = False,
+) -> int:
     all_items = B.items(b)
     open_items = [(t, i) for t, i in all_items if B.is_open(i)]
     by_state: dict[str, int] = {}
@@ -1190,9 +1213,9 @@ def _board(b: dict, args: argparse.Namespace, full: bool, delta: dict | None = N
         for n in news:
             _out(f"  - {n.get('on', '?')} {n.get('topic', '')}"
                  + (f"  [{n['source_url']}]" if n.get("source_url") else ""))
-            _out(f"    {_clip(n.get('what'), 360, True)}")
+            _out(f"    {_clip(n.get('what'), 360, full)}")
             if n.get("why"):
-                _out(f"    reaches you: {_clip(n['why'], 240, True)}")
+                _out(f"    reaches you: {_clip(n['why'], 240, full)}")
         _out()
 
         for key in ("meeting_note", "migration_note"):
@@ -1281,7 +1304,7 @@ def _board(b: dict, args: argparse.Namespace, full: bool, delta: dict | None = N
                     f" eng={pb.get('engineer') or '-'}"
                     + (" push=false" if pb.get("push") is False else "")
                 )
-                if full or delta is None or prio_delta:
+                if full or prio_delta or (delta is None and _scale > 0.2) or (expand_all and _scale > 0.35):
                     why_lbl = f"hold_why: {_clip(pb.get('hold_why'), 140, full)}" if pb.get("push") is False else f"why: {_clip(pb.get('why'), 140, full)}"
                     _out(f"    name: {_clip(pb.get('name'), 110, full)} | {why_lbl}")
                 if full and pb.get("url"):
@@ -1319,7 +1342,7 @@ def _board(b: dict, args: argparse.Namespace, full: bool, delta: dict | None = N
             status = asana.get("status", "?")
             quiet.append(f"{ref} {t.get('id', '?')} ({status})")
             continue
-        if delta is not None and ref not in delta_refs and not args.everything:
+        if delta is not None and not expand_all and ref not in delta_refs and not args.everything:
             item_bits = ", ".join(
                 f"#{i.get('id')} {i.get('state', 'todo')}({i.get('urgency', '-')}"
                 + (f", due {i['due_by']}" if i.get("due_by") else "")
@@ -1332,8 +1355,9 @@ def _board(b: dict, args: argparse.Namespace, full: bool, delta: dict | None = N
                 + (item_bits or "no open items")
             )
             continue
+        show_full_ticket = full or (delta is not None and not expand_all)
         if not args.items_only:
-            _ticket_head(t, full or (delta is not None), args.everything)
+            _ticket_head(t, show_full_ticket, args.everything)
             if prep_sync_on and not full and isinstance(t.get("prep"), dict) and t["prep"]:
                 _prep_summary(t["prep"])
         else:
@@ -1342,7 +1366,7 @@ def _board(b: dict, args: argparse.Namespace, full: bool, delta: dict | None = N
         closed = len(t.get("items", [])) - len(rows)
         _out(f"    items ({len(rows)} shown{'' if args.everything else f', {closed} closed hidden'}):")
         for i in rows:
-            _item_line(i, full or (delta is not None))
+            _item_line(i, show_full_ticket)
         _out()
 
     if unchanged_open:

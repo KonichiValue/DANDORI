@@ -458,6 +458,7 @@ def render(
         rows = "".join(
             f"""<a class="wd-job {esc(r["tone"])}{" guess" if r["guess"] else ""}"
                data-week-job="{esc(r["id"])}"
+               data-job-link="{esc(r["id"])}"
                href="#{esc(refs.get(r["ref"], ""))}"
                title="{esc(r["title"])}{esc(
                    " (your part is done; this is the day to chase if they stay quiet)"

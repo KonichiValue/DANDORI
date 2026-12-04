@@ -201,7 +201,10 @@ def check_closed_tickets(b: dict, rep: Report) -> None:
         asana = ticket.get("asana") or {}
         if not asana.get("completed"):
             continue
-        live = [i for i in ticket.get("items", []) if B.is_open(i)]
+        live = [
+            i for i in ticket.get("items", [])
+            if B.is_open(i) and not i.get("keep_after_close")
+        ]
         if live:
             nums = ", ".join(str(i.get("id")) for i in live)
             rep.add(
@@ -651,6 +654,97 @@ def check_prioritization(b: dict, rep: Report) -> None:
             )
 
 
+def check_stale_prose(b: dict, rep: Report) -> None:
+    """Catch stale prose in `where_it_stands` and `internal_ticket.build` deterministically.
+
+    Catches four common staleness patterns that survived past sweeps:
+    1. Present/future reference to a closed item ("Item 141 posts ...").
+    2. "Ready to post draft K" when draft K is no longer pending on an open item.
+    3. Relative day words ("today", "tomorrow", "tonight", "this morning") on a
+       ticket whose newest event is from an earlier day.
+    4. Completed Asana ticket whose `internal_ticket.build.stage` is still "released"
+       and waiting on client verification.
+    """
+    today = date.today()
+    items_by_id: dict[str, dict] = {}
+    for _, item in B.items(b):
+        items_by_id[str(item.get("id"))] = item
+
+    active_item_re = re.compile(
+        r"\bitem\s+#?(\d+)\s+(?:posts|sends|asks|checks|chases|confirms|follows|raises|updates|drafts|will\b|is\b|to\b)",
+        re.IGNORECASE,
+    )
+    ready_draft_re = re.compile(r"\bready\s+to\s+(?:post|send)\b(?:\s+draft\s+#?(\d+))?", re.IGNORECASE)
+    rel_day_re = re.compile(r"\b(today(?:'s)?|tomorrow(?:'s)?|tonight|this\s+morning)\b", re.IGNORECASE)
+
+    for t in b.get("tickets", []):
+        ref = t.get("ref", "?")
+        asana = t.get("asana") or {}
+        completed = bool(asana.get("completed")) or bool(t.get("closed"))
+        open_items = [i for i in (t.get("items") or []) if B.is_open(i)]
+        build = (t.get("internal_ticket") or {}).get("build")
+        build = build if isinstance(build, dict) else {}
+
+        newest_event = max(
+            (as_date(e.get("on")) for e in (t.get("events") or []) if as_date(e.get("on"))),
+            default=None,
+        )
+
+        if completed and str(build.get("stage") or "").strip().lower() == "released":
+            recent = bool(open_items) or (newest_event is not None and (today - newest_event).days <= 14)
+            wait = str(build.get("waiting_on") or "").strip()
+            if recent and wait:
+                rep.add(
+                    "Stale ticket or build prose",
+                    f"  {ref}: Asana ticket is completed, but internal_ticket.build.stage is still "
+                    f"'released' (waiting_on={wait[:70]!r}). Update build.stage (e.g. 'verified') "
+                    f"and clear or update waiting_on.",
+                )
+
+        if completed and not open_items:
+            continue
+
+        pending_draft_nums: set[str] = set()
+        for oi in open_items:
+            for d in B.drafts(oi):
+                if not d.get("sent"):
+                    pending_draft_nums.add(str(d.get("n") or ""))
+
+        fields = [
+            ("where_it_stands", str(t.get("where_it_stands") or "")),
+            ("internal_ticket.build.waiting_on", str(build.get("waiting_on") or "")),
+        ]
+        for fname, text in fields:
+            if not text:
+                continue
+            for m in active_item_re.finditer(text):
+                nid = m.group(1)
+                target = items_by_id.get(nid)
+                if target and not B.is_open(target):
+                    rep.add(
+                        "Stale ticket or build prose",
+                        f"  {ref} ({fname}): mentions closed item #{nid} in active tense "
+                        f"({m.group(0)!r}); rewrite to reflect current status.",
+                    )
+            for m in ready_draft_re.finditer(text):
+                dnum = m.group(1)
+                if (dnum and dnum not in pending_draft_nums) or (not dnum and not pending_draft_nums):
+                    rep.add(
+                        "Stale ticket or build prose",
+                        f"  {ref} ({fname}): says {m.group(0)!r}, but no matching pending draft "
+                        f"exists on this ticket; update prose to what happened.",
+                    )
+            if newest_event and newest_event < today:
+                m_rel = rel_day_re.search(text)
+                if m_rel:
+                    rep.add(
+                        "Stale ticket or build prose",
+                        f"  {ref} ({fname}): uses relative day word {m_rel.group(0)!r}, "
+                        f"but newest event is {newest_event.isoformat()}; replace with an "
+                        f"explicit date or current state.",
+                    )
+
+
 CHECKS = (
     check_dates,
     check_freshness,
@@ -668,6 +762,7 @@ CHECKS = (
     check_prepared_size,
     check_sessions,
     check_prioritization,
+    check_stale_prose,
 )
 
 

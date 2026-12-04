@@ -332,6 +332,21 @@ def pages_render() -> list[str]:
             m_dup = dup_gloss_re.search(text)
             if m_dup:
                 bad.append(f"{name} contains repeated parenthetical gloss {m_dup.group(0)!r}")
+            if name == "output/desk.html":
+                linked_jobs = set(re.findall(r'data-job-link="(\d+)"', text))
+                rendered_jobs = set(re.findall(r'data-job="(\d+)"', text))
+                for missing_id in sorted(linked_jobs - rendered_jobs, key=int):
+                    bad.append(
+                        f"output/desk.html links to job {missing_id} (data-job-link) "
+                        f"but no [data-job=\"{missing_id}\"] card exists in the DOM"
+                    )
+                linked_tickets = set(re.findall(r'href="#(t-[0-9a-f]+)"', text))
+                rendered_tickets = set(re.findall(r'id="(t-[0-9a-f]+)"', text))
+                for missing_t in sorted(linked_tickets - rendered_tickets):
+                    bad.append(
+                        f"output/desk.html links to #{missing_t} but no ticket card with "
+                        f"id=\"{missing_t}\" exists in the DOM"
+                    )
         except Exception as exc:
             bad.append(f"{name} threw {type(exc).__name__}: {exc}")
     # The setup page is the first thing a new owner sees, and it draws from

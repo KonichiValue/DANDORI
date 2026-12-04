@@ -1685,6 +1685,23 @@ DELTA_PROMPT_TAIL = (
     "run `./core/check.py`, fix anything it flags, and report concisely what moved.\n"
 )
 
+REFRESH_SCOUTED_TAIL = (
+    "\n\n---\n\n"
+    "## Scouted full refresh (Stage 1 scout already finished)\n\n"
+    "Stage 1 (`./core/scout.py`) has just checked the Asana census, Asana gate, CE builds, "
+    "every live Slack thread, your sends and mentions, active canvases, client email, and "
+    "meeting notes, and saved the result to `{delta_rel}` ({summary}).\n"
+    "1. Turn 1: Run `./core/digest.py --scouted` once (never plain `./core/digest.py` or `--full`). "
+    "It shows `DELTA FINDINGS` plus EVERY open ticket expanded for full board hygiene.\n"
+    "2. Turn 2: Fetch ONLY what `TO FETCH IN ONE PARALLEL TURN` lists (plus any unread meeting "
+    "notes listed in `DELTA FINDINGS`). Do NOT re-run the Asana census, gate, Slack thread reads, "
+    "or Slack searches already checked by Stage 1.\n"
+    "3. Perform full board-wide hygiene across all open tickets (fix every `OUT OF DATE` audit "
+    "finding, clean stale `where_it_stands` / `build.waiting_on` prose, retire resolved `news`, "
+    "sync milestone phases/tickets, write today's `brief` if missing), write `tmp/patch.json` "
+    "with `\"swept\": true`, apply with `./core/apply.py tmp/patch.json`, and run `./core/check.py`.\n"
+)
+
 # A prep pressed this soon after a sweep, or after a scout found nothing, does
 # not sweep again. The background scout runs every `auto_sweep_mins()`, so half
 # an hour is a board that something has verified current within two scouts.
@@ -1779,6 +1796,28 @@ def prep_plan(say: Callable[[str], None]) -> str:
                 "and found nothing new since the last sweep.")
     return PREP_DELTA_TAIL.format(summary=str(got.get("summary") or "changes"),
                                   delta_rel=settings.client_rel(scout.DELTA))
+
+
+def refresh_plan(say: Callable[[str], None]) -> str:
+    """Run Stage 1 Haiku scout before Full Refresh so Stage 2 never repeats ~60 polling calls.
+
+    Always writes `tmp/delta.json` (even when zero external changes moved) so Stage 2 runs
+    `./core/digest.py --scouted` and still performs full board-wide hygiene across every open
+    ticket. Returns `""` on scout failure so Full Refresh gracefully falls back to a classic sweep.
+    """
+    b = board.load()
+    since = str(b.get("checked_at") or "")[11:16] or "the last sweep"
+    say(f"Scouting Asana and Slack since {since}")
+    try:
+        got = scout.check(on_proc=_set_scout_proc, always_write_delta=True)
+    except Exception as exc:  # noqa: BLE001
+        got = {"error": str(exc)}
+    finally:
+        _set_scout_proc(None)
+    if got.get("error"):
+        return ""
+    summary = str(got.get("summary") or "zero external changes") if got.get("changed") else "zero external changes"
+    return REFRESH_SCOUTED_TAIL.format(summary=summary, delta_rel=settings.client_rel(scout.DELTA))
 
 
 ASK_TIMEOUT_SECS = 420
@@ -3221,6 +3260,11 @@ def run_agent(kind: str, background: bool = False) -> None:
     prep_tail = ""
     if kind == "prep":
         prep_tail = prep_plan(lambda m: set_job("running", m, background=background))
+        set_job("running", running_note, background=background)
+        with job_lock:
+            job["job"] = kind
+    elif kind == "refresh":
+        prep_tail = refresh_plan(lambda m: set_job("running", m, background=background))
         set_job("running", running_note, background=background)
         with job_lock:
             job["job"] = kind

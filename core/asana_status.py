@@ -73,10 +73,11 @@ def desired_owned_status(ticket: dict) -> str:
     return should
 
 
-def succeeded_gids(stream: str, wanted_gids: list[str]) -> tuple[set[str], str]:
-    """Return the subset of `wanted_gids` that Asana confirmed updated."""
+def succeeded_gids(stream: str, wanted_gids: list[str]) -> tuple[set[str], str, dict[str, str]]:
+    """Return `(landed_gids, tail_text, gid_to_modified_at)` from Asana's response."""
     said = ""
     landed: set[str] = set()
+    mods: dict[str, str] = {}
     for line in stream.splitlines():
         try:
             row = json.loads(line)
@@ -106,11 +107,18 @@ def succeeded_gids(stream: str, wanted_gids: list[str]) -> tuple[set[str], str]:
                 for gid in wanted_gids:
                     if gid in ok_blob and gid not in fail_blob:
                         landed.add(gid)
-    return landed, said
+                for entry in ok:
+                    if isinstance(entry, dict):
+                        egid = str(entry.get("gid") or "")
+                        emod = str(entry.get("modified_at") or "")
+                        if egid in landed and emod:
+                            mods[egid] = emod
+    return landed, said, mods
 
 
 def _run_update_tasks(tasks_payload: list[dict], wanted_gids: list[str], timeout: int = 120) -> tuple[set[str], str]:
     import agent  # noqa: E402  (stdlib-only repo; agent.py sits beside this)
+    import scout  # noqa: E402
 
     kind = agent.pick("claude")
     if kind is None or kind.name != "claude":
@@ -142,10 +150,12 @@ def _run_update_tasks(tasks_payload: list[dict], wanted_gids: list[str], timeout
                              cwd="/tmp", env=kind.env(), timeout=timeout)
     except subprocess.TimeoutExpired:
         return set(), f"Asana did not answer in {timeout}s"
-    landed, said = succeeded_gids(ran.stdout, wanted_gids)
+    landed, said, mods = succeeded_gids(ran.stdout, wanted_gids)
     if not landed:
         tail = said or (ran.stderr or ran.stdout)[-300:].strip()
         return set(), "Asana did not take it" + (f": {tail}" if tail else "")
+    if mods:
+        scout.record_self_asana_mod(mods)
     return landed, ""
 
 

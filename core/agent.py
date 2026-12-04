@@ -234,11 +234,6 @@ NEVER = (
     "Bash(ktdb:*)", "Bash(uvx:*)", "Bash(uv:*)",
 ) + ((f"mcp__{DB}__analyze*", f"mcp__{DB}__get_top*", f"mcp__{DB}__explain*") if DB else ())
 
-# An ask reads one ticket's threads and sometimes the replica. It has never once
-# opened the calendar, Drive or Notion, and those two servers are 94k tokens of
-# a context the question is a few thousand of.
-ASK_NEVER = ("mcp__google__*", "mcp__notion__*")
-
 # The detours the 7 Oct sessions took, made impossible rather than discouraged.
 # A sweep that reads state/board.json whole is 300KB of context it re-reads on
 # every turn after; one that writes it skips the lock and the merge; `git` and
@@ -335,12 +330,8 @@ class Claude(Kind):
         # had none, and `./tick.py` never ran.
         for tool in (*(f"mcp__{s}__*" for s in _mcp_allow()), *BUILTIN_TOOLS):
             cmd += ["--allowedTools", tool]
-        if job in ("refresh", "delta", "prep", "post"):
+        if job in ("refresh", "delta", "prep", "post", "ask"):
             cmd += strict_mcp_flags(_mcp_allow(), check_db_session=True)
-        elif job == "ask":
-            db = settings.database_mcp()
-            ask_mcps = ("asana", "slack") + ((db,) if db else ()) + _configured_optional_mcps()
-            cmd += strict_mcp_flags(ask_mcps, check_db_session=True)
         cmd += self.profile(job)
         cmd += ["--settings", json.dumps(self.settings(job))]
         if model != "auto":
@@ -365,7 +356,7 @@ class Claude(Kind):
         flags = ["--tools", ",".join(given)]
         db = settings.database_mcp()
         db_never = (f"mcp__{db}__analyze*", f"mcp__{db}__get_top*", f"mcp__{db}__explain*") if db else ()
-        for tool in dict.fromkeys(NEVER + db_never + (ASK_NEVER if job == "ask" else ())):
+        for tool in dict.fromkeys(NEVER + db_never):
             flags += ["--disallowedTools", tool]
         if job in ("refresh", "delta", "prep", "post"):
             for tool in STRUCTURAL_NEVER + (PREP_NEVER if job == "prep" else ()):
@@ -859,13 +850,19 @@ def pick(prefer: str = "") -> Kind | None:
 def model_for(job: str) -> str:
     """Which model a job runs on.
 
-    Long-context sweeps use Sonnet 5.5; the shorter client-facing jobs use Opus
-    5.5. Any per-job or environment choice still wins.
+    Long-context sweeps and delta patches use Sonnet 5.5; the shorter
+    client-facing jobs use Opus 5.5. A dedicated `delta` section in config.json
+    wins for delta runs before falling back to `refresh`.
     """
     cfg_job = "refresh" if job == "delta" else job
     chosen = settings.env(f"{job.upper()}_MODEL") or settings.env(f"{cfg_job.upper()}_MODEL") or settings.env("MODEL")
     default = "sonnet" if cfg_job in ("refresh", "prep") else "opus"
-    return chosen or settings.section(cfg_job).get("model") or settings.model_id(default, "5-5")
+    return (
+        chosen
+        or settings.section(job).get("model")
+        or settings.section(cfg_job).get("model")
+        or settings.model_id(default, "5-5")
+    )
 
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -881,8 +878,14 @@ def effort_for(job: str) -> str:
     rather than passed, so a typo costs thinking time, not the run.
     """
     cfg_job = "refresh" if job == "delta" else job
-    value = (settings.env(f"{job.upper()}_EFFORT") or settings.env(f"{cfg_job.upper()}_EFFORT")
-             or settings.env("EFFORT") or settings.section(cfg_job).get("effort") or "")
+    value = (
+        settings.env(f"{job.upper()}_EFFORT")
+        or settings.env(f"{cfg_job.upper()}_EFFORT")
+        or settings.env("EFFORT")
+        or settings.section(job).get("effort")
+        or settings.section(cfg_job).get("effort")
+        or ""
+    )
     return value if value in EFFORTS else ""
 
 

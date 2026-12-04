@@ -622,6 +622,70 @@ def run_tests() -> list[str]:
                and len(b_rehome["tickets"][1]["items"]) == 1
                and b_rehome["tickets"][1]["items"][0]["id"] == 4)
 
+        # 12. Noise filters & UI invariants:
+        #     (a) completed ticket with zero open items ignored on Asana gate timestamp bump
+        #     (b) completed ticket WITH an open item renders as "live" so clicking it works
+        #     (c) unrelated slack_from_lead message mentioning "asana.com" or "billing" stays quiet
+        b_closed_open = sample_board()
+        b_closed_open["tickets"][0]["asana"]["completed"] = True
+        expect("completed ticket with open item still groups as live for DOM rendering",
+               RD.ticket_group(b_closed_open["tickets"][0]) == "live")
+
+        b_closed_empty = sample_board()
+        b_closed_empty["tickets"][0]["asana"]["completed"] = True
+        b_closed_empty["tickets"][0]["items"] = []
+        closed_gate = list(quiet_paired)
+        closed_gate[0] = (q_by_tag["census"], json.dumps([]))
+        closed_gate[1] = (
+            q_by_tag["gate"],
+            json.dumps([{
+                "gid": "1200000000000101",
+                "name": "Closed ticket timestamp bump",
+                "modified_at": "2026-11-11T09:50:00Z",
+                "assignee": {"name": "Alex Example"},
+                "completed": True,
+            }]),
+        )
+        res_closed_gate = scout.analyze_results(b_closed_empty, copy.deepcopy(seen), meta, closed_gate, now=now_afternoon)
+        expect("completed ticket with zero open items ignored on gate bump",
+               res_closed_gate["changed"] is False)
+
+        lead_noise = list(quiet_paired) + [
+            (
+                q_by_tag["slack_from_lead"],
+                json.dumps({
+                    "results": (
+                        "### Result 1 of 1\n"
+                        "Channel: #other-billing-channel (ID: C00000077)\n"
+                        "From: Lead Person (ID: U00000055)\n"
+                        "Time: 2026-11-11 09:49:00 JST\n"
+                        "Message_ts: 1794358140.000111\n"
+                        "Permalink: [link](https://kraken.enterprise.slack.com/archives/C00000077/p1794358140000111)\n"
+                        "Text:\nCheck this other CDL ticket https://app.asana.com/0/999/888 for billing\n---\n"
+                    )
+                }),
+            )
+        ]
+        res_lead_noise = scout.analyze_results(b, copy.deepcopy(seen), meta, lead_noise, now=now_afternoon)
+        expect("unrelated lead Slack post mentioning another asana.com link stays quiet",
+               res_lead_noise["changed"] is False)
+
+        import agent  # noqa: E402
+        with mock.patch.object(
+            settings,
+            "section",
+            side_effect=lambda k: (
+                {"model": "claude-low-carbon-apac-sonnet-5-5", "effort": "low"}
+                if k == "delta"
+                else {"model": "claude-low-carbon-apac-opus-5-5", "effort": "medium"}
+                if k == "refresh"
+                else {}
+            ),
+        ):
+            expect("agent.model_for('delta') honors delta section separately from refresh",
+                   agent.model_for("delta") == "claude-low-carbon-apac-sonnet-5-5"
+                   and agent.effort_for("delta") == "low")
+
     return failures
 
 

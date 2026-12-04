@@ -149,7 +149,7 @@ def ticket_row(row: dict, refs: dict[str, str], index_refs: set[str],
     title = row.get("title", "")
     label = (tags or {}).get(ref, ref)
     mine = ref in index_refs
-    if mine:
+    if mine and ref in refs:
         name = f'<a class="ms-tk-ref" href="#{esc(refs[ref])}">{esc(label)}</a>'
     elif row.get("asana_url"):
         name = f'<a class="ms-tk-ref" href="{esc_url(row["asana_url"])}" target="_blank" rel="noopener">{esc(label or title)}</a>'
