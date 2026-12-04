@@ -317,14 +317,70 @@ def _ticket_context(ticket: dict, board: dict | None = None) -> dict:
         "where_it_stands": ticket.get("where_it_stands"),
         "internal_ticket": ticket.get("internal_ticket"),
         "closes_when": ticket.get("closes_when"),
+        "threads": ticket.get("threads"),
         "terms": (ticket.get("terms") or [])[:8],
         "recent_events": (ticket.get("events") or [])[-10:],
         "prep": ticket.get("prep"),
         "items": items_ctx,
     }
     if board is not None:
+        out["board_checked_at"] = board.get("checked_at")
         out["board_links"] = _board_links(board)
     return out
+
+
+def _board_mtime() -> int:
+    try:
+        return B.BOARD.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _apply_tick(tick_spec: object, default_item_id: str | None = None) -> bool:
+    """Apply a structured `tick` status move from the AI via `core/tick.py`."""
+    if not isinstance(tick_spec, dict):
+        return False
+    raw_id = tick_spec.get("item_id")
+    item_id = str(raw_id if raw_id not in (None, "") else (default_item_id or "")).strip()
+    if not item_id or not item_id.isdigit():
+        return False
+    mode = str(tick_spec.get("mode") or "").strip().lower()
+    if mode not in ("done", "sent", "waiting", "mine", "dropped", "draft"):
+        return False
+    args = [sys.executable, str(CORE / "tick.py"), item_id]
+    who = str(tick_spec.get("who") or "").strip()
+    note = str(tick_spec.get("note") or "").strip()
+    if mode == "draft":
+        try:
+            dn = int(tick_spec.get("draft") or 1)
+        except (TypeError, ValueError):
+            dn = 1
+        args += ["--draft", str(max(1, dn))]
+        if who:
+            args += ["-w", who]
+        if note:
+            args += ["-n", note]
+    elif mode == "waiting":
+        if not who:
+            return False
+        args += ["-w", who]
+        if note:
+            args += ["-n", note]
+    elif mode == "mine":
+        args.append("--mine")
+        if note:
+            args += ["-n", note]
+    elif mode == "dropped":
+        args.append("--dropped")
+        if note:
+            args += ["-n", note]
+    elif mode in ("done", "sent"):
+        if note:
+            args += ["-n", note]
+    proc = subprocess.run(
+        args, cwd=str(settings.REPO), capture_output=True, text=True, check=False,
+    )
+    return proc.returncode == 0
 
 
 def _call_llm(
@@ -333,9 +389,16 @@ def _call_llm(
     model_id: str,
     images: list | None = None,
     extra_blocks: list[dict] | None = None,
+    allow_tools: bool = True,
 ) -> tuple[str, str]:
-    """Return `(raw_text, error)`. Uses direct HTTPS `/v1/messages` when possible,
-    with automatic fallback to `claude --print --strict-mcp-config --tools ""`."""
+    """Return `(raw_text, error)`.
+
+    When `allow_tools=True` (default), runs Claude Code with `job="ask"` so the
+    inline Ask AI has the exact same live MCP and repo tools as the refresher
+    (Asana, Slack, Google, Notion, DB, Miro, Bash/Read/Grep).
+    When `allow_tools=False` (JSON repair / house-style retry), uses direct
+    HTTPS `/v1/messages` with a toolless CLI fallback for speed.
+    """
     kind = agent.pick("claude")
     if kind is None:
         return "", "Claude Code is not configured on this Mac."
@@ -344,8 +407,45 @@ def _call_llm(
     if not api_key:
         return "", "Could not read your model key from 1Password. Unlock 1Password and try again."
 
-    base_url = _gateway_base_url()
     img_blocks = (_image_blocks(images or []) + (extra_blocks or []))[:4]
+    combined = f"{system_prompt}\n\n---\n\n{user_prompt}\n"
+
+    if allow_tools:
+        cmd = kind.command(model_id, effort=agent.effort_for("ask"), job="ask")
+        cmd += ["--output-format", "stream-json", "--verbose"]
+        if img_blocks:
+            cmd += ["--input-format", "stream-json"]
+            stdin = json.dumps({
+                "type": "user",
+                "message": {"role": "user", "content": [*img_blocks, {"type": "text", "text": combined}]},
+            }) + "\n"
+        else:
+            stdin = combined
+        tool_timeout = 240
+        try:
+            proc = subprocess.run(
+                cmd, input=stdin, text=True, capture_output=True,
+                cwd=str(settings.REPO), env=kind.env(), timeout=tool_timeout, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return "", f"The model timed out after {tool_timeout}s."
+        for line in reversed(proc.stdout.splitlines()):
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and ev.get("type") == "result":
+                if ev.get("is_error"):
+                    return "", f"Model call failed: {str(ev.get('result') or '')[-240:]}"
+                text = str(ev.get("result") or "").strip()
+                if text:
+                    return text, ""
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[-240:]
+            return "", f"Model call failed: {err}"
+        return "", "Model call returned no result."
+
+    base_url = _gateway_base_url()
     # A screenshot makes the model read and answer at length, often in
     # Japanese, which costs far more tokens and seconds than a text ask. The
     # old 4096-token / 55s budget cut such answers off mid-JSON, or timed the
@@ -403,7 +503,6 @@ def _call_llm(
             "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
         }),
     ]
-    combined = f"{system_prompt}\n\n---\n\n{user_prompt}\n"
     if img_blocks:
         # Plain --print takes text only, so a screenshot would silently be
         # dropped and the model would answer about an image it never saw.
@@ -453,7 +552,7 @@ def _ask_json(
     with no images, and the model returns the same content as valid JSON. The
     raw reply is kept in `logs/quick-edit-unparsed.log` so the next failure can
     be read rather than guessed at."""
-    raw, err = _call_llm(system_prompt, user_prompt, model_id, images=images, extra_blocks=extra_blocks)
+    raw, err = _call_llm(system_prompt, user_prompt, model_id, images=images, extra_blocks=extra_blocks, allow_tools=True)
     if err:
         return None, err
     parsed = _parse_json_obj(raw)
@@ -468,7 +567,7 @@ def _ask_json(
         f"Original request (for the schema):\n{user_prompt[-6000:]}\n\n"
         f"Broken reply:\n{raw[:20000]}"
     )
-    raw2, err2 = _call_llm(system_prompt, repair, model_id)
+    raw2, err2 = _call_llm(system_prompt, repair, model_id, allow_tools=False)
     parsed2 = _parse_json_obj(raw2) if not err2 else None
     if parsed2:
         return parsed2, ""
@@ -665,7 +764,8 @@ ANSWER_SCHEMA_FIELDS = (
     '  "bullets": ["When action==\'answer\': 2 to 4 short bullets (`**Label:** plain explanation`). Decode every Japanese/domain term, name who does what and on which screen/place, and call out plainly if the current draft/script has an error or ambiguity."],\n'
     '  "flow": [ { "who": "You · PROD Support Site", "step": "1. Short label", "detail": "Concrete action in plain words" } ],\n'
     '  "show_files": true,\n'
-    '  "suggested_prompt": "Optional: ONLY when action==\'answer\' AND you spot a flaw, ambiguity, or better phrasing in the current text, write a 1-sentence edit instruction the owner can apply in 1 click (otherwise empty string)"'
+    '  "suggested_prompt": "Optional: ONLY when action==\'answer\' AND you spot a flaw, ambiguity, or better phrasing in the current text, write a 1-sentence edit instruction the owner can apply in 1 click (otherwise empty string)",\n'
+    '  "tick": "Optional (omit or null when status did not change): if your live check or the owner\'s message shows a job\'s status moved (already posted, done, waiting on someone, back to owner, or dropped), set { \\"item_id\\": 126, \\"mode\\": \\"done\\" | \\"waiting\\" | \\"mine\\" | \\"dropped\\" | \\"draft\\", \\"who\\": \\"person when waiting\\", \\"note\\": \\"short reason\\", \\"draft\\": 1 }"'
 )
 
 
@@ -914,6 +1014,10 @@ def _run(body: dict) -> tuple[int, dict]:
 
     sys_prompt = (
         "You are DANDORI's senior inline assistant and surgical editor.\n"
+        "You have live read-only access to ALL the same tools as DANDORI's refresher: Asana (`mcp__asana__*`), Slack (`mcp__slack__*`), Google Drive/Gmail/Calendar/Sheets (`mcp__google__*`), Notion (`mcp__notion__*`), Miro (when configured), the read-only replica DB (when configured), and local repo/codebase files (`Read`, `Grep`, `Glob`, `Bash`).\n"
+        "- NEVER say you cannot see Asana, Slack, Drive, Notion, or the database after the last sweep: when the owner asks whether a comment was already posted, whether someone replied, or what the latest status is, CHECK THE LIVE SOURCE WITH YOUR TOOLS before answering.\n"
+        "- Never send external messages (Asana, Slack, Notion, email). You MAY update DANDORI's own board status.\n"
+        "- Status updates: if the owner tells you something, asks you to check something, or your live check shows a job's status has changed (for example: the draft was already posted in Asana or Slack, the task is finished, the ball moved to someone else, a reply arrived making it the owner's again, or the task is no longer needed), update the job's status right away. Either run `./core/tick.py` via `Bash` OR return the `tick` object in your JSON reply, and state clearly in your answer what you moved and why. Remember: posting a message that expects a reply moves the job to `waiting` (`-w <who>` or `--draft <k>`), while work where nothing comes back closes as `done`.\n"
         "Follow ALL house-style, domain, and confidentiality rules in the owner's profile below:\n"
         "- Never use em dashes (—) in any output.\n"
         "- Never include AI disclaimers such as '※AIを使って…' unless explicitly asked.\n"
@@ -925,9 +1029,9 @@ def _run(body: dict) -> tuple[int, dict]:
         "- When answering a question (`action == \"answer\"`), be pedagogical, concrete, and honest:\n"
         "  1. Active voice, <= 20 words per sentence, one idea per sentence, zero unexplained jargon.\n"
         "  2. Always name WHO acts (You, the client's owner, Kraken engineer) and WHERE (which screen, button, PDF box, or Slack canvas).\n"
-        "  3. Check the ticket's `events`, `prepared.findings`, and attached screenshots carefully: if a draft or script line has a factual flaw or confusing wording (for instance mixing up a PDF notice setting with a price/discount calculation), say so plainly and populate `suggested_prompt` so the owner can fix it in one click!\n"
+        "  3. Check the ticket's `events`, `prepared.findings`, attached screenshots, and live Asana/Slack/Drive/Notion/DB sources when needed: if a draft or script line has a factual flaw or confusing wording (for instance mixing up a PDF notice setting with a price/discount calculation), say so plainly and populate `suggested_prompt` so the owner can fix it in one click!\n"
         "  4. Include `flow` (2-4 visual steps) whenever explaining a process, timeline, or multi-step sequence, and set `show_files: true` whenever seeing the ticket's screenshots helps.\n"
-        "- Return ONLY valid JSON matching the requested schema, with no prose outside the JSON.\n\n"
+        "- After any tool calls, return ONLY valid JSON matching the requested schema, with no prose outside the JSON.\n\n"
         f"## Owner Profile\n{profile_txt[:15000]}"
     )
 
@@ -970,12 +1074,20 @@ def _run(body: dict) -> tuple[int, dict]:
         )
 
         ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
+        board_before = _board_mtime()
         parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
         if err:
             return 502, {"error": err}
 
+        if parsed.get("tick") and _board_mtime() == board_before:
+            _apply_tick(parsed.get("tick"), default_item_id=str(item_id))
+        board_changed = _board_mtime() != board_before
+
         if parsed.get("action") == "answer":
-            return 200, _format_answer_response(parsed, ticket)
+            resp = _format_answer_response(parsed, ticket)
+            if board_changed:
+                resp["reload"] = True
+            return 200, resp
 
         b_fresh = B.load()
         _, f_item = B.by_id(b_fresh, item_id)
@@ -1014,7 +1126,7 @@ def _run(body: dict) -> tuple[int, dict]:
                 + "\n".join(f"- {p}" for p in new_problems)
                 + "\nFix every issue above and return ONLY the corrected JSON."
             )
-            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id)
+            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
             parsed2 = _parse_json_obj(raw2) if not err2 else None
             if parsed2:
                 if is_ja and parsed2.get("body_ruby"):
@@ -1064,11 +1176,18 @@ def _run(body: dict) -> tuple[int, dict]:
             + ANSWER_SCHEMA_FIELDS + "\n}"
         )
         ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
+        board_before = _board_mtime()
         parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
         if err:
             return 502, {"error": err}
+        if parsed.get("tick") and _board_mtime() == board_before:
+            _apply_tick(parsed.get("tick"))
+        board_changed = _board_mtime() != board_before
         if parsed.get("action") == "answer":
-            return 200, _format_answer_response(parsed, ticket)
+            resp = _format_answer_response(parsed, ticket)
+            if board_changed:
+                resp["reload"] = True
+            return 200, resp
 
         new_script = parsed.get("script")
         if not isinstance(new_script, list) or not new_script:
@@ -1088,7 +1207,7 @@ def _run(body: dict) -> tuple[int, dict]:
                 + "\n".join(f"- {p}" for p in new_problems)
                 + "\nWrap every 3+ kanji compound and reading term in `{漢字|かんじ}` and remove any internal leak. Return ONLY valid JSON."
             )
-            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id)
+            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
             parsed2 = _parse_json_obj(raw2) if not err2 else None
             if parsed2 and isinstance(parsed2.get("script"), list):
                 f_t["prep"]["script"] = parsed2["script"]
@@ -1132,11 +1251,18 @@ def _run(body: dict) -> tuple[int, dict]:
             + ANSWER_SCHEMA_FIELDS + "\n}"
         )
         ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
+        board_before = _board_mtime()
         parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
         if err:
             return 502, {"error": err}
+        if parsed.get("tick") and _board_mtime() == board_before:
+            _apply_tick(parsed.get("tick"))
+        board_changed = _board_mtime() != board_before
         if parsed.get("action") != "edit" or not isinstance(parsed.get("explainer"), dict):
-            return 200, _format_answer_response(parsed, ticket)
+            resp = _format_answer_response(parsed, ticket)
+            if board_changed:
+                resp["reload"] = True
+            return 200, resp
 
         b_fresh = B.load()
         f_t = next((x for x in b_fresh.get("tickets", []) if str(x.get("ref")) == t_ref), None)
@@ -1153,7 +1279,7 @@ def _run(body: dict) -> tuple[int, dict]:
                 + "\n".join(f"- {p}" for p in new_problems)
                 + "\nFix every issue above (wrap 3+ kanji compounds and reading terms in `{漢字|かんじ}` on `say_ja` and remove any internal leak). Return ONLY valid JSON."
             )
-            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id)
+            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
             parsed2 = _parse_json_obj(raw2) if not err2 else None
             if parsed2 and isinstance(parsed2.get("explainer"), dict):
                 f_t["prep"]["explainer"] = parsed2["explainer"]
@@ -1201,11 +1327,18 @@ def _run(body: dict) -> tuple[int, dict]:
             + ANSWER_SCHEMA_FIELDS + "\n}"
         )
         ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
+        board_before = _board_mtime()
         parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
         if err:
             return 502, {"error": err}
+        if parsed.get("tick") and _board_mtime() == board_before:
+            _apply_tick(parsed.get("tick"), default_item_id=str(item_id))
+        board_changed = _board_mtime() != board_before
         if parsed.get("action") != "edit":
-            return 200, _format_answer_response(parsed, ticket)
+            resp = _format_answer_response(parsed, ticket)
+            if board_changed:
+                resp["reload"] = True
+            return 200, resp
 
         b_fresh = B.load()
         _, f_item = B.by_id(b_fresh, item_id)
@@ -1227,7 +1360,7 @@ def _run(body: dict) -> tuple[int, dict]:
                 + "\n".join(f"- {p}" for p in new_problems)
                 + "\nFix every issue above and return ONLY the corrected JSON."
             )
-            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id)
+            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
             parsed2 = _parse_json_obj(raw2) if not err2 else None
             if parsed2:
                 if isinstance(parsed2.get("where_it_stands"), str) and parsed2["where_it_stands"].strip():

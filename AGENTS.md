@@ -172,11 +172,12 @@ attached. Answer those in item numbers, and read the board rather than the title
 it hands you.
 
 An ask may change the item it was asked about, and it may move where that job
-stands when the owner tells it to: "close this", "this is with Alex now". It does
-that by running `./tick.py`, which is still the only thing that writes state, so
-the move is timestamped into the item's history like any other. What it may not
-do is infer the move. Concluding from a thread that something looks finished is
-not the owner saying it is, and an ask may never send anything.
+stands when the owner tells it to ("close this", "this is with Alex now") or
+when its live check (Asana, Slack, Drive, Notion, DB) confirms the status
+changed (for example, a draft was already posted or the task is done). It does
+that by running `./core/tick.py`, which is still the only thing that writes
+state, so the move is timestamped into the item's history like any other. An
+ask may never send anything externally.
 
 ## "refresh"
 
