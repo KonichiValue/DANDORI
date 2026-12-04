@@ -742,7 +742,12 @@ def _reconcile_moved_items(base: dict, mine: dict, theirs: dict, merged: dict) -
         new_t = tickets_by_id.get(new_tid)
         if not old_t or not new_t or old_t is new_t:
             continue
-        old_t["items"] = [x for x in (old_t.get("items") or []) if str(x.get("id")) != iid]
+        # Remove the moved item from every ticket other than the selected
+        # destination, including a second destination if two writers moved the
+        # same item concurrently to different tickets.
+        for t in merged.get("tickets") or []:
+            if isinstance(t, dict) and t is not new_t:
+                t["items"] = [x for x in (t.get("items") or []) if str(x.get("id")) != iid]
         b_item = base_loc[iid][1]
         m_item = (mine_loc.get(iid) or (None, b_item))[1]
         t_item = (theirs_loc.get(iid) or (None, b_item))[1]

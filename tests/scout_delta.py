@@ -686,6 +686,40 @@ def run_tests() -> list[str]:
                    agent.model_for("delta") == "claude-low-carbon-apac-sonnet-5-5"
                    and agent.effort_for("delta") == "low")
 
+        # 13. Conflicting concurrent item moves keep a single item without cloning,
+        #     and compact.py blocks untrusted saved-file paths outside tool-output roots.
+        import board as B_mod  # noqa: E402
+        import compact as C_mod  # noqa: E402
+
+        b_base = sample_board()
+        b_base["tickets"].append({"id": "1200000000000202", "ref": "DEST-A", "items": []})
+        b_base["tickets"].append({"id": "1200000000000203", "ref": "DEST-B", "items": []})
+        b_mine = copy.deepcopy(b_base)
+        b_theirs = copy.deepcopy(b_base)
+        moved_m = b_mine["tickets"][0]["items"].pop(0)
+        moved_m["title"] = "Updated by mine"
+        b_mine["tickets"][1]["items"].append(moved_m)
+        moved_t = b_theirs["tickets"][0]["items"].pop(0)
+        moved_t["progress_note"] = "Updated by theirs"
+        b_theirs["tickets"][2]["items"].append(moved_t)
+        merged_moves = B_mod.merge(b_base, b_mine, b_theirs, "")
+        B_mod._reconcile_moved_items(b_base, b_mine, b_theirs, merged_moves)
+        B_mod._renumber_collisions(merged_moves, b_theirs)
+        all_after = [(t["ref"], i["id"], i.get("title"), i.get("progress_note"))
+                     for t, i in B_mod.items(merged_moves)]
+        expect("conflicting concurrent moves leave one merged item with no duplicate",
+               len(all_after) == 1 and all_after[0][0] == "DEST-A" and all_after[0][1] == 4
+               and all_after[0][2] == "Updated by mine" and all_after[0][3] == "Updated by theirs",
+               str(all_after))
+
+        expect("compact._allowed_saved_path blocks files outside trusted output dirs",
+               C_mod._allowed_saved_path("/etc/hosts.txt") is None
+               and C_mod._allowed_saved_path(str(Path.home() / ".ssh" / "keys.json")) is None
+               and C_mod._allowed_saved_path(str(settings.REPO / "README.md")) is None)
+        expect("compact._allowed_saved_path allows Claude tool-results and tmp paths",
+               C_mod._allowed_saved_path(str(Path.home() / ".claude" / "projects" / "demo" / "tool-results" / "out.txt")) is not None
+               and C_mod._allowed_saved_path(str(settings.TMP_DIR / "out.json")) is not None)
+
     return failures
 
 

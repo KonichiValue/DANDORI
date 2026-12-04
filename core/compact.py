@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -65,6 +66,30 @@ REPLY_SPLIT = re.compile(r"\n*(?=--- Reply \d+ of \d+ ---\n)")
 MESSAGE_TS = re.compile(r"^Message TS:\s*(\d+(?:\.\d+)?)", re.M)
 SAVED_FILE_RE = re.compile(r"saved to (\S+?\.(?:txt|json))")
 INLINE_BUDGET = 24_000
+
+
+def _allowed_saved_path(raw_path: str) -> Path | None:
+    """Resolve `raw_path` and allow reads only inside trusted tool-output directories.
+
+    MCP payloads can carry untrusted external text (Slack, email, Asana comments),
+    so a `saved to /path` match must never read or write arbitrary local files.
+    """
+    try:
+        resolved = Path(raw_path).expanduser().resolve()
+    except OSError:
+        return None
+    allowed_roots = (
+        (Path.home() / ".claude" / "projects").resolve(),
+        settings.TMP_DIR.resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    )
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            return resolved
+        except ValueError:
+            continue
+    return None
 
 
 def trim_slack_thread(messages: str, oldest: str) -> str:
@@ -212,7 +237,10 @@ def main() -> int:
         tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
         saved = SAVED_FILE_RE.search(raw)
         if saved:
-            saved_path = Path(saved.group(1))
+            saved_path = _allowed_saved_path(saved.group(1))
+            if saved_path is None or not saved_path.is_file():
+                saved = None
+        if saved and saved_path is not None:
             try:
                 disk_raw = saved_path.read_text(encoding="utf-8")
             except OSError:
