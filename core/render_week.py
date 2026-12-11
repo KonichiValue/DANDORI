@@ -19,9 +19,10 @@ else. Today is wider than the rest, because today is the column they read.
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 import calendar_sync
+import io_util
 import prioritize
 import settings
 from render import (
@@ -169,10 +170,8 @@ def script_line(board: dict, s: dict, e: dict | None, anchors: dict[str, str]) -
 
 def over(e: dict) -> bool:
     """The meeting has ended, so there is nothing left to join."""
-    try:
-        return datetime.fromisoformat(e["end"]) <= datetime.now(settings.tz())
-    except (KeyError, ValueError):
-        return False
+    end = io_util.parse_iso(e.get("end"), settings.tz())
+    return bool(end is not None and end <= settings.now())
 
 
 def meet_row(e: dict, today: date, mins: dict | None = None,
@@ -185,10 +184,10 @@ def meet_row(e: dict, today: date, mins: dict | None = None,
         "past" if past else "",
         "unread" if mins and mins["state"] == "unread" and past else "",
     ]))
-    span = e["at"] + (f'&ndash;{esc(e["until"])}' if e.get("until") else "")
+    span = esc(e.get("at", "")) + (f'&ndash;{esc(e["until"])}' if e.get("until") else "")
     said = {"tentative": " · maybe", "needsAction": " · not answered"}.get(answer, "")
     return f"""<div class="{klass}" data-start="{esc(e.get("start", ""))}" data-end="{esc(e.get("end", ""))}">
-              <span class="wm-t">{esc(e["at"])}</span>
+              <span class="wm-t">{esc(e.get("at", ""))}</span>
               <a class="wm-w" href="{esc_url(e.get("link", ""))}" target="_blank" rel="noopener"
                  title="{esc(e["title"])} {span}{esc(said)}">{esc(e["title"])}</a>
               <span class="wm-go">{meet_links(e, past, mins)}</span>
@@ -354,7 +353,7 @@ def render(
     overdue pile is not restacked onto that week: overdue is about today, and a
     week behind them shows only what was dated inside it.
     """
-    today = date.today()
+    today = settings.now().date()
     offset = max(-52, min(52, offset))
     days = columns(monday_of(today) + timedelta(weeks=offset))
     by_day, late, ahead = due_rows(tickets, days, today, home=offset == 0)
@@ -389,6 +388,12 @@ def render(
             if r["date"] != nxt_round or need_raise:
                 flags.setdefault(r["ask_by"], []).append(("by", "Raise builds (off round day)"))
 
+    def _job_id_key(val: object) -> tuple[int, str]:
+        try:
+            return (0, f"{int(val or 0):012d}")
+        except (TypeError, ValueError):
+            return (1, str(val or ""))
+
     cells = []
     for n, d in enumerate(days):
         iso = d.isoformat()
@@ -396,7 +401,7 @@ def render(
         # Late first, then the owner's own work, then everyone else's, then by number.
         jobs = sorted(
             by_day.get(iso, []),
-            key=lambda r: (not r["late"], r["tone"] != "mine", int(r["id"] or 0)),
+            key=lambda r: (not r["late"], r["tone"] != "mine", _job_id_key(r.get("id"))),
         )
         events = sorted(cal.get(iso, []), key=lambda e: e.get("start", ""))
         # A room the owner speaks in is drawn as a room, with the calendar's Join and
@@ -584,7 +589,7 @@ def calendar_bit(board: dict, days: list[date]) -> str:
         label, tip = f"Calendar {calendar_sync.ago(seen)}", "Read the calendar again"
     first, last = days[0].isoformat(), days[-1].isoformat()
     off = bool(data.get("from")) and (last < data["from"] or first > data.get("to", ""))
-    unread = calendar_sync.unread_notes(board) if days[0] <= date.today() <= days[-1] else []
+    unread = calendar_sync.unread_notes(board) if days[0] <= settings.now().date() <= days[-1] else []
     fold = ""
     if unread:
         names = ", ".join(f'{e["title"].strip()} ({day_words(e["date"])})' for e in unread[:4])

@@ -13,6 +13,7 @@ import html
 import json
 import hashlib
 import re
+import threading
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from typing import Any
 import agent
 import board as B
 import ide
+import io_util
 import people
 import settings
 
@@ -335,7 +337,40 @@ def jp_heavy(text: str) -> bool:
     return sum(1 for c in solid if CJK.match(c)) / len(solid) > 0.4
 
 
-def gloss_text(text: str, glossary: dict[str, str], seen: set[str]) -> str:
+class _GlossarySpec:
+    """Pre-compiled single-regex glossary matcher built once per board."""
+
+    __slots__ = ("pattern", "entries")
+
+    def __init__(self, glossary: dict[str, str]) -> None:
+        terms = [t for t in sorted(glossary, key=len, reverse=True) if t]
+        self.pattern = (
+            re.compile("|".join(re.escape(t) for t in terms)) if terms else None
+        )
+        entries: dict[str, tuple[str, str]] = {}
+        for term in terms:
+            gloss = glossary[term]
+            clean_g = (
+                re.sub(r"\s*\([^()]*\)", "", str(gloss)).strip()
+                or str(gloss).strip()
+            )
+            words = sorted(
+                [w for w in re.split(r"\W+", clean_g.lower()) if w], key=len
+            )
+            entries[term] = (clean_g, words[-1] if words else "")
+        self.entries = entries
+
+
+def _compile_glossary(glossary: dict[str, str]) -> _GlossarySpec:
+    return _GlossarySpec(glossary)
+
+
+def gloss_text(
+    text: str,
+    glossary: dict[str, str],
+    seen: set[str],
+    _spec: _GlossarySpec | None = None,
+) -> str:
     """Put the English meaning after the first Japanese term in a line.
 
     The owner reads the English to know what the client-language line says, and
@@ -346,61 +381,43 @@ def gloss_text(text: str, glossary: dict[str, str], seen: set[str]) -> str:
     """
     if not text or not CJK.search(text) or jp_heavy(text):
         return text
+    spec = _spec if _spec is not None else _compile_glossary(glossary)
+    if spec.pattern is None:
+        return text
     # Never gloss inside `backticked` copy-paste snippets, URLs, filenames, or Japanese quotes.
     protected = [
         (m.start(), m.end())
         for m in GLOSS_PROTECT.finditer(text)
     ]
-    # Every occurrence of every term, so a term inside a longer one is left
-    # alone: a short term that sits inside a longer compound would, glossed
-    # there, break the longer word in half.
-    covers = [
-        (m.start(), m.end(), len(term))
-        for term in glossary
-        for m in re.finditer(re.escape(term), text)
-    ]
-    found = []
-    for term in sorted(glossary, key=len, reverse=True):
+    found: list[tuple[int, int, str]] = []
+    for m in spec.pattern.finditer(text):
+        term = m.group(0)
         if term in seen:
             continue
-        size, at = len(term), 0
-        while True:
-            i = text.find(term, at)
-            if i < 0:
-                break
-            end = i + size
-            if any(pa <= i < pb or pa < end <= pb for pa, pb in protected):
-                at = end
-                continue
-            inside = any(
-                a <= i and end <= b and length > size for a, b, length in covers
-            )
-            if inside:
-                at = end
-                continue
-            # Never split an identifier ("<term>IF") or an unglossed CJK compound/clause in half.
-            prev_ch = text[i - 1 : i] if i > 0 else ""
-            tail = text[end : end + 1]
-            if (
-                (tail.isascii() and (tail.isalnum() or tail == "_"))
-                or CJK_WORD.match(tail)
-                or CJK_WORD.match(prev_ch)
-            ):
-                at = end
-                continue
-            gloss = glossary[term]
-            clean_g = re.sub(r"\s*\([^()]*\)", "", str(gloss)).strip() or str(gloss).strip()
-            # The sentence often explains the word itself, as in "<term>
-            # reading_date". Saying it twice is worse than not saying it.
-            after = text[end : end + max(44, len(clean_g) + 8)].lower()
-            words = sorted([w for w in re.split(r"\W+", clean_g.lower()) if w], key=len)
-            if words and words[-1] in after:
-                seen.add(term)
-                break
-            found.append((i, end, clean_g))
+        i, end = m.start(), m.end()
+        if protected and any(pa <= i < pb or pa < end <= pb for pa, pb in protected):
+            continue
+        # Never split an identifier ("<term>IF") or an unglossed CJK compound/clause in half.
+        prev_ch = text[i - 1 : i] if i > 0 else ""
+        tail = text[end : end + 1]
+        if (
+            (tail.isascii() and (tail.isalnum() or tail == "_"))
+            or CJK_WORD.match(tail)
+            or CJK_WORD.match(prev_ch)
+        ):
+            continue
+        clean_g, key_word = spec.entries[term]
+        # The sentence often explains the word itself, as in "<term>
+        # reading_date". Saying it twice is worse than not saying it.
+        after = text[end : end + max(44, len(clean_g) + 8)].lower()
+        if key_word and key_word in after:
             seen.add(term)
-            break
-    for i, end, clean_g in sorted(found, reverse=True):
+            continue
+        found.append((i, end, clean_g))
+        seen.add(term)
+    if not found:
+        return text
+    for i, end, clean_g in reversed(found):
         if i > 0 and text[i - 1] in "(（" and text[end : end + 1] in ")）":
             text = f"{text[:end]}: {clean_g}{text[end:]}"
         else:
@@ -408,7 +425,16 @@ def gloss_text(text: str, glossary: dict[str, str], seen: set[str]) -> str:
     return text
 
 
-def gloss_tree(node: Any, glossary: dict[str, str], seen: set[str]) -> None:
+_GLOSS_RANK = {k: idx for idx, k in enumerate(GLOSS_ORDER)}
+_GLOSS_RANK_DEFAULT = len(GLOSS_ORDER)
+
+
+def gloss_tree(
+    node: Any,
+    glossary: dict[str, str],
+    seen: set[str],
+    _spec: _GlossarySpec | None = None,
+) -> None:
     """Walk a card and gloss its English, in the order the page reads it.
 
     `seen` covers one block. A list named in GLOSS_BLOCKS hands each of its
@@ -417,9 +443,12 @@ def gloss_tree(node: Any, glossary: dict[str, str], seen: set[str]) -> None:
     entries shares it, which is why two lines of the same block do not both carry
     the same bracket.
     """
+    spec = _spec if _spec is not None else _compile_glossary(glossary)
+    if spec.pattern is None:
+        return
+
     def rank(key: str) -> tuple[int, str]:
-        place = GLOSS_ORDER.index(key) if key in GLOSS_ORDER else len(GLOSS_ORDER)
-        return place, key
+        return _GLOSS_RANK.get(key, _GLOSS_RANK_DEFAULT), key
 
     if isinstance(node, dict):
         for key in sorted(node, key=rank):
@@ -429,21 +458,21 @@ def gloss_tree(node: Any, glossary: dict[str, str], seen: set[str]) -> None:
             fresh = key in GLOSS_BLOCKS
             if isinstance(value, str):
                 if key in GLOSS_FIELDS:
-                    node[key] = gloss_text(value, glossary, seen)
+                    node[key] = gloss_text(value, glossary, seen, spec)
             elif isinstance(value, list):
                 if key in GLOSS_FIELDS:
                     node[key] = [
-                        gloss_text(v, glossary, seen) if isinstance(v, str) else v
+                        gloss_text(v, glossary, seen, spec) if isinstance(v, str) else v
                         for v in value
                     ]
                 for entry in node[key]:
                     if not isinstance(entry, str):
-                        gloss_tree(entry, glossary, set() if fresh else seen)
+                        gloss_tree(entry, glossary, set() if fresh else seen, spec)
             else:
-                gloss_tree(value, glossary, set() if fresh else seen)
+                gloss_tree(value, glossary, set() if fresh else seen, spec)
     elif isinstance(node, list):
         for value in node:
-            gloss_tree(value, glossary, seen)
+            gloss_tree(value, glossary, seen, spec)
 
 
 def apply_glossary(board: dict) -> dict:
@@ -457,11 +486,14 @@ def apply_glossary(board: dict) -> dict:
     glossary = board.get("glossary") or {}
     if not glossary:
         return board
+    spec = _compile_glossary(glossary)
+    if spec.pattern is None:
+        return board
     for ticket in board.get("tickets", []):
-        gloss_tree(ticket, glossary, set())
+        gloss_tree(ticket, glossary, set(), spec)
     for key in ("news", "sessions", "other_notes", "script", "meeting_note", "xws", "huddle"):
         if board.get(key):
-            gloss_tree(board[key], glossary, set())
+            gloss_tree(board[key], glossary, set(), spec)
     return board
 
 
@@ -516,6 +548,23 @@ def draft_plain(raw: str) -> str:
     return "\n".join(out_lines)
 
 
+PROTECTED_HTML_TAGS = re.compile(
+    r"(<a\b[^>]*>.*?</a>|<code\b[^>]*>.*?</code>)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def map_outside_tags(html_str: str, fn: Any) -> str:
+    """Apply `fn` only to HTML outside `<a ...>...</a>` and `<code>...</code>`."""
+    if not html_str:
+        return ""
+    parts = PROTECTED_HTML_TAGS.split(html_str)
+    for idx in range(0, len(parts), 2):
+        if parts[idx]:
+            parts[idx] = fn(parts[idx])
+    return "".join(parts)
+
+
 def _format_bold(escaped_html: str) -> str:
     s = BOLD_DOUBLE.sub(r"<strong>\1</strong>", escaped_html)
     return BOLD_SINGLE.sub(r"<strong>\1</strong>", s)
@@ -566,9 +615,9 @@ def _inline_html(text: str, ruby: bool = False, keep_links: bool = False) -> str
                 pos = m.end()
             if pos < len(part):
                 seg_out.append(_inline_plain_or_url(part[pos:], ruby=ruby))
-            out.append(_format_bold("".join(seg_out)))
+            out.append(map_outside_tags("".join(seg_out), _format_bold))
         else:
-            out.append(_format_bold(_inline_plain_or_url(part, ruby=ruby)))
+            out.append(map_outside_tags(_inline_plain_or_url(part, ruby=ruby), _format_bold))
     return "".join(out)
 
 
@@ -741,19 +790,21 @@ def answered(raw: Any) -> str:
     owner had asked for the hardest thing on it to read. Only the four marks an answer
     actually uses are honoured, and everything else stays literal.
     """
-    text = code(raw)
-    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.S)
-    # An answer asked in front of the script comes back as the line to read out,
-    # furigana and all. Printed with its braces showing it is not readable, which
-    # defeats the point of asking for it there.
-    text = RUBY.sub(
-        lambda m: (
-            f"<ruby>{m.group(1)}<rt>{m.group(2)}</rt></ruby>"
-            if KANJI.search(m.group(1))
-            else m.group(1)
-        ),
-        text,
-    )
+    def _answer_inline(seg: str) -> str:
+        seg = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", seg, flags=re.S)
+        # An answer asked in front of the script comes back as the line to read out,
+        # furigana and all. Printed with its braces showing it is not readable, which
+        # defeats the point of asking for it there.
+        return RUBY.sub(
+            lambda m: (
+                f"<ruby>{m.group(1)}<rt>{m.group(2)}</rt></ruby>"
+                if KANJI.search(m.group(1))
+                else m.group(1)
+            ),
+            seg,
+        )
+
+    text = map_outside_tags(code(raw), _answer_inline)
     out, items = [], []
 
     def flush() -> None:
@@ -915,7 +966,7 @@ def sessions(board: dict) -> list[dict]:
         built = board.get("standup") or {}
         if built.get("date") and built.get("date") != old.get("date"):
             raw.append({"kind": "standup", "date": built["date"], "at": built.get("at")})
-    today = date.today().isoformat()
+    today = settings.now().date().isoformat()
     live = [a_session(s) for s in raw if (s.get("date") or "") >= today]
     return sorted(live, key=lambda s: (s.get("date", ""), s.get("at", "")))
 
@@ -961,7 +1012,7 @@ def when_words(iso: str, at: str = "") -> str:
     except ValueError:
         return iso
     words = day.strftime("%a %-d %b")
-    today = date.today()
+    today = settings.now().date()
     if day == today:
         words = "today"
     elif (day - today).days == 1:
@@ -984,7 +1035,7 @@ def short_when(iso: str, at: str = "") -> str:
         day = date.fromisoformat(iso)
     except ValueError:
         return iso
-    today = date.today()
+    today = settings.now().date()
     left = (day - today).days
     words = {0: "today", 1: "tomorrow"}.get(left, day.strftime("%a"))
     if left > 6 or left < 0:
@@ -1011,7 +1062,7 @@ def due_words(iso: str) -> str:
         # it again", and "Chase on Only if they raise it again" is not a sentence.
         words = iso.strip().rstrip(".")
         return f"Chase {words[:1].lower()}{words[1:]}."
-    late = (date.today() - day).days
+    late = (settings.now().date() - day).days
     when = day.strftime("%-d %b")
     if late > 0:
         return f"Chase was due {when}, {late} day{'s' if late > 1 else ''} ago."
@@ -1030,7 +1081,7 @@ def day_words(iso: str) -> str:
         day = date.fromisoformat(iso)
     except ValueError:
         return iso
-    back = (date.today() - day).days
+    back = (settings.now().date() - day).days
     if back == 0:
         return "today"
     if back == 1:
@@ -1079,6 +1130,10 @@ def stamp(conversation: bool = True) -> str:
 
 
 PREFS = settings.STATE_DIR / "prefs.json"
+_PREFS_CACHE_LOCK = threading.Lock()
+_PREFS_CACHE: io_util.CachedJson | None = None
+_ASSET_CACHE_LOCK = threading.Lock()
+_ASSET_CACHE: dict[Path, tuple[tuple[int, int], str]] = {}
 
 
 def prefs() -> dict:
@@ -1092,12 +1147,17 @@ def prefs() -> dict:
     localStorage is only the cache for a page opened from disk.
 
     Deliberately not in SOURCES: the page that writes a pref is already showing
-    it, and a reload every time they shut a fold would be absurd.
+    it, and a reload every time they shut a fold would be absurd. Cached by
+    `(path, mtime_ns, size)` so repeated calls during one render do not re-parse
+    the file 50-100 times.
     """
-    try:
-        data = json.loads(PREFS.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    global _PREFS_CACHE
+    path = PREFS
+    with _PREFS_CACHE_LOCK:
+        if _PREFS_CACHE is None or _PREFS_CACHE.path != path:
+            _PREFS_CACHE = io_util.CachedJson(path)
+        cache = _PREFS_CACHE
+    data = cache.load(default={}, copy_value=True)
     return data if isinstance(data, dict) else {}
 
 
@@ -1111,10 +1171,20 @@ def asset(name: str) -> str:
     with its answer already on disk was a promise chain with no `.catch()`, which
     any linter would have flagged the moment it was typed, and none was looking.
 
-    Read on every render rather than cached, because the render costs 15ms and an
-    edit to the CSS should show up on reload without restarting the server.
+    Cached by `(mtime_ns, size)` so repeated renders avoid re-reading static
+    files from disk while edits still show up immediately on the next reload.
     """
-    return (STATIC / name).read_text(encoding="utf-8")
+    path = STATIC / name
+    st = path.stat()
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _ASSET_CACHE_LOCK:
+        hit = _ASSET_CACHE.get(path)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    text = path.read_text(encoding="utf-8")
+    with _ASSET_CACHE_LOCK:
+        _ASSET_CACHE[path] = (stamp, text)
+    return text
 
 
 DATE_IN = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -1150,7 +1220,7 @@ def when_tag(item: dict, st: dict, sess: dict | None = None) -> tuple[str, str]:
             if not found:
                 continue
             try:
-                return (date.today() - date.fromisoformat(found.group(0))).days
+                return (settings.now().date() - date.fromisoformat(found.group(0))).days
             except ValueError:
                 return None
         return None
@@ -1496,19 +1566,38 @@ CONSEQUENCE_ROWS = [
 # store, because the alternative is threading a second file through every render
 # function between here and an item, to add one block at the bottom of a card.
 # Written once, at load, and read-only after that.
+_ASKS_LOCK = threading.RLock()
 ASKED: dict[str, list[dict]] = {}
 
 
-def load_asks(path: Path) -> None:
-    """Read the questions file, and shrug if it is not there yet."""
-    ASKED.clear()
+def read_asks(path: Path) -> dict[str, list[dict]]:
+    """Read the questions file into a fresh map, shrugging if absent or invalid."""
+    grouped: dict[str, list[dict]] = {}
     try:
         rows = json.loads(path.read_text(encoding="utf-8")).get("asks", [])
     except (OSError, ValueError):
-        return
+        return grouped
     for row in rows:
-        if row.get("ref"):
-            ASKED.setdefault(row["ref"], []).append(row)
+        if isinstance(row, dict) and row.get("ref"):
+            grouped.setdefault(row["ref"], []).append(row)
+    return grouped
+
+
+def load_asks(path: Path) -> dict[str, list[dict]]:
+    """Read the questions file and swap `ASKED` atomically under `_ASKS_LOCK`."""
+    fresh = read_asks(path)
+    with _ASKS_LOCK:
+        ASKED.clear()
+        ASKED.update(fresh)
+    return fresh
+
+
+def get_asks(ref: str, asks: dict[str, list[dict]] | None = None) -> list[dict]:
+    """Thread-safe snapshot of the questions recorded for one ref."""
+    if asks is not None:
+        return list(asks.get(ref, []))
+    with _ASKS_LOCK:
+        return list(ASKED.get(ref, []))
 
 
 # The mark on every ask button. Four-pointed sparkles are what this means now,
@@ -1837,7 +1926,7 @@ def qa_thread(asks: list[dict]) -> str:
 
     # The newest stands open only on the day it was asked. A week-old answer
     # held open was the tallest thing on the card, 2,000px on 7 Oct.
-    today = date.today().isoformat()
+    today = settings.now().date().isoformat()
     live = [
         bubble(a, i == len(roots) - 1 and str(a.get("asked_at", ""))[:10] == today)
         for i, a in enumerate(roots)
@@ -1931,9 +2020,13 @@ def ask_block(
             </div>"""
 
 
-def thread_html(ref: str, chat: bool = False) -> str:
+def thread_html(
+    ref: str,
+    chat: bool = False,
+    asks: dict[str, list[dict]] | None = None,
+) -> str:
     """One card's conversation, for the page to swap in without a reload."""
-    return (chat_thread if chat else qa_thread)(ASKED.get(ref, []))
+    return (chat_thread if chat else qa_thread)(get_asks(ref, asks))
 
 
 def render_consequences(c: dict, ref: str = "") -> str:

@@ -25,13 +25,13 @@ from pathlib import Path
 import render_milestone
 import settings
 from render import (
-    ASKED,
     SPARK,
     ai_split_btn,
     ask_block,
     asset,
     day_words,
     esc,
+    esc_url,
     furi,
     item_state as state_of,
     link_btn,
@@ -95,17 +95,12 @@ def _explainer_visuals_html(t: dict) -> str:
         href, fallback = _visual_urls(raw)
         label = str(f.get("label") or Path(raw).name)
         caption = str(f.get("caption") or f.get("where") or "")
-        fb_attr = (
-            f' onerror="if(this.dataset.fb&&this.src!==this.dataset.fb){{this.src=this.dataset.fb;'
-            f'var a=this.closest(\'a\');if(a)a.href=this.dataset.fb}}"'
-            f' data-fb="{esc_attr(fallback)}"'
-            if fallback != href
-            else ""
-        )
+        fb_attr = f' data-fb="{esc(fallback)}"' if fallback != href else ""
+        safe_href = esc_url(href)
         cards.append(
-            f'<a class="exp-shot" href="{esc(href)}" data-lightbox="{esc(label)}" '
+            f'<a class="exp-shot" href="{safe_href}" data-lightbox="{esc(label)}" '
             f'data-caption="{esc(caption)}" target="_blank" rel="noopener">'
-            f'<span class="exp-shot-img"><img src="{esc(href)}" alt="{esc(label)}" loading="lazy"{fb_attr}></span>'
+            f'<span class="exp-shot-img"><img src="{safe_href}" alt="{esc(label)}" loading="lazy"{fb_attr}></span>'
             f'<span class="exp-shot-cap"><b>{esc(label)}</b>'
             f'{f"<i>{esc(caption)}</i>" if caption else ""}</span></a>'
         )
@@ -120,10 +115,6 @@ def _explainer_visuals_html(t: dict) -> str:
         f'<div class="exp-shots">{"".join(cards)}</div>'
         "</div>"
     )
-
-
-def esc_attr(val: object) -> str:
-    return esc(val)
 
 
 def is_question_block(block: dict) -> bool:
@@ -1189,7 +1180,7 @@ def render_huddle(board: dict) -> str:
         f"{len(blockers)} blocker{'s' if len(blockers) != 1 else ''}" if blockers else "no blockers",
     ]))
     link = room_link(("huddle",))
-    link_line = (f'<p class="xws-link"><a href="{esc(link)}" target="_blank" rel="noopener">'
+    link_line = (f'<p class="xws-link"><a href="{esc_url(link)}" target="_blank" rel="noopener">'
                  f'Open the huddle page</a></p>' if link else "")
     stale_pill = (f'<span class="xws-stale">Out of date &middot; {esc(day_words(for_date))}</span>'
                   if is_stale else "")

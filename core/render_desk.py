@@ -23,6 +23,7 @@ from pathlib import Path
 
 import board as B
 import ide
+import io_util
 import render_standup
 import render_brief
 import calendar_sync
@@ -145,6 +146,7 @@ def render_track(
     waiting_cold, queued, shut = [], [], []
     today_rows, week_rows, later_rows = [], [], []
     done_today = 0
+    today_iso = settings.now().date().isoformat()
     for ref, item, st in rows:
         # Only work that would otherwise read "with you" diverts into the queue.
         # An item waiting on someone is already described by who holds it.
@@ -153,7 +155,7 @@ def render_track(
         if st["closed"]:
             counts["closed"] += 1
             shut.append(row)
-            done_today += str(item.get("closed_at", ""))[:10] == date.today().isoformat()
+            done_today += str(item.get("closed_at", ""))[:10] == today_iso
             continue
         if behind:
             queued.append(row)
@@ -995,7 +997,7 @@ def meets_today() -> str:
     """
     rows = [
         {"t": e["title"], "s": e["start"], "e": e["end"], "j": e["join"], "w": bool(e.get("work"))}
-        for e in calendar_sync.events_on(date.today().isoformat())
+        for e in calendar_sync.events_on(settings.now().date().isoformat())
         if e.get("join")
     ]
     return script_json(rows)
@@ -1005,11 +1007,10 @@ def checked_status(data: dict) -> tuple[str, str]:
     stamp = scout.last_checked_at(data)
     if not stamp:
         return "Never checked", "warn"
-    try:
-        then = datetime.fromisoformat(stamp)
-    except ValueError:
+    then = io_util.parse_iso(stamp, settings.tz())
+    if then is None:
         return esc(stamp), "warn"
-    now = datetime.now(then.tzinfo) if then.tzinfo else datetime.now()
+    now = settings.now()
     mins = max(0.0, (now - then).total_seconds() / 60.0)
     same_day = then.date() == now.date()
     when = then.strftime("%H:%M") if same_day else then.strftime("%-d %b %H:%M")
@@ -1179,14 +1180,14 @@ def opening_view(board: dict, has_script: bool) -> str:
     if not has_script:
         return "desk"
     sess = script_session(board)
-    if sess.get("date") != date.today().isoformat():
+    now = settings.now()
+    if sess.get("date") != now.date().isoformat():
         return "desk"
     at = sess.get("at") or str(settings.meeting().get("time_local") or "")
     try:
         hour, minute = (int(x) for x in at.split(":")[:2])
     except ValueError:
         hour, minute = 10, 30
-    now = datetime.now()
     return "standup" if (now.hour, now.minute) < (hour, minute) else "desk"
 
 
@@ -1319,7 +1320,8 @@ def ticket_group(t: dict) -> str:
 
 
 def render(data: dict) -> str:
-    pretty = date.today().strftime("%a %-d %b")
+    today = settings.now().date()
+    pretty = today.strftime("%a %-d %b")
     # Who the board's names are, first, so every holder below is said one way.
     people.load(data)
     item_index = index_items(data.get("tickets", []))
@@ -1415,17 +1417,17 @@ def render(data: dict) -> str:
 
     # The countdown only makes sense on the day of a session, and an empty value
     # is what tells the page not to draw one at all.
-    today_iso = date.today().isoformat()
+    today_iso = today.isoformat()
     on_today = soon.get("date") == today_iso and soon.get("at")
     meeting = (
-        f'{today_iso}T{soon.get("at")}:00{settings.offset(date.today())}' if on_today else ""
+        f'{today_iso}T{soon.get("at")}:00{settings.offset(today)}' if on_today else ""
     )
     meeting_label = (soon.get("tab") or soon.get("name") or "standup").lower() if on_today else ""
     initial_sync, initial_tone = checked_status(data)
 
     body = f"""
 <header class="top"><div class="top-in">
-  <span class="brand"><img src="/icon-192.png" alt="" onerror="this.remove()">
+  <span class="brand"><img src="/icon-192.png" alt="" data-err-remove="1">
   <span class="brand-k" aria-hidden="true"><i class="brand-mark"></i><i class="brand-word"></i></span>
   <h1>{esc(settings.desk_name())}</h1></span>
   {view_tabs(mine, has_script, script_session(data))}

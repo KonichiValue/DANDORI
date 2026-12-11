@@ -79,6 +79,13 @@ function makePage(options) {
     element({ textContent: "Update prep", dataset: { run: "/api/prep", busy: "Writing" } }),
   ];
 
+  const checkEls = opts.withCheck ? {
+    "[data-check]": element({ textContent: "Test connections" }),
+    ".chk-rows": element(),
+    ".chk-when": element(),
+    ".chk-note": element(),
+  } : null;
+
   const document = {
     body: element({ dataset: { stamp: opts.stamp, board: "B1" } }),
     hidden: false,
@@ -94,6 +101,7 @@ function makePage(options) {
       return [];
     },
     querySelector: (sel) => {
+      if (checkEls && Object.hasOwn(checkEls, sel)) return checkEls[sel];
       if (sel.indexOf(".ask-box") === 0) return (opts.composerOpen || opts.qeOpen) ? element() : null;
       if (sel === "dialog[open]") return (opts.helpOpen || opts.targetsOpen) ? element() : null;
       return null;
@@ -108,6 +116,8 @@ function makePage(options) {
     createElement: () => element(),
   };
 
+  let nextIv = 1;
+  const intervals = new Map();
   const winListeners = [];
   const sandbox = {
     document,
@@ -123,13 +133,17 @@ function makePage(options) {
     encodeURIComponent,
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimeout: () => {},
-    // The meeting marks re-draw on an interval. Not the reload's business, so
-    // they never run here and never count as the page watching.
-    setInterval: () => 0,
-    clearInterval: () => {},
+    // Track active intervals so tests can verify polling intervals are cleaned up.
+    setInterval: (fn, ms) => {
+      const id = nextIv++;
+      intervals.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval: (id) => { intervals.delete(id); },
     // Whatever the test wants the server to be saying this poll.
-    fetch: (url) => {
+    fetch: (url, init) => {
       sandbox.fetched.push(url);
+      sandbox.fetchCalls.push({ url, opts: init || {} });
       if (sandbox.postStatus && url.indexOf("/api/prep") === 0) {
         return Promise.resolve({
           ok: sandbox.postStatus < 400,
@@ -146,6 +160,7 @@ function makePage(options) {
       });
     },
     fetched: [],
+    fetchCalls: [],
     runners,
     Object,
     Date,
@@ -160,7 +175,7 @@ function makePage(options) {
     .replace("__DESK_BOOT__", "boot1");
 
   vm.runInNewContext(source, sandbox, { filename: "core/static/desk.js" });
-  return { sandbox, reloads, timers, ids, textarea };
+  return { sandbox, reloads, timers, ids, textarea, intervals, checkEls };
 }
 
 // The script polls on load and the reply is a promise, so let the microtasks run.
@@ -499,6 +514,168 @@ async function run() {
     check("HTTP 409 on Update prep restores button label instead of staying on Writing",
       !prepBtn.disabled && prepBtn.textContent === "Update prep",
       `disabled=${prepBtn.disabled}, text=${prepBtn.textContent}`);
+
+    // 20. API POST calls authenticate with X-Desk-Key header, never ?k= in URL.
+    const postCalls = page.sandbox.fetchCalls.filter((c) => (c.opts.method || "GET") === "POST");
+    check("desk.js POST calls send X-Desk-Key header",
+      postCalls.length > 0 && postCalls.every((c) => c.opts.headers && c.opts.headers["X-Desk-Key"] === "test-key-not-a-real-one"),
+      JSON.stringify(postCalls));
+    check("desk.js API URLs do not leak key in query string",
+      page.sandbox.fetchCalls.every((c) => !/[?&]k=/.test(c.url)),
+      page.sandbox.fetched.join(", "));
+  }
+
+  // 21. Test connections stops its polling interval when health.state === "idle"
+  //     (for example after a server restart mid-check).
+  {
+    const page = makePage({ stamp: "AAA", withCheck: true });
+    page.sandbox.reply = {
+      state: "idle", message: "", asks: {}, stamp: "AAA",
+      health: { state: "running", rows: [{ name: "Claude", ok: true, said: "ok" }], note: "" },
+    };
+    await settle();
+    const btn = page.checkEls["[data-check]"];
+    btn.closest = (sel) => (sel === "[data-check]" ? btn : null);
+    page.sandbox.document.clicks.forEach((fn) => fn({ target: btn }));
+    await settle();
+    const checkIv = [...page.intervals.entries()].find(([, v]) => v.ms === 900);
+    check("Test connections starts 900ms health polling interval", !!checkIv, "no 900ms interval found");
+
+    // Simulate a server restart returning health.state === "idle".
+    page.sandbox.reply = {
+      state: "idle", message: "", asks: {}, stamp: "AAA",
+      health: { state: "idle", rows: [], note: "" },
+    };
+    if (checkIv) checkIv[1].fn();
+    await settle();
+    const stillWatching = [...page.intervals.values()].some((v) => v.ms === 900);
+    check("Test connections clears polling interval when health.state === 'idle'",
+      !stillWatching && btn.disabled === false,
+      `stillWatching=${stillWatching}, disabled=${btn.disabled}`);
+  }
+
+  // 22. base.js: X-Desk-Key header on /api/prefs, debounced scroll persistence,
+  //     and capturing image error fallback replacing inline onerror.
+  {
+    const baseSrc = fs
+      .readFileSync(path.join(ROOT, "core", "static", "base.js"), "utf8")
+      .replace("__DESK_KEY__", "base-test-key");
+    const docListeners = {};
+    const winEv = {};
+    const sessStore = {};
+    const localStore = {};
+    const baseFetchCalls = [];
+    const baseTimers = new Map();
+    let baseTimerId = 1;
+    const baseSandbox = {
+      window: {
+        deskPrefs: {},
+        scrollY: 120,
+        innerHeight: 800,
+        addEventListener(type, fn) { (winEv[type] = winEv[type] || []).push(fn); },
+        scrollTo() {},
+      },
+      document: {
+        body: element({ dataset: { meeting: "", meetingLabel: "standup", defaultView: "desk" } }),
+        documentElement: { setAttribute() {}, dataset: {} },
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener(type, fn, capture) {
+          (docListeners[type] = docListeners[type] || []).push({ fn, capture: !!capture });
+        },
+        createElement: () => element(),
+      },
+      location: { protocol: "http:", hash: "", pathname: "/", search: "" },
+      history: { replaceState() {} },
+      sessionStorage: {
+        getItem: (k) => (Object.hasOwn(sessStore, k) ? sessStore[k] : null),
+        setItem: (k, v) => { sessStore[k] = String(v); },
+        removeItem: (k) => { delete sessStore[k]; },
+      },
+      localStorage: {
+        length: 0,
+        key: () => null,
+        getItem: (k) => (Object.hasOwn(localStore, k) ? localStore[k] : null),
+        setItem: (k, v) => { localStore[k] = String(v); },
+        removeItem: (k) => { delete localStore[k]; },
+      },
+      fetch: (url, init) => {
+        baseFetchCalls.push({ url, opts: init || {} });
+        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("") });
+      },
+      setTimeout: (fn, ms) => {
+        const id = baseTimerId++;
+        baseTimers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout: (id) => { baseTimers.delete(id); },
+      setInterval: () => 0,
+      clearInterval: () => {},
+      console, JSON, Math, Date, Object, encodeURIComponent,
+    };
+    vm.runInNewContext(baseSrc, baseSandbox, { filename: "core/static/base.js" });
+
+    // Prefs POST uses X-Desk-Key header and no ?k= query string.
+    baseSandbox.window.deskPref.set("desk-theme", "dark");
+    const prefTimer = [...baseTimers.values()].find((t) => t.ms === 400);
+    if (prefTimer) prefTimer.fn();
+    await settle();
+    check("base.js /api/prefs sends X-Desk-Key header without ?k=",
+      baseFetchCalls.length === 1
+        && baseFetchCalls[0].url === "/api/prefs"
+        && baseFetchCalls[0].opts.headers["X-Desk-Key"] === "base-test-key",
+      JSON.stringify(baseFetchCalls));
+
+    // Scroll persistence is debounced (200ms), not immediate.
+    delete sessStore["desk-place"];
+    (winEv.scroll || []).forEach((fn) => fn());
+    const scrollTimers = [...baseTimers.values()].filter((t) => t.ms === 200);
+    check("base.js scroll persistence is debounced at 200ms",
+      !sessStore["desk-place"] && scrollTimers.length === 1,
+      `stored=${!!sessStore["desk-place"]}, timers=${scrollTimers.length}`);
+    scrollTimers[0].fn();
+    check("base.js debounced scroll writes desk-place when timer fires",
+      !!sessStore["desk-place"], "desk-place not written");
+
+    // beforeunload captures immediately even with pending scroll timer.
+    delete sessStore["desk-place"];
+    (winEv.scroll || []).forEach((fn) => fn());
+    (winEv.beforeunload || []).forEach((fn) => fn());
+    check("base.js beforeunload captures desk-place immediately",
+      !!sessStore["desk-place"], "desk-place not written on beforeunload");
+
+    // Capturing error listener handles data-err-remove and safe data-fb only.
+    const errListeners = (docListeners.error || []).filter((l) => l.capture);
+    check("base.js registers capturing document error listener", errListeners.length > 0, "no capturing error listener");
+    let removed = false;
+    const remImg = { tagName: "IMG", dataset: { errRemove: "1" }, parentNode: {}, remove() { removed = true; } };
+    errListeners.forEach((l) => l.fn({ target: remImg }));
+    check("capturing error handler removes data-err-remove image", removed, "image not removed");
+
+    const linkEl = { href: "/doc/a.png" };
+    const fbImg = {
+      tagName: "IMG",
+      src: "/doc/a.png",
+      dataset: { fb: "../docs/a.png" },
+      getAttribute: () => "/doc/a.png",
+      closest: () => linkEl,
+    };
+    errListeners.forEach((l) => l.fn({ target: fbImg }));
+    check("capturing error handler applies safe data-fb and updates parent anchor",
+      fbImg.src === "../docs/a.png" && linkEl.href === "../docs/a.png" && fbImg.dataset.fbApplied === "1",
+      `src=${fbImg.src}, href=${linkEl.href}`);
+
+    const badImg = {
+      tagName: "IMG",
+      src: "/doc/b.png",
+      dataset: { fb: "javascript:alert(1)" },
+      getAttribute: () => "/doc/b.png",
+      closest: () => ({ href: "/doc/b.png" }),
+    };
+    errListeners.forEach((l) => l.fn({ target: badImg }));
+    check("capturing error handler rejects javascript: data-fb",
+      badImg.src === "/doc/b.png", `src changed to ${badImg.src}`);
   }
 
   const bad = results.filter((r) => !r.pass);

@@ -42,6 +42,7 @@ from render import (
     item_order,
     item_state as state_of,
     link_btn,
+    map_outside_tags,
     pill,
     plain,
     section,
@@ -111,11 +112,7 @@ def evidence_html(files: list) -> str:
         if raw_p and not raw_p.startswith(("http://", "https://")):
             rel = re.sub(r"^(?:clients/[^/]+/)?(?:docs|scripts)/", "", raw_p).lstrip("/")
             fb = f"../docs/{rel or Path(raw_p).name}"
-            fb_attr = (
-                f' data-fb="{esc(fb)}"'
-                f' onerror="if(this.dataset.fb&&this.src!==this.dataset.fb){{this.src=this.dataset.fb;'
-                f'var a=this.closest(\'a\');if(a)a.href=this.dataset.fb}}"'
-            )
+            fb_attr = f' data-fb="{esc(fb)}"'
         label = f.get("label") or Path(href).name
         where = str(f.get("where") or "").strip()
         where_html = f'<b class="ev-where">Paste: {esc(where)}</b>' if where else ""
@@ -589,18 +586,21 @@ DRAFT_REF_RE = re.compile(r"\b(draft\s+(\d+))\b", re.I)
 
 def link_draft_refs(html_str: str, job_id: str, live_nums: set[int]) -> str:
     """Turn `draft 4` in a step into a jump chip pointing at `#job-N-draft-4`."""
+    safe_id = esc(job_id)
+
     def repl(m: re.Match) -> str:
         k = int(m.group(2))
         if k not in live_nums:
             return f'<span class="ds-dref sent">{m.group(1)} (sent)</span>'
-        return f'<a class="ds-dref" href="#job-{job_id}-draft-{k}">Draft {k}</a>'
+        return f'<a class="ds-dref" href="#job-{safe_id}-draft-{k}">Draft {k}</a>'
 
-    return DRAFT_REF_RE.sub(repl, html_str)
+    return map_outside_tags(html_str, lambda seg: DRAFT_REF_RE.sub(repl, seg))
 
 
 def steps_list(r: dict) -> str:
     """Each step as a line of a checklist the owner ticks off on the page."""
-    n = esc(r.get("id", ""))
+    raw_id = str(r.get("id", ""))
+    n = esc(raw_id)
     drafts = item_drafts(r)
     live_nums = {idx for idx, d in enumerate(drafts, 1) if B.unsent(d)}
     out, first = [], True
@@ -610,7 +610,7 @@ def steps_list(r: dict) -> str:
         cls = "ds done" if when else "ds next" if first else "ds"
         first = first and bool(when)
         said = f"Step {k} done {esc(when[:10])}, press to put it back" if when else f"Mark step {k} done"
-        rendered_step = link_draft_refs(code(text), n, live_nums)
+        rendered_step = link_draft_refs(code(text), raw_id, live_nums)
         out.append(
             f'<li class="{cls}" data-step-k="{k}">'
             f'<button type="button" class="ds-n" data-step-job="{n}" data-step="{k}" '

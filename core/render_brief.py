@@ -17,9 +17,10 @@ below it:
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 import board as B
+import io_util
 import prioritize
 import settings
 from render import (
@@ -57,16 +58,16 @@ WORD = {
 
 def freshness(built: str, for_date: str) -> tuple[str, str]:
     """How old `board['brief']` is, and whether its written lines still hold."""
-    today = date.today().isoformat()
+    now = settings.now()
+    today = now.date().isoformat()
     if for_date and for_date < today:
         return "", "stale"
     if not built:
         return "", "ok"
-    try:
-        when = datetime.fromisoformat(built)
-    except ValueError:
+    when = io_util.parse_iso(built, settings.tz())
+    if when is None:
         return "", "ok"
-    mins = (datetime.now(when.tzinfo) - when).total_seconds() / 60
+    mins = (now - when).total_seconds() / 60
     if mins < 90:
         return when.strftime("%H:%M"), "ok"
     if mins < 60 * 6:
@@ -496,7 +497,7 @@ def _valid_written_lines(board: dict, state: str) -> tuple[dict | None, list[dic
 
 def build_rows(board: dict) -> tuple[list[dict], dict]:
     """Assemble the prioritized Morning Radar rows and live header counts."""
-    today = date.today()
+    today = settings.now().date()
     brief = board.get("brief") or {}
     age, state = freshness(brief.get("built_at", ""), brief.get("for_date", ""))
     if state == "stale":
@@ -710,10 +711,9 @@ def timetable(rows: list[dict]) -> str:
 
 def at_words(at: str) -> str:
     """A line's time as the owner reads it: '11:00', or 'Fri 16:23' if not today."""
-    try:
-        when = datetime.fromisoformat(str(at))
-    except (TypeError, ValueError):
+    when = io_util.parse_iso(at, settings.tz())
+    if when is None:
         return str(at or "")
-    if when.date() == date.today():
+    if when.date() == settings.now().date():
         return when.strftime("%H:%M")
     return when.strftime("%a %H:%M")

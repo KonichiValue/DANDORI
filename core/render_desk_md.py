@@ -15,11 +15,13 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import date, datetime, timedelta
+import threading
+from datetime import timedelta
 from pathlib import Path
 
 import board as B
 import calendar_sync
+import io_util
 import people
 import render_milestone
 import render_path
@@ -48,28 +50,48 @@ from render import (
 # Questions asked from the page, by what they were asked about. Here so that a
 # chat picking this file up knows what has already been asked and answered on a
 # job, and does not contradict an answer the owner is looking at.
+_ASKS_LOCK = threading.RLock()
 ASKED: dict[str, list[dict]] = {}
 
 
-def load_asks(path: Path) -> None:
-    ASKED.clear()
+def load_asks(path: Path) -> dict[str, list[dict]]:
+    fresh: dict[str, list[dict]] = {}
     try:
         rows = json.loads(path.read_text(encoding="utf-8")).get("asks", [])
     except (OSError, ValueError):
-        return
+        rows = []
     for row in rows:
-        if row.get("ref"):
-            ASKED.setdefault(row["ref"], []).append(row)
+        if isinstance(row, dict) and row.get("ref"):
+            fresh.setdefault(row["ref"], []).append(row)
+    with _ASKS_LOCK:
+        ASKED.clear()
+        ASKED.update(fresh)
+    return fresh
 
 
-def render_asks(ref: str) -> list[str]:
+def _snapshot_asks(asks: dict[str, list[dict]] | None = None) -> dict[str, list[dict]]:
+    if asks is not None:
+        return asks
+    with _ASKS_LOCK:
+        return {k: list(v) for k, v in ASKED.items()}
+
+
+def render_asks(
+    ref: str,
+    asks: dict[str, list[dict]] | None = None,
+) -> list[str]:
     """What the owner asked from the page, so a chat does not answer it differently.
 
     A follow-up says so, because "why" as a standalone question in this file
     would read as a question about the job.
     """
+    if asks is not None:
+        rows = asks.get(ref, [])
+    else:
+        with _ASKS_LOCK:
+            rows = list(ASKED.get(ref, []))
     out = []
-    for a in ASKED.get(ref, []):
+    for a in rows:
         if not a.get("answer") or a.get("state") == "cancelled":
             continue
         lead = "Followed up" if a.get("parent") else "Asked"
@@ -226,7 +248,11 @@ def closes_lines(rows: list[dict]) -> list[str]:
 TIMELINE = 8
 
 
-def render_ticket(t: dict, index: dict[str, dict] | None = None) -> list[str]:
+def render_ticket(
+    t: dict,
+    index: dict[str, dict] | None = None,
+    asks: dict[str, list[dict]] | None = None,
+) -> list[str]:
     index = index if index is not None else {
         str(i.get("id")): i for i in t.get("items", [])
     }
@@ -468,7 +494,7 @@ def render_ticket(t: dict, index: dict[str, dict] | None = None) -> list[str]:
             for d in went:
                 actions += render_draft(d, st)
             actions += ["</details>", ""]
-        actions += render_asks(f"item:{a.get('id')}")
+        actions += render_asks(f"item:{a.get('id')}", asks)
         if not active:
             actions += ["</details>", ""]
     out += block("To do on this ticket", actions)
@@ -490,7 +516,7 @@ def render_ticket(t: dict, index: dict[str, dict] | None = None) -> list[str]:
         for th in t.get("threads", [])
     ]
     out += block("Every conversation this lives in", threads)
-    out += block("Asked about this ticket", render_asks(f"ticket:{t.get('ref')}"))
+    out += block("Asked about this ticket", render_asks(f"ticket:{t.get('ref')}", asks))
     out += render_prep(t.get("prep") or {})
 
     return out
@@ -657,13 +683,13 @@ def render_meetings(data: dict) -> list[str]:
     events = stored.get("events") or []
     if not events:
         return []
-    today = date.today()
+    now = settings.now()
+    today = now.date()
     ahead = today + timedelta(days=3 if today.weekday() == 4 else 1)
     out = ["## Meetings", "",
            f"From Google Calendar, read {calendar_sync.seen_at() or stored.get('fetched_at', '?')}.", ""]
     # What each meeting that has ended moved on the board, as the strip shows it.
     mins = calendar_sync.minutes(data)
-    now = settings.now()
     for day in (today, ahead):
         rows = [e for e in events if e.get("date") == day.isoformat()]
         out.append(f"**{'Today' if day == today else day.strftime('%a %-d %b')}**"
@@ -681,10 +707,8 @@ def render_meetings(data: dict) -> list[str]:
                 + [link("Notes", n["url"]) for n in notes if n.get("url")]
             )
             moved = ""
-            try:
-                ended = datetime.fromisoformat(e["end"]) <= now
-            except (KeyError, ValueError):
-                ended = False
+            end_dt = io_util.parse_iso(e.get("end"), settings.tz())
+            ended = bool(end_dt is not None and end_dt <= now)
             if m and ended:
                 moved = (" Notes not folded in yet." if m["state"] == "unread"
                          else f" On your tickets: {', '.join(m['refs'])}." if m["refs"]
@@ -699,8 +723,9 @@ def render_meetings(data: dict) -> list[str]:
     return out
 
 
-def render(data: dict) -> str:
-    pretty = date.today().strftime("%A %-d %B %Y")
+def render(data: dict, asks: dict[str, list[dict]] | None = None) -> str:
+    asks_snap = _snapshot_asks(asks)
+    pretty = settings.now().date().strftime("%A %-d %B %Y")
     # Holders said the way the page says them, so the two files agree.
     people.load(data)
     tickets = data.get("tickets", [])
@@ -858,7 +883,7 @@ def render(data: dict) -> str:
 
     out += render_meetings(data)
 
-    asked = render_asks("board")
+    asked = render_asks("board", asks_snap)
     if asked:
         out += ["## Asked about the desk", "",
                 "Questions about the day rather than one job, and what came back.",
@@ -867,7 +892,7 @@ def render(data: dict) -> str:
     done = [t for t in tickets if (t.get("asana") or {}).get("completed") or t.get("closed")]
     for t in tickets:
         if t not in done:
-            out += render_ticket(t, index)
+            out += render_ticket(t, index, asks_snap)
     if done:
         out += ["## Closed on both sides", "",
                 "Finished in Asana. `./digest.py --everything` has the record.", ""]

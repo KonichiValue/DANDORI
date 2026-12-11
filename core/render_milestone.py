@@ -31,7 +31,7 @@ PHASE = {"done": "Done", "now": "Now", "next": "Next", "blocked": "Blocked"}
 
 def days_left(iso: str) -> str:
     try:
-        left = (date.fromisoformat(iso) - date.today()).days
+        left = (date.fromisoformat(iso) - settings.now().date()).days
     except (TypeError, ValueError):
         return ""
     if left < 0:
@@ -88,7 +88,7 @@ def phase_row(p: dict, n: int, index: dict[str, tuple[dict, dict]] | None = None
     return (
         f'<li class="ms-ph {esc(state)}"><span class="ms-dot">{n}</span>'
         f'<span class="ms-body"><span class="ms-what">{esc(p.get("what", ""))}</span>'
-        f'<span class="ms-meta"><span class="ms-st">{PHASE.get(state, state)}</span>{who}{when}{due}{nums}</span>'
+        f'<span class="ms-meta"><span class="ms-st">{esc(PHASE.get(state, state))}</span>{who}{when}{due}{nums}</span>'
         f"{note}</span></li>"
     )
 

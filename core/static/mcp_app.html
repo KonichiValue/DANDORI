@@ -217,6 +217,7 @@ html, body {
   }
 
   window.addEventListener("message", function (ev) {
+    if (ev.source !== window.parent) return;
     var d = ev.data;
     if (!d || d.jsonrpc !== "2.0") return;
     if (d.id && pending[d.id]) {
@@ -252,7 +253,9 @@ html, body {
     if (ctx.styles && ctx.styles.variables) {
       var root = document.documentElement;
       Object.keys(ctx.styles.variables).forEach(function (k) {
-        if (ctx.styles.variables[k]) root.style.setProperty(k, ctx.styles.variables[k]);
+        if (typeof k === "string" && k.indexOf("--") === 0 && ctx.styles.variables[k]) {
+          root.style.setProperty(k, String(ctx.styles.variables[k]));
+        }
       });
     }
     if (Array.isArray(ctx.availableDisplayModes)) {
@@ -500,13 +503,15 @@ html, body {
     }).map(function (d) {
       var body = d.copy_plain || stripRuby(d.body_ruby || d.body_en || "");
       var sel = state.selectedDraft === d.num ? " sel" : "";
-      return '<div class="draft' + sel + '" data-draft-card="' + d.num + '">'
-        + '<div class="dr-h"><span class="dr-num">Draft ' + d.num + (d.sent ? " (sent)" : "") + '</span>'
+      var dnum = esc(d.num);
+      var dlink = d.link && /^https?:\/\//i.test(String(d.link).trim()) ? String(d.link).trim() : "";
+      return '<div class="draft' + sel + '" data-draft-card="' + dnum + '">'
+        + '<div class="dr-h"><span class="dr-num">Draft ' + dnum + (d.sent ? " (sent)" : "") + '</span>'
         + '<span class="dr-t">' + esc(d.target || "") + '</span>'
-        + (d.link ? '<button type="button" class="btn" data-url="' + esc(d.link) + '">Go there ↗</button>' : '')
-        + '<button type="button" class="btn" data-copy-draft="' + d.num + '">Copy</button>'
-        + '<button type="button" class="btn primary" data-refine-draft="' + d.num + '">Refine in chat</button>'
-        + (d.sent ? '' : '<button type="button" class="btn green" data-posted-draft="' + d.num + '">Posted it</button>')
+        + (dlink ? '<button type="button" class="btn" data-url="' + esc(dlink) + '">Go there ↗</button>' : '')
+        + '<button type="button" class="btn" data-copy-draft="' + dnum + '">Copy</button>'
+        + '<button type="button" class="btn primary" data-refine-draft="' + dnum + '">Refine in chat</button>'
+        + (d.sent ? '' : '<button type="button" class="btn green" data-posted-draft="' + dnum + '">Posted it</button>')
         + '</div><div class="dr-body">' + esc(body) + '</div></div>';
     }).join("");
 
@@ -555,7 +560,10 @@ html, body {
     }
     var urlBtn = e.target.closest("[data-url]");
     if (urlBtn) {
-      sendRequest("ui/open-link", { url: urlBtn.dataset.url }).catch(function () {});
+      var u = String(urlBtn.dataset.url || "").trim();
+      if (/^https?:\/\//i.test(u)) {
+        sendRequest("ui/open-link", { url: u }).catch(function () {});
+      }
       return;
     }
 

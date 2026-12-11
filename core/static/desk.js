@@ -1,6 +1,20 @@
 (function () {
   var key = "__DESK_KEY__";
-  if (location.protocol !== "http:" || key.indexOf("DESK_KEY") > -1) return;
+  if ((!key || key.indexOf("DESK_KEY") > -1) && document.querySelector) {
+    var km = document.querySelector('meta[name="desk-key"]');
+    if (km && km.content) key = km.content;
+  }
+  if (location.protocol !== "http:" || !key || key.indexOf("DESK_KEY") > -1) return;
+  function authHeaders(extra) {
+    var h = {};
+    if (extra) {
+      for (var k in extra) {
+        if (Object.prototype.hasOwnProperty.call(extra, k)) h[k] = extra[k];
+      }
+    }
+    if (key && key.indexOf("DESK_KEY") < 0) h["X-Desk-Key"] = key;
+    return h;
+  }
   var runners = [].slice.call(document.querySelectorAll("[data-run]"));
   var login = document.getElementById("login");
   var link = document.getElementById("login-link");
@@ -121,7 +135,7 @@
 
   function triggerScout() {
     if (autoMins <= 0 || started || pending()) return;
-    fetch("/api/scout?k=" + encodeURIComponent(key), { method: "POST" })
+    fetch("/api/scout", { method: "POST", headers: authHeaders() })
       .then(function () { later(400); })
       .catch(function () {});
   }
@@ -393,7 +407,7 @@
       b.textContent = b.dataset.busy;
       started = true;
       say("Starting\u2026");
-      fetch(b.dataset.run + "?k=" + encodeURIComponent(key), { method: "POST" })
+      fetch(b.dataset.run, { method: "POST", headers: authHeaders() })
         .then(function (r) {
           if (r.status !== 409) return poll();
           // Refused, because something is already going. Say what, rather than
@@ -421,7 +435,7 @@
       message: "Checking connections\u2026",
       db: lastStatusSnap && lastStatusSnap.db ? lastStatusSnap.db : undefined
     });
-    fetch("/api/login?k=" + encodeURIComponent(key), { method: "POST" })
+    fetch("/api/login", { method: "POST", headers: authHeaders() })
       .then(function () { later(300); })
       .catch(function () {
         login.disabled = false;
@@ -547,7 +561,7 @@
     scoutNowBtn.addEventListener("click", function () {
       closeSyncPop();
       chip("Checking", "Checking Asana and Slack\u2026", [["rn-doing", "Asana & Slack\u2026"]]);
-      fetch("/api/scout?force=1&k=" + encodeURIComponent(key), { method: "POST" })
+      fetch("/api/scout?force=1", { method: "POST", headers: authHeaders() })
         .then(function () { later(400); })
         .catch(function () { say("could not reach the desk server", "bad"); });
     });
@@ -567,7 +581,7 @@
       if (chkWhen && dbLoginBtn.hasAttribute("data-db-login")) {
         chkWhen.textContent = "Approve Okta login in your browser\u2026";
       }
-      fetch("/api/db-login?k=" + encodeURIComponent(key), { method: "POST" })
+      fetch("/api/db-login", { method: "POST", headers: authHeaders() })
         .then(function () { later(1000); setTimeout(function () { dbLoginBtn.disabled = false; }, 6000); })
         .catch(function () { dbLoginBtn.disabled = false; dbLoginBtn.textContent = "Log in"; });
       return;
@@ -577,7 +591,7 @@
       calBtn.disabled = true;
       var calSaid = document.getElementById("sp-cal-said");
       if (calSaid) calSaid.textContent = "Syncing\u2026";
-      fetch("/api/calendar?k=" + encodeURIComponent(key), { method: "POST" })
+      fetch("/api/calendar", { method: "POST", headers: authHeaders() })
         .then(function () { setTimeout(function () { calBtn.disabled = false; loadActivity(); }, 4000); })
         .catch(function () { calBtn.disabled = false; });
       return;
@@ -672,12 +686,25 @@
   (function () {
     var list, when, note, go;
     var watching = null;
+    var sawRunning = false;
+    var emptyPolls = 0;
     function parts() {
       go = document.querySelector("[data-check]");
       list = document.querySelector(".chk-rows");
       when = document.querySelector(".chk-when");
       note = document.querySelector(".chk-note");
       return !!(go && list && when && note);
+    }
+
+    function stopWatching(label, msg) {
+      if (watching) { clearInterval(watching); watching = null; }
+      sawRunning = false;
+      emptyPolls = 0;
+      if (parts()) {
+        go.disabled = false;
+        if (label) go.textContent = label;
+        if (msg !== undefined) when.textContent = msg;
+      }
     }
 
     function draw(h) {
@@ -693,12 +720,13 @@
       }).join("");
       note.textContent = h.note || "";
       if (h.state === "running") {
+        sawRunning = true;
+        emptyPolls = 0;
         when.textContent = "Checking\u2026 " + rows.length + " of about 6";
       } else if (h.state === "done") {
-        when.textContent = "Checked at " + (h.at || "");
-        go.disabled = false;
-        go.textContent = "Test again";
-        if (watching) { clearInterval(watching); watching = null; }
+        stopWatching("Test again", "Checked at " + (h.at || ""));
+      } else {
+        stopWatching("Test connections", h.state === "idle" ? "Check stopped" : "");
       }
     }
 
@@ -710,33 +738,37 @@
 
     function follow() {
       fetch("/api/status").then(function (r) { return r.json(); }).then(function (s) {
-        if (s.health) draw(s.health);
-      }).catch(function () {
-        if (parts()) {
-          when.textContent = "lost the desk server";
-          go.disabled = false;
+        if (s.health) {
+          draw(s.health);
+          return;
         }
-        if (watching) { clearInterval(watching); watching = null; }
+        emptyPolls += 1;
+        if (sawRunning || emptyPolls >= 5) {
+          stopWatching("Test connections", "Check interrupted");
+        }
+      }).catch(function () {
+        stopWatching("Test connections", "lost the desk server");
       });
     }
 
     document.addEventListener("click", function (e) {
       if (!e.target.closest("[data-check]")) return;
       if (!parts()) return;
+      if (watching) { clearInterval(watching); watching = null; }
+      sawRunning = false;
+      emptyPolls = 0;
       go.disabled = true;
       go.textContent = "Checking";
       note.textContent = "";
       list.innerHTML = "";
       when.textContent = "Starting\u2026";
-      fetch("/api/check?k=" + encodeURIComponent(key), { method: "POST" })
+      fetch("/api/check", { method: "POST", headers: authHeaders() })
         .then(function () {
           if (!watching) watching = setInterval(follow, 900);
           follow();
         })
         .catch(function () {
-          go.disabled = false;
-          go.textContent = "Test connections";
-          when.textContent = "could not reach the desk server";
+          stopWatching("Test connections", "could not reach the desk server");
         });
     });
   })();
@@ -785,9 +817,9 @@
     hush();
     var card = bubble.closest(".ask");
     if (card) touched[card.dataset.ask] = true;
-    fetch("/api/forget?k=" + encodeURIComponent(key), {
+    fetch("/api/forget", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ id: x.dataset.forget })
     }).then(function (r) {
       if (!r.ok) throw new Error("the desk server kept it");
@@ -1226,16 +1258,25 @@
           '<p class="qe-fbody">' + esc(f.detail || "") + '</p></li>';
       }).join("") + '</ol>';
     }
+    function safeHref(u) {
+      u = String(u == null ? "" : u).trim();
+      if (!u || u.indexOf("//") === 0) return "";
+      return /^(?:https?:\/\/|\/doc\/)/i.test(u) ? u : "";
+    }
     if (Array.isArray(j.files) && j.files.length) {
-      html += '<div class="qe-shots">' + j.files.map(function (v) {
-        var fb = v.fallback && v.fallback !== v.href
-          ? ' data-fb="' + esc(v.fallback) + '" onerror="if(this.dataset.fb&&this.src!==this.dataset.fb){this.src=this.dataset.fb;var a=this.closest(\'a\');if(a)a.href=this.dataset.fb}"'
+      var shots = j.files.map(function (v) {
+        var href = safeHref(v && v.href);
+        if (!href) return "";
+        var fallback = safeHref(v && v.fallback);
+        var fb = fallback && fallback !== href
+          ? ' data-fb="' + esc(fallback) + '"'
           : '';
-        return '<a class="qe-shot" href="' + esc(v.href) + '" data-lightbox="' + esc(v.label || "Screenshot") + '"' +
+        return '<a class="qe-shot" href="' + esc(href) + '" data-lightbox="' + esc(v.label || "Screenshot") + '"' +
           ' data-caption="' + esc(v.caption || "") + '" target="_blank" rel="noopener">' +
-          '<img src="' + esc(v.href) + '" alt="' + esc(v.label || "") + '" loading="lazy"' + fb + '>' +
+          '<img src="' + esc(href) + '" alt="' + esc(v.label || "") + '" loading="lazy"' + fb + '>' +
           '<span>' + esc(v.label || "Screenshot") + '</span></a>';
-      }).join("") + '</div>';
+      }).filter(Boolean);
+      if (shots.length) html += '<div class="qe-shots">' + shots.join("") + '</div>';
     }
     if (j.suggested_prompt) {
       html += '<div class="qe-suggest">' +
@@ -1319,9 +1360,9 @@
     if (!histEl) return;
     var body = qeSlotBody(tray);
     body.history = true;
-    fetch("/api/quick-edit?k=" + encodeURIComponent(key), {
+    fetch("/api/quick-edit", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(body)
     }).then(function (r) { return r.json(); }).then(function (j) {
       var turns = (j && Array.isArray(j.turns)) ? j.turns : [];
@@ -1417,9 +1458,9 @@
     body.quote = quote;
     body.images = imgs;
     inflight += 1;
-    fetch("/api/quick-edit?k=" + encodeURIComponent(key), {
+    fetch("/api/quick-edit", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(body)
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
@@ -1554,9 +1595,9 @@
       if (!hTray || !window.confirm("Forget this card's Ask/Revise conversation?")) return;
       var hBody = qeSlotBody(hTray);
       hBody.clear_history = true;
-      fetch("/api/quick-edit?k=" + encodeURIComponent(key), {
+      fetch("/api/quick-edit", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(hBody)
       }).then(function (r) {
         if (!r.ok) throw new Error("clear failed");
@@ -1604,9 +1645,9 @@
       undoBtn.disabled = true;
       undoBtn.textContent = "Undoing\u2026";
       inflight += 1;
-      fetch("/api/quick-edit?k=" + encodeURIComponent(key), {
+      fetch("/api/quick-edit", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ undo: undoBtn.dataset.qeUndo })
       }).then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (j) {
@@ -1851,7 +1892,7 @@
     if (forceCopy) {
       setBtnText("Copying\u2026");
       var ctxUrl = "/api/context?ref=" + encodeURIComponent(ref) + (draftNum ? "&draft=" + encodeURIComponent(draftNum) : "");
-      fetch(ctxUrl).then(function (r) {
+      fetch(ctxUrl, { headers: authHeaders() }).then(function (r) {
         if (!r.ok) throw new Error("context failed");
         return r.json();
       }).then(function (j) {
@@ -1868,9 +1909,9 @@
     }
 
     setBtnText("Opening " + meta.name + "\u2026");
-    fetch("/api/open-ai?k=" + encodeURIComponent(key), {
+    fetch("/api/open-ai", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         target: target,
         ref: ref,
@@ -2036,9 +2077,9 @@
   function ask(ref, question, parent, li, model, images) {
     var payload = { ref: ref, question: question, parent: parent || "", model: model || "" };
     if (images && images.length) payload.images = images;
-    return fetch("/api/ask?k=" + encodeURIComponent(key), {
+    return fetch("/api/ask", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(payload)
     }).then(function (r) {
       if (!r.ok) {
@@ -2118,9 +2159,9 @@
     ask(box.dataset.ask, question, fresh.dataset.parent, fresh, sel ? sel.value : "").then(function () {
       if (!old) return;
       hush();
-      return fetch("/api/forget?k=" + encodeURIComponent(key), {
+      return fetch("/api/forget", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ id: old })
       }).catch(function () { say("could not forget the failed one", "bad"); });
     }).catch(function (err) { failBubble(fresh, err.message); });
@@ -2146,9 +2187,9 @@
     var wait = li.querySelector(".qa-wait");
     if (wait) wait.remove();
     say("Stopped");
-    fetch("/api/cancel?k=" + encodeURIComponent(key), {
+    fetch("/api/cancel", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ id: id })
     }).catch(function () { say("could not reach the desk server", "bad"); });
   });
@@ -2163,9 +2204,9 @@
     var row = b.closest(".qa-acts");
     [].forEach.call(row.querySelectorAll(".qa-act"), function (o) { o.disabled = true; });
     b.classList.add("busy");
-    fetch("/api/act?k=" + encodeURIComponent(key), {
+    fetch("/api/act", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         id: b.dataset.act, n: b.dataset.actN, verb: b.dataset.actVerb, who: b.dataset.actWho
       })
@@ -2283,9 +2324,9 @@
     if (!window.confirm(all ? "Clear every conversation on the desk, on every card? This cannot be undone."
                             : "Clear this conversation (" + n + " " + (n === 1 ? "question" : "questions") + ")?")) return;
     hush();
-    fetch("/api/forget?k=" + encodeURIComponent(key), {
+    fetch("/api/forget", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(all ? { all: true } : { ref: ref })
     }).then(function (r) {
       if (!r.ok) throw new Error("the desk server kept them");
@@ -2498,7 +2539,7 @@
     if (!b || b.getAttribute("aria-busy") === "true") return;
     b.setAttribute("aria-busy", "true");
     b.textContent = "Reading calendar";
-    fetch("/api/calendar?k=" + encodeURIComponent(key), { method: "POST" }).then(function (r) {
+    fetch("/api/calendar", { method: "POST", headers: authHeaders() }).then(function (r) {
       if (!r.ok) throw new Error("the desk server would not read the calendar");
       if (!calWatch) calWatch = setInterval(function () { calFollow(b); }, 2000);
     }).catch(function (err) {
@@ -2515,9 +2556,9 @@
     if (!b || b.getAttribute("aria-busy") === "true") return;
     b.setAttribute("aria-busy", "true");
     b.textContent = "Setting";
-    fetch("/api/asana-status?k=" + encodeURIComponent(key), {
+    fetch("/api/asana-status", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ ticket: b.getAttribute("data-asana-status") })
     }).then(function (r) {
       return r.json().then(function (j) { return { ok: r.ok, j: j }; });
@@ -2701,9 +2742,9 @@
     var body = { n: n, verb: verb, who: who || "", before: before || null };
     for (var f in extra || {}) if (Object.hasOwn(extra, f)) body[f] = extra[f];
     inflight += 1;
-    return fetch("/api/tick?k=" + encodeURIComponent(key), {
+    return fetch("/api/tick", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(body)
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {

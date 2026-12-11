@@ -6,6 +6,17 @@
   // more than one. localStorage stays as the copy a page opened from disk uses.
   var P=window.deskPrefs||{};
   var KEY='__DESK_KEY__';
+  if((!KEY||KEY.indexOf('DESK_KEY')>-1)&&document.querySelector){
+    var km=document.querySelector('meta[name="desk-key"]');
+    if(km&&km.content)KEY=km.content;
+  }
+  var hasKey=!!(KEY&&KEY.indexOf('DESK_KEY')<0);
+  function keyHeaders(extra){
+    var h={};
+    if(extra)for(var k in extra)if(Object.prototype.hasOwnProperty.call(extra,k))h[k]=extra[k];
+    if(hasKey)h['X-Desk-Key']=KEY;
+    return h;
+  }
   var sendTimer=null,unsent={};
   function getPref(k){
     if(Object.prototype.hasOwnProperty.call(P,k))return P[k];
@@ -20,11 +31,42 @@
     clearTimeout(sendTimer);
     sendTimer=setTimeout(function(){
       var body=JSON.stringify(unsent);unsent={};
-      fetch('/api/prefs?k='+encodeURIComponent(KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:body})
+      fetch('/api/prefs',{method:'POST',headers:keyHeaders({'Content-Type':'application/json'}),body:body})
         .catch(function(){});
     },400);
   }
   window.deskPref={get:getPref,set:setPref};
+
+  // Image load-error fallback (replaces inline onerror="..." attributes).
+  // Error events do not bubble, so listen in the capture phase.
+  function safeFallbackUrl(u){
+    u=String(u==null?'':u).trim();
+    if(!u||u.indexOf('//')===0)return '';
+    return /^(?:https?:\/\/|\/doc\/|\.\.\/docs\/)/i.test(u)?u:'';
+  }
+  function handleImgError(img){
+    if(!img||img.tagName!=='IMG')return;
+    if(img.dataset&&img.dataset.errRemove){
+      if(img.parentNode)img.remove();
+      return;
+    }
+    if(img.dataset&&img.dataset.fb&&!img.dataset.fbApplied){
+      var fb=safeFallbackUrl(img.dataset.fb);
+      img.dataset.fbApplied='1';
+      if(fb&&img.getAttribute('src')!==fb){
+        img.src=fb;
+        var a=img.closest?img.closest('a'):null;
+        if(a)a.href=fb;
+      }
+    }
+  }
+  document.addEventListener('error',function(e){handleImgError(e.target)},true);
+  if(document.querySelectorAll){
+    var failedImgs=document.querySelectorAll('img[data-err-remove],img[data-fb]')||[];
+    for(var fi=0;fi<failedImgs.length;fi++){
+      if(failedImgs[fi].complete&&failedImgs[fi].naturalWidth===0)handleImgError(failedImgs[fi]);
+    }
+  }
   // A browser that remembered things before the server did hands them over
   // once, so the first load after this change keeps their theme and their folds.
   try{
@@ -335,7 +377,9 @@
       instantScrollTo(p.y);
     }
   }
+  var scrollTimer=null;
   function saveBeforeReload(){
+    if(scrollTimer){clearTimeout(scrollTimer);scrollTimer=null}
     try{
       sessionStorage.setItem('desk-place',JSON.stringify(takePlace()));
       sessionStorage.setItem('desk-auto-reload','1');
@@ -357,15 +401,15 @@
       }
     }
   }catch(e){}
-  var scrollRaf=0;
   window.addEventListener('scroll',function(){
-    if(scrollRaf)return;
-    scrollRaf=(typeof requestAnimationFrame==='function'?requestAnimationFrame:function(fn){return setTimeout(fn,60)})(function(){
-      scrollRaf=0;
+    clearTimeout(scrollTimer);
+    scrollTimer=setTimeout(function(){
+      scrollTimer=null;
       try{sessionStorage.setItem('desk-place',JSON.stringify(takePlace()))}catch(e){}
-    });
+    },200);
   },{passive:true});
   window.addEventListener('beforeunload',function(){
+    if(scrollTimer){clearTimeout(scrollTimer);scrollTimer=null}
     try{sessionStorage.setItem('desk-place',JSON.stringify(takePlace()))}catch(e){}
   });
 
@@ -692,7 +736,7 @@
     if(!b)return;
     var label=b.textContent;
     b.disabled=true;b.textContent='Loading…';
-    fetch('/api/events?ref='+encodeURIComponent(b.dataset.events))
+    fetch('/api/events?ref='+encodeURIComponent(b.dataset.events),hasKey?{headers:keyHeaders()}:undefined)
       .then(function(r){
         if(!r.ok)throw new Error(r.status);
         return r.text();
