@@ -158,6 +158,9 @@ def activate_client(slug: str) -> Path:
     for mod_name, attrs in (
         ("board", {"BOARD": STATE_DIR / "board.json", "LOCKFILE": STATE_DIR / "board.lock"}),
         ("serve", {"BOARD": STATE_DIR / "board.json", "ASKS": STATE_DIR / "asks.json", "LOCK": STATE_DIR / "refresh.lock"}),
+        ("serve_agent", {"BOARD": STATE_DIR / "board.json", "LOCK": STATE_DIR / "refresh.lock"}),
+        ("serve_asks", {"BOARD": STATE_DIR / "board.json", "ASKS": STATE_DIR / "asks.json"}),
+        ("serve_ai", {"BOARD": STATE_DIR / "board.json"}),
         ("setup", {"CONFIG": CONFIG, "PROFILE": PROFILE}),
         ("setup_page", {"BOARD": STATE_DIR / "board.json", "LOG": LOGS_DIR / "setup.log"}),
         ("keep", {"BOARD": STATE_DIR / "board.json", "HISTORY": STATE_DIR / "history"}),
@@ -380,6 +383,11 @@ def _prefs() -> dict:
         _prefs_cache = io_util.CachedJson(target)
     data = _prefs_cache.load({}, copy_value=False)
     return data if isinstance(data, dict) else {}
+
+
+def invalidate_prefs_cache() -> None:
+    if _prefs_cache is not None:
+        _prefs_cache.invalidate()
 
 
 def _claude_settings() -> dict:

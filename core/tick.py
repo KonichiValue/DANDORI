@@ -31,6 +31,7 @@ import argparse
 import copy
 import sys
 from datetime import timedelta
+from typing import Callable
 
 import board as B
 import io_util
@@ -212,6 +213,91 @@ def step(item: dict, k: int, untick: bool = False) -> str:
     return ""
 
 
+def apply_move(
+    ids: list[str],
+    *,
+    note: str = "",
+    waiting: str = "",
+    chase: str = "",
+    mine: bool = False,
+    sent: bool = False,
+    dropped: bool = False,
+    undo: bool = False,
+    draft: int | None = None,
+    step_num: int | None = None,
+    rebuild_fn: Callable[[], object] | None = None,
+    remind: bool = True,
+) -> tuple[bool, str, dict | None]:
+    """Apply a tick transition in-process, save the board, and rebuild outputs.
+
+    Shared by the CLI (`main()`) and `serve.py` so UI clicks execute in-process
+    with identical history, draft, step, and backup semantics.
+    """
+    if not B.BOARD.exists():
+        return False, f"no board yet. Run: {settings.command()} refresh", None
+    data = B.load()
+    missing = [i for i in ids if B.by_id(data, i)[1] is None]
+    if missing:
+        return False, f"no item numbered {', '.join(missing)}", None
+
+    people.load(data)
+    for ident in ids:
+        ticket, item = B.by_id(data, ident)
+        if step_num is not None:
+            problem = step(item, step_num, undo)
+            if problem:
+                return False, f"{ident}: {problem}", None
+            continue
+        if draft is not None:
+            problem = posted(
+                item, draft, waiting or "", note, chase, sent, ticket=ticket
+            )
+            if problem:
+                return False, f"{ident}: {problem}", None
+            continue
+        if undo or mine:
+            item.pop("hold", None)
+            item.pop("waits_on", None)
+            item["sent_by_you"] = False
+            B.set_state(item, "todo", note)
+            continue
+        if waiting:
+            item["sent_by_you"] = True
+            B.set_state(item, "waiting", note, who=waiting)
+            # Every wait gets a day, or it drops off the week strip and nobody
+            # chases it. Two working days is the follow-up nudge most tools
+            # default to; --chase overrides it.
+            item["waits_on"]["chase_on"] = chase or working_days_on(2)
+        elif dropped:
+            B.set_state(item, "dropped", note)
+        elif sent:
+            B.set_state(item, "sent", note)
+        elif chase:
+            # --chase on its own: set the chase date on an item already waiting,
+            # without moving its state or resetting how long it has been there.
+            # `waits_on` may be null on a job that was never with anyone.
+            if not isinstance(item.get("waits_on"), dict):
+                item["waits_on"] = {}
+            item["waits_on"]["chase_on"] = chase
+        else:
+            B.set_state(item, "done", note)
+
+    # Snapshot before writing, the same as every agent run does. tick.py is the
+    # most frequent writer, so it should not be the one without a way back.
+    keep.keep("tick")
+    try:
+        B.save(data)
+    except ValueError as exc:
+        return False, str(exc), None
+    if rebuild_fn is not None:
+        rebuild_fn()
+    else:
+        rebuild()
+    if remind:
+        notify.sync_reminders_bg()
+    return True, "", data
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -251,7 +337,6 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    data = B.load()
     if not B.BOARD.exists():
         print(f"no board yet. Run: {settings.command()} refresh", file=sys.stderr)
         return 1
@@ -266,64 +351,25 @@ def main() -> int:
             return 0
 
     if not args.ids:
-        show(data)
+        show(B.load(track_base=False))
         return 0
 
-    missing = [i for i in args.ids if B.by_id(data, i)[1] is None]
-    if missing:
-        print(f"no item numbered {', '.join(missing)}", file=sys.stderr)
+    ok, err, data = apply_move(
+        args.ids,
+        note=args.note,
+        waiting=args.waiting or "",
+        chase=args.chase,
+        mine=args.mine,
+        sent=args.sent,
+        dropped=args.dropped,
+        undo=args.undo,
+        draft=args.draft,
+        step_num=args.step,
+    )
+    if not ok:
+        print(err, file=sys.stderr)
         return 1
-
-    people.load(data)
-    for ident in args.ids:
-        ticket, item = B.by_id(data, ident)
-        if args.step is not None:
-            problem = step(item, args.step, args.undo)
-            if problem:
-                print(f"{ident}: {problem}", file=sys.stderr)
-                return 1
-            continue
-        if args.draft is not None:
-            problem = posted(
-                item, args.draft, args.waiting or "", args.note, args.chase, args.sent, ticket=ticket
-            )
-            if problem:
-                print(f"{ident}: {problem}", file=sys.stderr)
-                return 1
-            continue
-        if args.undo or args.mine:
-            item.pop("hold", None)
-            item.pop("waits_on", None)
-            item["sent_by_you"] = False
-            B.set_state(item, "todo", args.note)
-            continue
-        if args.waiting:
-            item["sent_by_you"] = True
-            B.set_state(item, "waiting", args.note, who=args.waiting)
-            # Every wait gets a day, or it drops off the week strip and nobody
-            # chases it. Two working days is the follow-up nudge most tools
-            # default to; --chase overrides it.
-            item["waits_on"]["chase_on"] = args.chase or working_days_on(2)
-        elif args.dropped:
-            B.set_state(item, "dropped", args.note)
-        elif args.sent:
-            B.set_state(item, "sent", args.note)
-        elif args.chase:
-            # --chase on its own: set the chase date on an item already waiting,
-            # without moving its state or resetting how long it has been there.
-            # `waits_on` may be null on a job that was never with anyone.
-            if not isinstance(item.get("waits_on"), dict):
-                item["waits_on"] = {}
-            item["waits_on"]["chase_on"] = args.chase
-        else:
-            B.set_state(item, "done", args.note)
-
-    # Snapshot before writing, the same as every agent run does. tick.py is the
-    # most frequent writer, so it should not be the one without a way back.
-    keep.keep("tick")
-    B.save(data)
-    rebuild()
-    notify.sync_reminders_bg()
+    assert data is not None
     # A person at a terminal wants the whole list back. An agent or the page
     # wants to know the move landed, and the whole list is 24KB it then re-reads
     # on every later turn of its run, so it gets the moved items only.

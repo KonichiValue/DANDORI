@@ -798,6 +798,207 @@ def _check_digest_hoisting_and_doctor() -> list[str]:
     return bad
 
 
+def _check_serve_decomposition_and_flock() -> list[str]:
+    """Verify Track 4 module re-exports, dead chat removal, CachedJson asks,
+    render.stamps() parity, pre-flight flock mutual exclusion, and in-process act_on."""
+    bad: list[str] = []
+    import agent
+    import board as B
+    import notify
+    import render
+    import serve
+    import serve_agent
+    import serve_ai
+    import serve_asks
+    import settings
+    import subprocess
+
+    # 1. Dead chat cleanup
+    if (ROOT / "core" / "render_chat.py").exists():
+        bad.append("retired core/render_chat.py still exists")
+    if "render_chat" in serve._RENDER_MODS:
+        bad.append("render_chat still listed in serve._RENDER_MODS")
+
+    # 2. Module re-exports from serve.py
+    expected_exports = (
+        "run_agent",
+        "acquire_sweep_lock",
+        "lock_held",
+        "run_stream",
+        "start_login",
+        "sync_status_info",
+        "board_checked_at",
+        "load_asks",
+        "save_ask",
+        "forget_ask",
+        "clear_asks",
+        "pending_asks",
+        "act_on",
+        "ask_context",
+        "open_in_ai",
+        "_launch_in_terminal",
+        "AI_TARGETS",
+    )
+    for name in expected_exports:
+        if not hasattr(serve, name):
+            bad.append(f"serve.py missing re-exported symbol {name}")
+    if serve.run_agent is not serve_agent.run_agent:
+        bad.append("serve.run_agent is not re-exported from serve_agent")
+    if serve.load_asks is not serve_asks.load_asks:
+        bad.append("serve.load_asks is not re-exported from serve_asks")
+    if serve.open_in_ai is not serve_ai.open_in_ai:
+        bad.append("serve.open_in_ai is not re-exported from serve_ai")
+
+    # 3. Single-pass render.stamps() matches legacy render.stamp(True/False)
+    full_s, board_s = render.stamps()
+    if full_s != render.stamp(True) or board_s != render.stamp(False):
+        bad.append("render.stamps() diverged from render.stamp(True/False)")
+
+    # 4. Pre-flight flock mutual exclusion in run_agent()
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        lock_file = tmp / "state" / "refresh.lock"
+        tmp_dir = tmp / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        stale_marker = tmp_dir / "keep-during-contend.json"
+        stale_marker.write_text("{}", encoding="utf-8")
+
+        entered_preflight = threading.Event()
+        release_preflight = threading.Event()
+        preflight_calls = 0
+
+        class FakeRunner:
+            name = "fake"
+
+            def wait_for_credential(self, say=None, fresh=False):
+                nonlocal preflight_calls
+                preflight_calls += 1
+                entered_preflight.set()
+                release_preflight.wait(timeout=5.0)
+                return False
+
+        job_messages: list[tuple[str, str]] = []
+        orig_set_job = serve_agent.set_job
+
+        def capture_set_job(state, message="", *args, **kwargs):
+            job_messages.append((state, message))
+            orig_set_job(state, message, *args, **kwargs)
+
+        with (
+            mock.patch.object(serve, "LOCK", lock_file),
+            mock.patch.object(serve_agent, "LOCK", lock_file),
+            mock.patch.object(settings, "TMP_DIR", tmp_dir),
+            mock.patch.object(agent, "pick", return_value=FakeRunner()),
+            mock.patch.object(serve_agent, "blockers", return_value=(["account"], "locked")),
+            mock.patch.object(serve_agent, "set_job", side_effect=capture_set_job),
+        ):
+            t1 = threading.Thread(target=serve.run_agent, args=("refresh",))
+            t1.start()
+            if not entered_preflight.wait(timeout=3.0):
+                bad.append("first run_agent did not reach pre-flight")
+            else:
+                if not serve.lock_held():
+                    bad.append("lock_held() returned False while first run_agent held pre-flight flock")
+                # Recreate marker to ensure second contending run_agent does NOT unlink tmp files before lock
+                stale_marker.write_text("{}", encoding="utf-8")
+                t2 = threading.Thread(target=serve.run_agent, args=("refresh",))
+                t2.start()
+                t2.join(timeout=3.0)
+                if not stale_marker.exists():
+                    bad.append("second run_agent touched tmp/*.json before acquiring flock")
+                if preflight_calls != 1:
+                    bad.append(f"second run_agent entered pre-flight while flock was held (calls={preflight_calls})")
+                if not any("already running" in msg for _, msg in job_messages):
+                    bad.append(f"contending run_agent did not report already running: {job_messages}")
+            release_preflight.set()
+            t1.join(timeout=3.0)
+
+            if serve.lock_held():
+                bad.append("lock_held() remained True after run_agent exited")
+            if lock_file.exists() and lock_file.stat().st_size != 0:
+                bad.append("refresh.lock was not truncated to 0 bytes after release")
+            with serve.acquire_sweep_lock("refresh"):
+                if not serve.lock_held():
+                    bad.append("lock_held() returned False inside acquire_sweep_lock")
+            if serve.lock_held():
+                bad.append("lock_held() remained True after acquire_sweep_lock exited")
+
+        # 5. CachedJson asks store + 0o600 permissions + in-process act_on
+        asks_path = tmp / "state" / "asks.json"
+        board_path = tmp / "state" / "board.json"
+        board_lock = tmp / "state" / "board.lock"
+        out_dir = tmp / "output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        io_util.atomic_write_text(
+            board_path,
+            json.dumps({
+                "checked_at": "2026-12-11T09:00:00+09:00",
+                "next_id": 10,
+                "tickets": [{
+                    "id": "t1",
+                    "ref": "ACT-1",
+                    "title_en": "Act On Test",
+                    "items": [{
+                        "id": 9,
+                        "title": "Close me",
+                        "state": "todo",
+                        "urgency": "today",
+                        "done_when": "Done",
+                    }],
+                    "events": [],
+                }],
+            }),
+            mode=0o600,
+        )
+        with (
+            mock.patch.object(serve, "ASKS", asks_path),
+            mock.patch.object(serve_asks, "ASKS", asks_path),
+            mock.patch.object(serve, "BOARD", board_path),
+            mock.patch.object(serve_asks, "BOARD", board_path),
+            mock.patch.object(B, "BOARD", board_path),
+            mock.patch.object(B, "LOCKFILE", board_lock),
+            mock.patch.object(settings, "OUTPUT_DIR", out_dir),
+            mock.patch.object(notify, "sync_reminders_bg", lambda: None),
+        ):
+            serve.invalidate_asks_cache()
+            serve.invalidate_render_cache()
+            serve.save_ask({
+                "id": "a1",
+                "ref": "item:9",
+                "question": "Can we close 9?",
+                "state": "answered",
+                "answer": "Yes.\n\nACTION: tick 9 done",
+                "asked_at": "2026-12-11 09:05",
+            })
+            asks_mode = stat.S_IMODE(asks_path.stat().st_mode)
+            if asks_mode != 0o600:
+                bad.append(f"asks.json mode is {oct(asks_mode)}, expected 0o600")
+            if len(serve.load_asks()) != 1:
+                bad.append("load_asks() did not see saved ask after cache invalidation")
+
+            orig_subproc_run = subprocess.run
+
+            def block_tick_subproc(*args, **kwargs):
+                cmd = args[0] if args else kwargs.get("args", ())
+                if any("tick.py" in str(a) for a in cmd):
+                    raise AssertionError(f"act_on unexpectedly spawned tick.py: {cmd!r}")
+                return orig_subproc_run(*args, **kwargs)
+
+            with mock.patch.object(subprocess, "run", side_effect=block_tick_subproc):
+                code, res = serve.act_on({"id": "a1", "n": "9", "verb": "done", "who": ""})
+            if code != 200 or "Marked 9 done" not in str(res.get("acted_on", "")):
+                bad.append(f"in-process act_on failed: code={code} res={res}")
+            after = B.load(board_path, track_base=False)
+            if after["tickets"][0]["items"][0].get("state") != "done":
+                bad.append("in-process act_on did not update item 9 to done")
+            if serve.forget_ask("a1") != 1 or serve.load_asks() != []:
+                bad.append("forget_ask() did not invalidate asks cache")
+            serve.invalidate_asks_cache()
+            serve.invalidate_render_cache()
+
+    return bad
+
+
 def main() -> int:
     problems = (
         _check_io_util()
@@ -809,6 +1010,7 @@ def main() -> int:
         + _check_audit_and_iso_fixes()
         + _check_quick_edit_and_mcp_and_agent()
         + _check_digest_hoisting_and_doctor()
+        + _check_serve_decomposition_and_flock()
     )
     for p in problems:
         print(f"FAIL: {p}")

@@ -419,7 +419,7 @@
   function grow(t){
     // A line that grows with what the owner writes, up to a point, the way every chat
     // composer does. A fixed four-row box is either too big or too small.
-    if(!t||t.tagName!=='TEXTAREA'||!t.closest('.ask,.chat-box'))return;
+    if(!t||t.tagName!=='TEXTAREA'||!t.closest('.ask'))return;
     t.style.height='auto';
     t.style.height=Math.min(t.scrollHeight+2,260)+'px';
   }

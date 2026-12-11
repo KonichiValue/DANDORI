@@ -317,6 +317,21 @@ def core_invariants_hold() -> list[str]:
     ] or ["tests/core_invariants.py failed"]
 
 
+def render_security_holds() -> list[str]:
+    """Renderer XSS/URL escaping and single-pass formatting invariants hold."""
+    done = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "render_security.py")],
+        capture_output=True, text=True, check=False, cwd=ROOT,
+    )
+    if done.returncode == 0:
+        return []
+    return [
+        line.removeprefix("FAIL: ").strip()
+        for line in (done.stdout + done.stderr).splitlines()
+        if line.startswith("FAIL:")
+    ] or ["tests/render_security.py failed"]
+
+
 def _render_board_pair(
     data: dict,
     render,
@@ -795,6 +810,7 @@ CHECKS = (
     ("The page server stays on this Mac", local_server_stays_local),
     ("The background scout loses nothing and never loops", scout_delta_holds),
     ("Security boundaries and safe I/O invariants hold", core_invariants_hold),
+    ("Renderer XSS escaping and formatting invariants hold", render_security_holds),
     ("The local MCP bridge answers cleanly", mcp_server_holds),
     ("The board is the shape the renderers expect", board_shape),
     ("Spoken lines carry their readings", furigana_present),

@@ -224,7 +224,6 @@
     // for. Losing what the owner was typing to a helpful refresh would be worse than
     // the staleness it fixes.
     var half = [].slice.call(document.querySelectorAll(".ask textarea,.qe-in"))
-      .concat([].slice.call(document.querySelectorAll(".chat-box textarea")))
       .some(function (t) { return t.value.trim(); })
       || !!document.querySelector(".ask-imgs:not([hidden])");
     // The reply line under an answer is always there, so only an open box at
@@ -782,7 +781,7 @@
   // not in the document yet: reaching for them here found nothing, which left
   // every card with the clipboard fallback and no way to actually send.
   function showSends() {
-    [].forEach.call(document.querySelectorAll("[data-ask-send],[data-chat-toggle],[data-chat-open],[data-chat-cursor]"), function (b) {
+    [].forEach.call(document.querySelectorAll("[data-ask-send]"), function (b) {
       b.hidden = false;
     });
     [].forEach.call(document.querySelectorAll(".ask-copy"), function (b) {
@@ -876,39 +875,34 @@
   // One card's conversation, fetched and swapped in. What the owner has typed into a
   // reply line survives it, and the screen does not move.
   // One conversation's markup, or null when the server would not draw it.
-  function thread(ref, chat) {
-    return fetch("/api/thread?ref=" + encodeURIComponent(ref) + (chat ? "&chat=1" : "")).then(function (r) {
+  function thread(ref) {
+    return fetch("/api/thread?ref=" + encodeURIComponent(ref)).then(function (r) {
       return r.ok ? r.text() : null;
     }).catch(function () { return null; });
   }
   function redraw(ref, fresh) {
-    var panel = chatBody();
-    var both = [thread(ref, false)];
-    if (panel && panel.dataset.ask === ref) both.push(thread(ref, true));
-    return Promise.all(both).then(function (got) {
-      var html = got[0];
+    return thread(ref).then(function (html) {
       if (html === null) throw new Error("no thread");
       var place = window.deskPlace ? window.deskPlace.take() : null;
-      if (got.length > 1 && got[1] !== null) drawChat(got[1], fresh);
       [].forEach.call(document.querySelectorAll(".ask[data-ask]"), function (box) {
-        if (box.dataset.ask !== ref || box.dataset.chat) return;
-        var thread = box.querySelector(".ask-thread");
-        if (!thread) return;
+        if (box.dataset.ask !== ref) return;
+        var threadEl = box.querySelector(".ask-thread");
+        if (!threadEl) return;
         var kept = {};
-        [].forEach.call(thread.querySelectorAll(".fu"), function (fu) {
+        [].forEach.call(threadEl.querySelectorAll(".fu"), function (fu) {
           var t = fu.querySelector("textarea");
           if (t && t.value.trim()) kept[fu.dataset.parent] = t.value;
         });
-        thread.innerHTML = html;
+        threadEl.innerHTML = html;
         for (var k in kept) {
-          var back = thread.querySelector('.fu[data-parent="' + k + '"] textarea');
+          var back = threadEl.querySelector('.fu[data-parent="' + k + '"] textarea');
           if (back) back.value = kept[k];
         }
         (fresh || []).forEach(function (id) {
-          var li = thread.querySelector('.qa[data-qa="' + id + '"]');
+          var li = threadEl.querySelector('.qa[data-qa="' + id + '"]');
           if (li) li.classList.add("fresh");
         });
-        var n = thread.querySelectorAll(".qa").length;
+        var n = threadEl.querySelectorAll(".qa").length;
         var count = box.querySelector(".ask-n");
         if (count) count.textContent = n + " asked";
       });
@@ -949,8 +943,6 @@
   // to, and the reply line moves down with it, the way the server draws it.
   function placeBubble(box, panel, li) {
     var thread = box.querySelector(".ask-thread");
-    var empty = thread && thread.querySelector(".chat-empty");
-    if (empty) empty.remove();
     if (panel.classList.contains("fu")) {
       var of = panel.closest(".qa");
       var list = of && of.classList.contains("kid") ? of.parentNode : null;
@@ -1084,7 +1076,7 @@
   }
   document.addEventListener("paste", function (e) {
     var panel = e.target && e.target.closest && (
-      e.target.closest(".qe-tray") || e.target.closest(".ask-box") || e.target.closest(".fu") || e.target.closest(".chat-box")
+      e.target.closest(".qe-tray") || e.target.closest(".ask-box") || e.target.closest(".fu")
     );
     if (!panel || !e.clipboardData || !e.clipboardData.items) return;
     var files = [];
@@ -1101,7 +1093,7 @@
   });
   document.addEventListener("drop", function (e) {
     var panel = e.target && e.target.closest && (
-      e.target.closest(".qe-tray") || e.target.closest(".ask-box") || e.target.closest(".fu") || e.target.closest(".chat-box")
+      e.target.closest(".qe-tray") || e.target.closest(".ask-box") || e.target.closest(".fu")
     );
     if (!panel || !e.dataTransfer || !e.dataTransfer.files) return;
     var files = [].slice.call(e.dataTransfer.files).filter(function (f) {
@@ -1114,14 +1106,14 @@
   });
   document.addEventListener("dragover", function (e) {
     var panel = e.target && e.target.closest && (
-      e.target.closest(".qe-tray") || e.target.closest(".ask-box") || e.target.closest(".fu") || e.target.closest(".chat-box")
+      e.target.closest(".qe-tray") || e.target.closest(".ask-box") || e.target.closest(".fu")
     );
     if (panel) e.preventDefault();
   });
   document.addEventListener("click", function (e) {
     var rm = e.target && e.target.closest && e.target.closest("[data-rm-img]");
     if (!rm) return;
-    var panel = rm.closest(".qe-tray") || rm.closest(".ask-box") || rm.closest(".fu") || rm.closest(".chat-box");
+    var panel = rm.closest(".qe-tray") || rm.closest(".ask-box") || rm.closest(".fu");
     if (!panel) return;
     var idx = parseInt(rm.dataset.rmImg, 10);
     var imgs = panelImages(panel);
@@ -1854,9 +1846,8 @@
 
   function triggerAiButton(b, overrideTarget, forceCopy, overrideMode) {
     if (!b || b.disabled) return;
-    var inChat = b.closest && b.closest(".chat-box");
-    var askBox = inChat ? (typeof chatBody === "function" ? chatBody() : null) : (b.closest && b.closest(".ask"));
-    var panel = inChat || (b.closest && (b.closest(".fu") || b.closest(".ask-box"))) || (askBox && askBox.querySelector(".ask-box"));
+    var askBox = b.closest && b.closest(".ask");
+    var panel = (b.closest && (b.closest(".fu") || b.closest(".ask-box"))) || (askBox && askBox.querySelector(".ask-box"));
     var nearSlot = findQeSlot(b);
     var qeTray = nearSlot && !nearSlot.hidden ? nearSlot.querySelector(".qe-tray") : null;
     if (qeTray) panel = qeTray;
@@ -2049,7 +2040,7 @@
     if (aiMenuEl && !(e.target && e.target.closest && e.target.closest(".ai-menu"))) {
       closeAiMenu();
     }
-    var b = e.target && e.target.closest && e.target.closest("[data-ctx-ref],.ask-copy[data-live-cursor],[data-chat-cursor]");
+    var b = e.target && e.target.closest && e.target.closest("[data-ctx-ref],.ask-copy[data-live-cursor]");
     if (!b || b.disabled) return;
     triggerAiButton(b, "", !!e.altKey);
   });
@@ -2103,14 +2094,11 @@
   document.addEventListener("click", function (e) {
     var b = e.target.closest && e.target.closest(".ask-send");
     if (!b || b.hidden) return;
-    // The panel's composer sits under its conversation rather than inside it,
-    // so it is the one send whose box is not its ancestor.
-    var inChat = b.closest(".chat-box");
-    var box = inChat ? chatBody() : b.closest(".ask");
+    var box = b.closest(".ask");
     if (!box) return;
     // The send inside an answer is a follow-up to that answer; the one at the
     // foot of the card is a new question about the job.
-    var panel = inChat || b.closest(".fu") || box.querySelector(".ask-box");
+    var panel = b.closest(".fu") || box.querySelector(".ask-box");
     var field = panel.querySelector("textarea");
     var hint = panel.querySelector(".ask-hint");
     var imgs = panelImages(panel).slice();
@@ -2123,14 +2111,13 @@
     var li = runningBubble(shownQ, "", modelName(sel));
     li.dataset.parent = panel.dataset.parent || "";
     placeBubble(box, panel, li);
-    if (inChat) chatScroll(true);
     // The words are on the card now, in the bubble, so the composer lets go of
     // them: it shuts, and the next question starts on an empty line.
     field.value = "";
     field.style.height = "";
     panel._imgs = [];
     renderPanelImages(panel);
-    if (!panel.classList.contains("fu") && !inChat) {
+    if (!panel.classList.contains("fu")) {
       panel.hidden = true;
       var bar = box.querySelector(".ask-bar");
       if (bar) bar.hidden = false;
@@ -2228,239 +2215,6 @@
   });
 
 
-  // The side panel: one long conversation beside the page. Same record as the
-  // cards, drawn as a chat, so everything here is the card's machinery pointed
-  // at a box that does not fold. Each question follows on from the newest
-  // answer, which is what makes "why" and "shorter" whole questions, until the owner
-  // presses New topic.
-  function chatEl() { return document.getElementById("chat"); }
-  function chatBody() {
-    var c = chatEl();
-    return c && c.querySelector ? c.querySelector(".chat-body") : null;
-  }
-  function chatBox() {
-    var c = chatEl();
-    return c && c.querySelector ? c.querySelector(".chat-box") : null;
-  }
-  // The newest answer is what the next question follows on from.
-  function follow(fresh) {
-    var box = chatBox(), body = chatBody();
-    if (!box || !body) return;
-    var said = body.querySelectorAll(".qa.answered");
-    var lastOne = said.length ? said[said.length - 1] : null;
-    box.dataset.parent = lastOne && !box.dataset.fresh ? lastOne.dataset.qa : "";
-    var line = box.querySelector(".chat-follow");
-    if (line) {
-      var q = lastOne && lastOne.querySelector(".qa-q");
-      line.hidden = !box.dataset.parent;
-      line.textContent = box.dataset.parent && q
-        ? "Following on from “" + q.textContent.trim().slice(0, 60) + "”"
-        : "";
-    }
-  }
-  function chatScroll(force) {
-    var body = chatBody();
-    if (!body) return;
-    var near = body.scrollHeight - body.scrollTop - body.clientHeight < 160;
-    if (force || near) body.scrollTop = body.scrollHeight;
-  }
-  function drawChat(html, fresh) {
-    var body = chatBody();
-    if (!body) return;
-    var t = body.querySelector(".ask-thread");
-    if (!t) return;
-    var near = body.scrollHeight - body.scrollTop - body.clientHeight < 160;
-    t.innerHTML = html;
-    (fresh || []).forEach(function (id) {
-      var li = t.querySelector('.qa[data-qa="' + id + '"]');
-      if (li) li.classList.add("fresh");
-    });
-    var box = chatBox();
-    if (box) delete box.dataset.fresh;
-    follow();
-    if (near || (fresh && fresh.length)) body.scrollTop = body.scrollHeight;
-  }
-  // The strip under the header that says which job, which ticket and where it
-  // stands, redrawn from the picked option so it can never name the wrong one.
-  function aboutStrip(opt, ref) {
-    var c = chatEl();
-    var strip = c && c.querySelector(".chat-about");
-    if (!strip) return;
-    var d = (opt && opt.dataset) || {};
-    strip.dataset.about = ref;
-    strip.innerHTML = "";
-    function bit(cls, text, tag) {
-      var s = document.createElement(tag || "span");
-      s.className = cls;
-      s.textContent = text;
-      strip.appendChild(s);
-      return s;
-    }
-    if (d.num) bit("chat-num", d.num);
-    bit("chat-tag", d.tag || "");
-    bit("chat-title", d.title || (opt ? opt.textContent : ref)).title = d.title || "";
-    if (d.state) bit("chat-state " + (d.tone || "grey"), d.state);
-    if (d.href) {
-      var a = bit("chat-goto", "Card →", "a");
-      a.href = "#" + d.href;
-      a.title = "Go to its card";
-    }
-  }
-  function chatMenu(on) {
-    var c = chatEl();
-    var m = c && c.querySelector(".chat-menu");
-    if (m) m.hidden = !on;
-  }
-  // Clear: this conversation, or every one. One confirm, because it cannot be
-  // undone and the second item sits one row under the first.
-  function chatClear(which) {
-    chatMenu(false);
-    var body = chatBody();
-    if (!body) return;
-    var ref = body.dataset.ask;
-    var all = which === "all";
-    var n = body.querySelectorAll(".qa").length;
-    if (!all && !n) { say("nothing to clear here", "ok"); return; }
-    if (!window.confirm(all ? "Clear every conversation on the desk, on every card? This cannot be undone."
-                            : "Clear this conversation (" + n + " " + (n === 1 ? "question" : "questions") + ")?")) return;
-    hush();
-    fetch("/api/forget", {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(all ? { all: true } : { ref: ref })
-    }).then(function (r) {
-      if (!r.ok) throw new Error("the desk server kept them");
-      return r.json();
-    }).then(function (j) {
-      var keep = [].slice.call(body.querySelectorAll(".qa.running,.qa.queued"));
-      var t = body.querySelector(".ask-thread");
-      if (t) {
-        t.innerHTML = keep.length ? "" : '<p class="chat-empty">Cleared. Ask anything about this.</p>';
-        if (keep.length) {
-          var ul = document.createElement("ul");
-          ul.className = "qa-list";
-          keep.forEach(function (li) { ul.appendChild(li); });
-          t.appendChild(ul);
-        }
-      }
-      var box = chatBox();
-      if (box) delete box.dataset.fresh;
-      follow();
-      say("cleared " + (j.forgot || 0), "ok");
-      // Every card that held one of them is stale now, so redraw those in place.
-      var seen = {};
-      [].forEach.call(document.querySelectorAll(".ask[data-ask]"), function (b) {
-        var r = b.dataset.ask;
-        if (b.dataset.chat || seen[r] || (!all && r !== ref) || !b.querySelector(".qa")) return;
-        seen[r] = true;
-        redraw(r, []).catch(function () {});
-      });
-    }).catch(function (err) { say(err.message, "bad"); });
-  }
-  function chatTo(ref, label) {
-    var c = chatEl(), body = chatBody();
-    if (!c || !body || !ref) return Promise.resolve();
-    var pick = c.querySelector(".chat-pick select");
-    if (pick) {
-      var has = [].some.call(pick.options, function (o) { return o.value === ref; });
-      if (!has) {
-        var o = document.createElement("option");
-        o.value = ref;
-        o.textContent = label || ref;
-        pick.insertBefore(o, pick.firstChild ? pick.firstChild.nextSibling : null);
-      }
-      pick.value = ref;
-    }
-    if (window.deskPref) window.deskPref.set("desk-chat-ref", ref);
-    aboutStrip(pick && pick.selectedOptions ? pick.selectedOptions[0] : null, ref);
-    if (body.dataset.ask === ref) return Promise.resolve();
-    body.dataset.ask = ref;
-    var t = body.querySelector(".ask-thread");
-    if (t) t.innerHTML = '<p class="chat-empty">Loading…</p>';
-    return thread(ref, true).then(function (html) {
-      if (html === null) throw new Error("no thread");
-      if (body.dataset.ask === ref) drawChat(html, []);
-      chatScroll(true);
-      [].forEach.call(body.querySelectorAll(".qa[data-live]"), function (li) {
-        if (li.dataset.qa && !mine[li.dataset.qa]) mine[li.dataset.qa] = { ref: ref };
-      });
-      if (pending()) later(0);
-    }).catch(function () {
-      if (t) t.innerHTML = '<p class="chat-empty">Could not load that conversation.</p>';
-    });
-  }
-  function chatOpen(on, focus) {
-    var c = chatEl();
-    if (!c) return;
-    c.hidden = !on;
-    if (window.deskPref) window.deskPref.set("desk-chat", on ? "1" : "0");
-    if (!on) return;
-    follow();
-    chatScroll(true);
-    var f = c.querySelector(".chat-box textarea");
-    if (f && focus !== false) f.focus();
-  }
-  document.addEventListener("click", function (e) {
-    var t = e.target.closest && e.target.closest("[data-chat-toggle],[data-chat-close],[data-chat-open],.chat-new,[data-chat-more],[data-chat-clear]");
-    if (!t) {
-      if (!(e.target.closest && e.target.closest(".chat-menu"))) chatMenu(false);
-      return;
-    }
-    var c = chatEl();
-    if (!c) return;
-    if (t.hasAttribute("data-chat-more")) {
-      var m = c.querySelector(".chat-menu");
-      chatMenu(m && m.hidden);
-      return;
-    }
-    if (t.hasAttribute("data-chat-clear")) { chatClear(t.dataset.chatClear); return; }
-    if (t.hasAttribute("data-chat-close")) { chatOpen(false); return; }
-    if (t.hasAttribute("data-chat-toggle")) { chatOpen(c.hidden); return; }
-    if (t.classList.contains("chat-new")) {
-      var box = chatBox();
-      if (box) { box.dataset.fresh = "1"; follow(); }
-      var f = c.querySelector(".chat-box textarea");
-      if (f) f.focus();
-      return;
-    }
-    // From a card's composer: carry the words over, and the conversation with
-    // them, rather than making the owner say again which job they mean.
-    var card = t.closest(".ask");
-    var typed = card && card.querySelector(".ask-box textarea");
-    var words = typed ? typed.value : "";
-    if (typed) typed.value = "";
-    var shut = card && card.querySelector(".ask-cancel");
-    if (shut) shut.click();
-    var label = card && card.querySelector(".ask-of");
-    chatTo(t.dataset.chatOpen, label ? label.textContent.trim() : "").then(function () {
-      var f = c.querySelector(".chat-box textarea");
-      if (f && words) f.value = words;
-    });
-    chatOpen(true);
-  });
-  document.addEventListener("change", function (e) {
-    var pick = e.target.closest && e.target.closest(".chat-pick select");
-    if (pick) chatTo(pick.value);
-  });
-  document.addEventListener("keydown", function (e) {
-    var inBox = e.target.closest && e.target.closest(".chat-box");
-    if (inBox && e.target.tagName === "TEXTAREA") {
-      if (e.key === "Escape") { e.target.blur(); chatOpen(false); return; }
-      if (e.key !== "Enter" || e.shiftKey || e.altKey || e.isComposing) return;
-      e.preventDefault();
-      var send = inBox.querySelector(".ask-send");
-      if (send) send.click();
-      return;
-    }
-    if (e.key !== "a" || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
-    var tag = (e.target.tagName || "").toLowerCase();
-    if (tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable) return;
-    if (document.querySelector("dialog[open]")) return;
-    var c = chatEl();
-    if (!c) return;
-    e.preventDefault();
-    chatOpen(c.hidden);
-  });
   // The week strip's arrows. The page always draws this week; another one is
   // fetched and swapped in. Which week the owner flipped to survives the page
   // reloading itself under them for ten minutes, so a sweep landing does not throw them back
@@ -2619,12 +2373,6 @@
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", meetMark);
   else meetMark();
   setInterval(meetMark, 30000);
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", function () { follow(); chatScroll(true); });
-  } else {
-    follow();
-  }
 
   // The status on every job, Jira's lozenge. Pressing it is the owner saying the
   // job moved, on the job they mean, so it runs ./tick.py like the terminal does and

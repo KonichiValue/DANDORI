@@ -27,7 +27,6 @@ import io_util
 import render_standup
 import render_brief
 import calendar_sync
-import render_chat
 import people
 import render_milestone
 import render_prioritize

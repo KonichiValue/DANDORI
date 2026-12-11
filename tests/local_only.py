@@ -20,13 +20,17 @@ Prints `FAIL: ...` lines for check.py and exits 1 on any.
 
 from __future__ import annotations
 
+import gzip
 import http.client
+import json
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / "core"
@@ -267,11 +271,289 @@ def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
     return bad
 
 
+def cached_render_and_in_process_tick_hold() -> list[str]:
+    """Verify stamp-keyed HTML+gzip cache, board/prefs invalidation, /api/status,
+    and in-process /api/tick + undo parity without spawning subprocesses."""
+    bad: list[str] = []
+    server = serve.local_server(0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    own_host = f"127.0.0.1:{port}"
+
+    def call(
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes = b"",
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, data
+        finally:
+            conn.close()
+
+    import board as B
+    import io_util
+    import notify
+    import render
+    import render_desk
+    import setup_page
+
+    sample_board = {
+        "checked_at": "2026-12-11T09:00:00+09:00",
+        "next_id": 2,
+        "tickets": [
+            {
+                "id": "t1",
+                "ref": "T-101",
+                "title_en": "Cache Benchmark Ticket",
+                "where_it_stands": "Open",
+                "items": [
+                    {
+                        "id": 1,
+                        "title": "Send draft to Alex",
+                        "state": "todo",
+                        "urgency": "today",
+                        "done_when": "Draft posted",
+                        "steps": ["Check numbers", "Post Draft 1"],
+                        "draft": {
+                            "target": "Slack #client",
+                            "reply_from": "Alex",
+                            "expects_reply": True,
+                            "body_en": "Hi Alex, please confirm.",
+                        },
+                    }
+                ],
+                "events": [],
+            }
+        ],
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        state_dir = tmp / "state"
+        out_dir = tmp / "output"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        board_path = state_dir / "board.json"
+        lock_path = state_dir / "board.lock"
+        asks_path = state_dir / "asks.json"
+        prefs_path = state_dir / "prefs.json"
+        cfg_path = tmp / "config.json"
+        io_util.atomic_write_text(board_path, json.dumps(sample_board), mode=0o600)
+        io_util.atomic_write_text(cfg_path, json.dumps({"client": {"short": "TST"}}), mode=0o600)
+
+        render_calls = 0
+        orig_render = render_desk.render
+
+        def counting_render(data):
+            nonlocal render_calls
+            render_calls += 1
+            return orig_render(data)
+
+        def no_subprocess(*args, **kwargs):
+            raise AssertionError(f"in-process tick unexpectedly called subprocess.run({args!r})")
+
+        with (
+            mock.patch.object(settings, "STATE_DIR", state_dir),
+            mock.patch.object(settings, "OUTPUT_DIR", out_dir),
+            mock.patch.object(settings, "CONFIG", cfg_path),
+            mock.patch.object(setup_page.setup, "CONFIG", cfg_path),
+            mock.patch.object(B, "BOARD", board_path),
+            mock.patch.object(B, "LOCKFILE", lock_path),
+            mock.patch.object(serve, "BOARD", board_path),
+            mock.patch.object(serve, "ASKS", asks_path),
+            mock.patch.object(render, "PREFS", prefs_path),
+            mock.patch.object(render_desk, "render", side_effect=counting_render),
+            mock.patch.object(notify, "sync_reminders_bg", lambda: None),
+        ):
+            serve.invalidate_render_cache()
+            render.invalidate_prefs_cache()
+            settings.invalidate_prefs_cache()
+
+            try:
+                # 1. Cold GET / with gzip
+                st, hdrs, gz_body = call(
+                    "GET", "/", {"Host": own_host, "Accept-Encoding": "gzip"}
+                )
+                if st != 200:
+                    bad.append(f"cold GET / returned {st}")
+                    return bad
+                if hdrs.get("content-encoding") != "gzip":
+                    bad.append(f"cold GET / missing gzip header: {hdrs.get('content-encoding')!r}")
+                raw_html = gzip.decompress(gz_body).decode("utf-8")
+                if serve.KEY not in raw_html or "Cache Benchmark Ticket" not in raw_html:
+                    bad.append("cold GET / missing substituted key or ticket title")
+                if render_calls != 1:
+                    bad.append(f"cold GET / expected 1 render call, got {render_calls}")
+                html_file = out_dir / "desk.html"
+                md_file = out_dir / "desk.md"
+                if not html_file.exists() or not md_file.exists():
+                    bad.append("cold GET / did not write output/desk.html and output/desk.md")
+                first_mtime = html_file.stat().st_mtime_ns
+
+                # 2. Cached GET / (gzip + identity) - zero re-render and zero disk write
+                time.sleep(0.01)
+                st2, hdrs2, gz_body2 = call(
+                    "GET", "/", {"Host": own_host, "Accept-Encoding": "gzip"}
+                )
+                if st2 != 200 or hdrs2.get("content-encoding") != "gzip" or gz_body2 != gz_body:
+                    bad.append("cached GET / (gzip) did not return identical precompressed bytes")
+                st3, hdrs3, plain_body = call(
+                    "GET", "/", {"Host": own_host, "Accept-Encoding": "identity"}
+                )
+                if st3 != 200 or hdrs3.get("content-encoding") or plain_body.decode("utf-8") != raw_html:
+                    bad.append("cached GET / (identity) did not match uncompressed HTML")
+                if render_calls != 1:
+                    bad.append(f"cached GET / re-rendered unexpectedly ({render_calls} calls)")
+                if html_file.stat().st_mtime_ns != first_mtime:
+                    bad.append("cached GET / rewrote output/desk.html unnecessarily")
+
+                # 3. Board change invalidates cache
+                updated = json.loads(board_path.read_text(encoding="utf-8"))
+                updated["tickets"][0]["title_en"] = "Updated Ticket Title"
+                time.sleep(0.01)
+                io_util.atomic_write_text(board_path, json.dumps(updated), mode=0o600)
+                st4, _, gz_body4 = call(
+                    "GET", "/", {"Host": own_host, "Accept-Encoding": "gzip"}
+                )
+                if st4 != 200 or "Updated Ticket Title" not in gzip.decompress(gz_body4).decode("utf-8"):
+                    bad.append("GET / after board change did not invalidate cache")
+                if render_calls != 2:
+                    bad.append(f"board change expected 2 render calls, got {render_calls}")
+
+                # 4. Prefs change via POST /api/prefs invalidates cache
+                time.sleep(0.01)
+                pst, _, _ = call(
+                    "POST",
+                    "/api/prefs",
+                    {
+                        "Host": own_host,
+                        "X-Desk-Key": serve.KEY,
+                        "Content-Type": "application/json",
+                    },
+                    json.dumps({"desk-theme": "dark"}).encode(),
+                )
+                if pst != 200:
+                    bad.append(f"POST /api/prefs returned {pst}")
+                st5, _, _ = call("GET", "/", {"Host": own_host, "Accept-Encoding": "gzip"})
+                if st5 != 200 or render_calls != 3:
+                    bad.append(f"prefs change expected 3 render calls, got {render_calls}")
+
+                # 5. /api/status returns single-pass stamps matching render.stamps()
+                sst, _, sbody = call("GET", "/api/status", {"Host": own_host})
+                if sst != 200:
+                    bad.append(f"GET /api/status returned {sst}")
+                else:
+                    spayload = json.loads(sbody.decode("utf-8"))
+                    exp_full, exp_board = render.stamps()
+                    if spayload.get("stamp") != exp_full or spayload.get("board") != exp_board:
+                        bad.append("/api/status stamps diverged from render.stamps()")
+
+                # 6. In-process POST /api/tick (step, done, undo, posted) with subprocess blocked
+                with mock.patch.object(subprocess, "run", side_effect=no_subprocess):
+                    # Step 1 done
+                    tst, _, tbody = call(
+                        "POST",
+                        "/api/tick",
+                        {
+                            "Host": own_host,
+                            "X-Desk-Key": serve.KEY,
+                            "Content-Type": "application/json",
+                        },
+                        json.dumps({"n": "1", "verb": "step", "step": "1"}).encode(),
+                    )
+                    if tst != 200:
+                        bad.append(f"in-process tick step failed: {tst} {tbody!r}")
+                    else:
+                        b_after = B.load(board_path, track_base=False)
+                        if "Check numbers" not in (b_after["tickets"][0]["items"][0].get("steps_done") or {}):
+                            bad.append("in-process tick step did not record steps_done")
+
+                    # Done with note
+                    tst, _, tbody = call(
+                        "POST",
+                        "/api/tick",
+                        {
+                            "Host": own_host,
+                            "X-Desk-Key": serve.KEY,
+                            "Content-Type": "application/json",
+                        },
+                        json.dumps({"n": "1", "verb": "done", "note": "all sorted"}).encode(),
+                    )
+                    if tst != 200:
+                        bad.append(f"in-process tick done failed: {tst} {tbody!r}")
+                    else:
+                        done_res = json.loads(tbody.decode("utf-8"))
+                        before_snap = done_res.get("before")
+                        b_done = B.load(board_path, track_base=False)
+                        item_done = b_done["tickets"][0]["items"][0]
+                        if item_done.get("state") != "done" or item_done.get("state_note") != "all sorted":
+                            bad.append(f"in-process tick done state mismatch: {item_done}")
+
+                        # Undo restores exact before state and appends undo history
+                        ust, _, ubody = call(
+                            "POST",
+                            "/api/tick",
+                            {
+                                "Host": own_host,
+                                "X-Desk-Key": serve.KEY,
+                                "Content-Type": "application/json",
+                            },
+                            json.dumps({"n": "1", "verb": "undo", "before": before_snap}).encode(),
+                        )
+                        if ust != 200:
+                            bad.append(f"in-process undo failed: {ust} {ubody!r}")
+                        else:
+                            b_undone = B.load(board_path, track_base=False)
+                            item_undone = b_undone["tickets"][0]["items"][0]
+                            if item_undone.get("state") != "todo":
+                                bad.append(f"in-process undo did not restore state=todo: {item_undone}")
+                            hist = item_undone.get("history") or []
+                            if not hist or hist[-1].get("note") != "undone from the page":
+                                bad.append(f"in-process undo missing history entry: {hist}")
+
+                    # Posted draft 1 -> waiting on Alex
+                    pst2, _, pbody2 = call(
+                        "POST",
+                        "/api/tick",
+                        {
+                            "Host": own_host,
+                            "X-Desk-Key": serve.KEY,
+                            "Content-Type": "application/json",
+                        },
+                        json.dumps({"n": "1", "verb": "posted", "draft": "1"}).encode(),
+                    )
+                    if pst2 != 200:
+                        bad.append(f"in-process tick posted failed: {pst2} {pbody2!r}")
+                    else:
+                        pres = json.loads(pbody2.decode("utf-8"))
+                        b_posted = B.load(board_path, track_base=False)
+                        item_posted = b_posted["tickets"][0]["items"][0]
+                        if item_posted.get("state") != "waiting" or (item_posted.get("waits_on") or {}).get("who") != "Alex":
+                            bad.append(f"in-process tick posted did not move to waiting on Alex: {item_posted}")
+                        if "Alex" not in pres.get("said", ""):
+                            bad.append(f"in-process tick posted toast unexpected: {pres}")
+            finally:
+                serve.invalidate_render_cache()
+                render.invalidate_prefs_cache()
+                settings.invalidate_prefs_cache()
+    server.shutdown()
+    server.server_close()
+    return bad
+
+
 def main() -> int:
     problems = (
         bound_to_loopback()
         + no_way_wider()
         + refuses_foreign_host_and_enforces_http_hardening()
+        + cached_render_and_in_process_tick_hold()
     )
     for p in problems:
         print(f"FAIL: {p}")

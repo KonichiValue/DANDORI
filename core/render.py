@@ -1099,6 +1099,36 @@ STATIC = settings.STATIC
 SOURCES = ("board.json", "asks.json", "calendar.json")
 
 
+def stamps() -> tuple[str, str]:
+    """Return `(full_stamp, board_stamp)` in a single `stat()` pass.
+
+    `full_stamp` covers every source in `SOURCES` (board, asks, calendar) plus
+    static assets and renderers. `board_stamp` excludes `asks.json`, so the
+    page can tell an answer arriving apart from the board moving under it.
+    """
+    state_dir = settings.STATE_DIR
+    source_marks: list[tuple[str, str]] = []
+    for name in SOURCES:
+        try:
+            info = (state_dir / name).stat()
+            mark = f"{info.st_mtime_ns}.{info.st_size}"
+        except OSError:
+            mark = "-"
+        source_marks.append((name, mark))
+    shared_marks: list[str] = []
+    for path in sorted(STATIC.glob("*")) + sorted(settings.CORE.glob("render*.py")):
+        try:
+            info = path.stat()
+            shared_marks.append(f"{info.st_mtime_ns}.{info.st_size}")
+        except OSError:
+            shared_marks.append("-")
+    full_marks = [m for _, m in source_marks] + shared_marks
+    board_marks = [m for n, m in source_marks if "asks" not in n] + shared_marks
+    full = hashlib.blake2s("-".join(full_marks).encode(), digest_size=6).hexdigest()
+    board_only = hashlib.blake2s("-".join(board_marks).encode(), digest_size=6).hexdigest()
+    return full, board_only
+
+
 def stamp(conversation: bool = True) -> str:
     """What this page was rendered from, in one short token.
 
@@ -1109,24 +1139,8 @@ def stamp(conversation: bool = True) -> str:
     changed, only that something did. `board.save()` renames the file into place,
     so there is no moment where this reads half a write.
     """
-    marks = []
-    # Without the conversation, it is the board alone. An answer arriving moves
-    # the whole stamp, and the page needs to know whether that was all that
-    # moved: if so it swaps one card's thread in place, and only a board that
-    # moved under it is worth a reload.
-    names = SOURCES if conversation else tuple(n for n in SOURCES if "asks" not in n)
-    paths = (
-        [settings.STATE_DIR / n for n in names]
-        + sorted(STATIC.glob("*"))
-        + sorted(settings.CORE.glob("render*.py"))
-    )
-    for path in paths:
-        try:
-            info = path.stat()
-            marks.append(f"{info.st_mtime_ns}.{info.st_size}")
-        except OSError:
-            marks.append("-")
-    return hashlib.blake2s("-".join(marks).encode(), digest_size=6).hexdigest()
+    full, board_only = stamps()
+    return full if conversation else board_only
 
 
 PREFS = settings.STATE_DIR / "prefs.json"
@@ -1134,6 +1148,12 @@ _PREFS_CACHE_LOCK = threading.Lock()
 _PREFS_CACHE: io_util.CachedJson | None = None
 _ASSET_CACHE_LOCK = threading.Lock()
 _ASSET_CACHE: dict[Path, tuple[tuple[int, int], str]] = {}
+
+
+def invalidate_prefs_cache() -> None:
+    with _PREFS_CACHE_LOCK:
+        if _PREFS_CACHE is not None:
+            _PREFS_CACHE.invalidate()
 
 
 def prefs() -> dict:
@@ -1829,50 +1849,6 @@ def qa_foot(ident: str) -> str:
                   </div>"""
 
 
-def chat_one(a: dict) -> str:
-    """One exchange in the side panel: the owner's words on the right, the answer under.
-
-    Nothing folds here, because the panel is where the owner reads a conversation
-    rather than where they keep one. Running, failed and stopped questions look
-    the same as on a card, so the live line and Try again work unchanged.
-    """
-    if a.get("state", "answered") != "answered":
-        return qa_one(a, True, foot=False)
-    body, moves = proposed(a.get("answer") or "")
-    ident = esc(a.get("id", ""))
-    return f"""
-              <li class="qa answered chat-qa" data-qa="{ident}"
-                  data-at="{esc(a.get("asked_at", ""))}">
-                <div class="qa-me"><span class="qa-q">{esc(a.get("question"))}</span>
-                  <span class="qa-when">{esc(a.get("asked_at", ""))}</span></div>
-                <div class="chat-a">
-                  <div class="qa-a">{answered(body)}</div>
-                  {qa_by(a)}
-                  {action_html(ident, moves, str(a.get("acted_on") or ""))}
-                </div>
-                <button type="button" class="qa-del" data-forget="{ident}"
-                        title="Forget this question" aria-label="Forget this question">&times;</button>
-              </li>"""
-
-
-def chat_thread(asks: list[dict]) -> str:
-    """The same conversation for the side panel: every exchange, oldest first.
-
-    On a card the record is folded so the card stays a card. In the panel the
-    conversation is the point, so nothing folds and nothing nests: it reads top to
-    bottom like every chat the owner uses, and the composer under it carries on from the
-    newest answer.
-    """
-    if not asks:
-        return (
-            '<p class="chat-empty">Nothing asked here yet. Ask anything about the '
-            "work, or tell it what to change. The answer stays here, and on the "
-            "card.</p>"
-        )
-    rows = sorted(enumerate(asks), key=lambda p: (str(p[1].get("asked_at", "")), p[0]))
-    return '<ul class="qa-list">' + "".join(chat_one(a) for _, a in rows) + "</ul>"
-
-
 def qa_thread(asks: list[dict]) -> str:
     """Everything asked about one card, newest last, follow-ups under their own.
 
@@ -2010,8 +1986,6 @@ def ask_block(
                 <div class="ask-go">
                   {model_picker()}
                   <span class="ask-keys">Enter sends &middot; Paste image &middot; Shift+Enter newline</span>
-                  <button type="button" class="ask-chat" data-chat-open="{esc(ref)}" hidden
-                          title="Carry on in the side panel (a)">Open in side panel</button>
                   <button type="button" class="ask-copy">Copy for a chat</button>
                   <button type="button" class="ask-cancel">Close</button>
                   <span class="ask-hint"></span>
@@ -2026,7 +2000,8 @@ def thread_html(
     asks: dict[str, list[dict]] | None = None,
 ) -> str:
     """One card's conversation, for the page to swap in without a reload."""
-    return (chat_thread if chat else qa_thread)(get_asks(ref, asks))
+    del chat  # side-panel chat was retired; kept for call-site compatibility
+    return qa_thread(get_asks(ref, asks))
 
 
 def render_consequences(c: dict, ref: str = "") -> str:

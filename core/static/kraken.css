@@ -83,7 +83,6 @@ top:max(120px,calc(100vh - var(--k-m) - 8vh));
 background:var(--k-big) no-repeat center/contain;opacity:.26}
 body[data-theme="kraken"][data-view="standup"]:after{background-image:var(--k-big-m);opacity:.3}
 @media (min-width:1220px) and (min-height:560px){body[data-theme="kraken"]:after{display:block}}
-body[data-theme="kraken"]:has(#chat:not([hidden])):after{display:none}
 @media print{body[data-theme="kraken"]:after,body[data-theme="kraken"]:before{display:none}}
 
 /* The lockup: the mascot and the wordmark, in the place the desk's own icon
