@@ -61,8 +61,9 @@ def applescript(script: str) -> str:
 
 
 def quote(value: str) -> str:
-    """AppleScript string literal."""
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """AppleScript string literal with control characters normalized."""
+    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in str(value or ""))
+    return '"' + cleaned.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def clean_date(value: str) -> str:

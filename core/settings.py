@@ -51,11 +51,29 @@ VERSION_NAME = "Shigure"
 _cache: dict = {"stamp": None, "data": {}}
 
 
+_CLIENT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def _safe_client_dir(slug: str) -> Path | None:
+    s = str(slug or "").strip().lower()
+    if not s or s in (".", "..") or not _CLIENT_SLUG_RE.fullmatch(s):
+        return None
+    try:
+        cand = (CLIENTS / s).resolve()
+        if cand.parent == CLIENTS.resolve():
+            return cand
+    except OSError:
+        return None
+    return None
+
+
 def resolve_client_dir() -> Path:
     """Find the active client directory in `clients/<slug>/`."""
     override = os.environ.get("DANDORI_CLIENT", "").strip().lower()
     if override:
-        return CLIENTS / override
+        safe = _safe_client_dir(override)
+        if safe is not None:
+            return safe
     active = CLIENTS / "active"
     if active.is_symlink():
         try:
@@ -67,8 +85,9 @@ def resolve_client_dir() -> Path:
     elif active.is_file():
         try:
             slug = active.read_text(encoding="utf-8").strip().lower()
-            if slug:
-                return CLIENTS / slug
+            safe = _safe_client_dir(slug)
+            if safe is not None:
+                return safe
         except OSError:
             pass
     found = sorted(

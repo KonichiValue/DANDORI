@@ -20,6 +20,7 @@ import base64
 import copy
 import gzip
 import hashlib
+import hmac
 import importlib
 import json
 import os
@@ -27,6 +28,7 @@ import pty
 import queue
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -38,7 +40,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, NamedTuple
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import agent
 import asana_status
@@ -47,6 +49,7 @@ import calendar_sync
 import doctor
 import handoff_hook
 import ide
+import io_util
 import keep
 import mcp_server
 import notify
@@ -1872,10 +1875,11 @@ def save_ask(row: dict) -> None:
     with asks_lock:
         rows = [r for r in load_asks() if r.get("id") != row.get("id")]
         rows.append(row)
-        ASKS.parent.mkdir(exist_ok=True)
-        ASKS.write_text(
+        io_util.ensure_private_dir(ASKS.parent)
+        io_util.atomic_write_text(
+            ASKS,
             json.dumps({"asks": rows[-200:]}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+            mode=0o600,
         )
 
 
@@ -1901,10 +1905,11 @@ def forget_ask(ident: str) -> int:
         left = [r for r in rows if r.get("id") not in doomed]
         if len(left) == len(rows):
             return 0
-        ASKS.parent.mkdir(exist_ok=True)
-        ASKS.write_text(
+        io_util.ensure_private_dir(ASKS.parent)
+        io_util.atomic_write_text(
+            ASKS,
             json.dumps({"asks": left}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+            mode=0o600,
         )
         return len(rows) - len(left)
 
@@ -1924,10 +1929,11 @@ def clear_asks(ref: str = "") -> int:
         ]
         if len(left) == len(rows):
             return 0
-        ASKS.parent.mkdir(exist_ok=True)
-        ASKS.write_text(
+        io_util.ensure_private_dir(ASKS.parent)
+        io_util.atomic_write_text(
+            ASKS,
             json.dumps({"asks": left}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+            mode=0o600,
         )
         return len(rows) - len(left)
 
@@ -1954,10 +1960,12 @@ def save_prefs(changes: dict) -> int:
         folds = [k for k in now_set if k.startswith("fold-")]
         for k in folds[:-400]:
             now_set.pop(k, None)
-        tmp = render.PREFS.with_name("prefs.json.tmp")
-        tmp.write_text(json.dumps(now_set, ensure_ascii=False, indent=1) + "\n",
-                       encoding="utf-8")
-        os.replace(tmp, render.PREFS)
+        io_util.ensure_private_dir(render.PREFS.parent)
+        io_util.atomic_write_text(
+            render.PREFS,
+            json.dumps(now_set, ensure_ascii=False, indent=1) + "\n",
+            mode=0o600,
+        )
         return n
 
 
@@ -2634,7 +2642,7 @@ def _find_cli(name: str, *extra: Path) -> str:
         if cand.exists():
             return str(cand)
     try:
-        out = subprocess.run(["/bin/zsh", "-lc", f"command -v {name}"], capture_output=True,
+        out = subprocess.run(["/bin/zsh", "-lc", f"command -v {shlex.quote(name)}"], capture_output=True,
                              text=True, timeout=4, check=False).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -2663,19 +2671,18 @@ def _launch_in_terminal(tag: str, argv: list, prompt_text: str) -> None:
     break it. `DANDORI_PROMPT_SENT` tells `handoff_hook.py` that this session
     already has its prompt, so the hook does not hand it the same one twice.
     """
-    import shlex
-
+    io_util.ensure_private_dir(settings.TMP_DIR)
     p_file = settings.TMP_DIR / f"{tag}-launch-prompt.txt"
-    p_file.write_text(prompt_text, encoding="utf-8")
+    io_util.atomic_write_text(p_file, prompt_text, mode=0o600)
     cmd_script = settings.TMP_DIR / f"launch-{tag}.command"
-    cmd_script.write_text(
+    io_util.atomic_write_text(
+        cmd_script,
         "#!/bin/zsh\n"
         f"cd {shlex.quote(str(ROOT))} || exit 1\n"
         "export DANDORI_PROMPT_SENT=1\n"
         f"exec {' '.join(shlex.quote(str(a)) for a in argv)} \"$(cat {shlex.quote(str(p_file))})\"\n",
-        encoding="utf-8",
+        mode=0o700,
     )
-    cmd_script.chmod(0o755)
     subprocess.run(["open", str(cmd_script)], timeout=5, check=False)
 
 
@@ -2690,7 +2697,12 @@ def _set_pending_handoff(data: "dict | None") -> None:
         if data is None:
             path.unlink(missing_ok=True)
         else:
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+            io_util.ensure_private_dir(path.parent)
+            io_util.atomic_write_text(
+                path,
+                json.dumps(data, ensure_ascii=False, indent=1) + "\n",
+                mode=0o600,
+            )
     except OSError:
         pass
 
@@ -2851,8 +2863,8 @@ def open_in_ai(body: dict) -> tuple[int, dict]:
         # file and two open sessions would read each other's context.
         slug += "-" + hashlib.sha1(ref.encode("utf-8")).hexdigest()[:8]
     ctx_file = settings.TMP_DIR / f"ai-{slug}.md"
-    ctx_file.parent.mkdir(parents=True, exist_ok=True)
-    ctx_file.write_text(session_md + "\n\n---\n\n" + md + "\n", encoding="utf-8")
+    io_util.ensure_private_dir(ctx_file.parent)
+    io_util.atomic_write_text(ctx_file, session_md + "\n\n---\n\n" + md + "\n", mode=0o600)
     abs_ctx = str(ctx_file.resolve())
     try:
         rel_ctx = str(ctx_file.relative_to(ROOT))
@@ -2984,8 +2996,7 @@ def _save_ask_images(ask_id: str, raw_images: list) -> list[str]:
     saved: list[str] = []
     if not isinstance(raw_images, list):
         return saved
-    out_dir = settings.TMP_DIR / "ask-images"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = io_util.ensure_private_dir(settings.TMP_DIR / "ask-images")
     allowed_exts = {"png": ".png", "jpeg": ".jpg", "jpg": ".jpg", "webp": ".webp", "gif": ".gif"}
     for idx, entry in enumerate(raw_images[:4], 1):
         if not isinstance(entry, dict):
@@ -3002,7 +3013,7 @@ def _save_ask_images(ask_id: str, raw_images: list) -> list[str]:
         if not raw or len(raw) > 5 * 1024 * 1024:
             continue
         dest = out_dir / f"{ask_id}-{idx}{ext}"
-        dest.write_bytes(raw)
+        io_util.atomic_write_bytes(dest, raw, mode=0o600)
         try:
             saved.append(str(dest.relative_to(ROOT)))
         except ValueError:
@@ -3492,19 +3503,38 @@ def failure_note(kind: str, ran: Ran, log_name: str) -> str:
     )
 
 
+MAX_JSON_BODY = 256 * 1024
+MAX_MEDIA_BODY = 25 * 1024 * 1024
+DOC_SANDBOX_CSP = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args) -> None:  # quiet: this runs behind an app icon
         pass
 
-    def send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send_security_headers(self, extra_headers: dict[str, str] | None = None) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+
+    def send(
+        self,
+        code: int,
+        body: bytes,
+        ctype: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         # The desk page is a megabyte of markup: ten tickets, both views, every
         # fold and a hundred composers, all drawn on every load because that is
         # what makes the page never stale. It compresses to about a fifth of
         # that, and gzip costs 13ms against a 9ms render, which is worth it on
-        # anything but the loopback where it is free anyway. It matters most on
-        # the desk command's `phone`, where the same page goes over the wifi.
+        # anything but the loopback where it is free anyway.
         #
         # Only text, only above the size where the header costs more than the
         # saving, and only when the browser said it would take it.
@@ -3515,7 +3545,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             # Level 1, not 6. On this page 6 spends 15ms to save 233KB and 1
             # spends 5ms to save 293KB: the extra 10ms of latency buys 60KB
-            # that neither loopback nor a phone on the same wifi will notice.
+            # that loopback will never notice.
             packed = gzip.compress(body, 1)
             if len(packed) < len(body):
                 self.send_response(code)
@@ -3523,14 +3553,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Content-Length", str(len(packed)))
                 self.send_header("Vary", "Accept-Encoding")
-                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers(extra_headers)
                 self.end_headers()
                 self.wfile.write(packed)
                 return
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers(extra_headers)
         self.end_headers()
         self.wfile.write(body)
 
@@ -3538,7 +3568,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send(code, json.dumps(payload).encode(), "application/json")
 
     def keyed(self) -> bool:
-        return KEY in (self.path.split("?", 1)[1] if "?" in self.path else "")
+        header_key = (self.headers.get("X-Desk-Key") or "").strip()
+        if header_key:
+            return hmac.compare_digest(header_key, KEY)
+        qs = urlparse(self.path).query
+        if not qs:
+            return False
+        vals = parse_qs(qs, keep_blank_values=False).get("k")
+        if not vals:
+            return False
+        return hmac.compare_digest(vals[0], KEY)
 
     def local(self) -> bool:
         client = self.client_address[0] if self.client_address else ""
@@ -3546,7 +3585,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def own_hosts(self) -> tuple[str, ...]:
         port = self.server.server_address[1]
-        return (f"127.0.0.1:{port}", f"localhost:{port}")
+        return (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
 
     def host_ok(self) -> bool:
         # A loopback connection is not enough: a page on another domain that
@@ -3555,17 +3594,62 @@ class Handler(BaseHTTPRequestHandler):
         # header names that domain, so only this Mac's own names get through.
         return (self.headers.get("Host") or "").strip().lower() in self.own_hosts()
 
+    def fetch_site_ok(self) -> bool:
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        return site != "cross-site"
+
     def origin_ok(self) -> bool:
-        # A browser sends Origin on every cross-site POST. The terminal's curl
-        # sends none, so an absent Origin is not a foreign one.
+        # A browser sends Origin and Sec-Fetch-Site on every cross-site POST.
+        # The terminal's curl sends neither, so absent headers are allowed,
+        # while any foreign Origin, Referer, or cross-site fetch metadata is rejected.
+        if not self.fetch_site_ok():
+            return False
+        own = self.own_hosts()
         origin = (self.headers.get("Origin") or "").strip().lower()
-        return not origin or origin in tuple(f"http://{h}" for h in self.own_hosts())
+        if origin:
+            return origin in tuple(f"http://{h}" for h in own)
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer:
+            parsed = urlparse(referer)
+            return parsed.scheme.lower() == "http" and parsed.netloc.lower() in own
+        return True
+
+    def _read_json_body(
+        self,
+        max_bytes: int = MAX_JSON_BODY,
+        *,
+        require_dict: bool = False,
+        bad_msg: str = "unreadable",
+    ) -> tuple[object | None, int, dict | None]:
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if raw_len:
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None, 400, {"error": "invalid content-length"}
+            if length < 0:
+                return None, 400, {"error": "invalid content-length"}
+            if length > max_bytes:
+                return None, 413, {"error": "request too large"}
+        else:
+            length = 0
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+            body = json.loads(raw or b"{}")
+        except (ValueError, OSError):
+            return None, 400, {"error": bad_msg}
+        if require_dict and not isinstance(body, dict):
+            return None, 400, {"error": "expected a map"}
+        return body, 0, None
 
     def do_GET(self) -> None:
         if not self.host_ok():
             self.send(421, b"misdirected", "text/plain")
             return
         path = self.path.split("?", 1)[0]
+        if path.startswith(("/api/", "/doc/")) and not self.fetch_site_ok():
+            self.json_out(403, {"error": "cross-site request blocked"})
+            return
         if path == "/health":
             # No key here: the terminal reads it from state/serve.json.
             self.json_out(
@@ -3591,7 +3675,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = board.load()
             except (OSError, ValueError) as exc:
-                self.json_out(500, {"error": str(exc)})
+                print(f"/api/events board.load failed: {exc}", file=sys.stderr, flush=True)
+                self.json_out(500, {"error": "could not load board"})
                 return
             row = next(
                 (t for t in data.get("tickets", []) if t.get("ref") == want), None
@@ -3618,7 +3703,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_out(400, {"error": "which week?"})
                 return
             except OSError as exc:
-                self.json_out(500, {"error": str(exc)})
+                print(f"/api/week board.load failed: {exc}", file=sys.stderr, flush=True)
+                self.json_out(500, {"error": "could not load board"})
                 return
             self.send(
                 200, render_desk.week_html(data, offset).encode("utf-8"),
@@ -3698,6 +3784,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 draft_num = 0
             include_db = qparts.get("db") in ("1", "true", "yes")
+            if include_db and not self.keyed():
+                self.json_out(403, {"error": "bad key"})
+                return
             md = mcp_server.build_context_bundle(ref, draft_num=draft_num, include_db=include_db)
             self.json_out(200, {"markdown": md, "ref": ref})
             return
@@ -3733,7 +3822,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 snap = targets.snapshot(db_info=dbc)
             except Exception as exc:  # noqa: BLE001
-                self.json_out(500, {"error": str(exc)[:240]})
+                print(f"/api/targets failed: {exc}", file=sys.stderr, flush=True)
+                self.json_out(500, {"error": "could not load targets"})
                 return
             self.json_out(200, snap)
             return
@@ -3741,39 +3831,45 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps(manifest()).encode(), "application/manifest+json")
             return
         if path.startswith("/doc/"):
-            # A document an item hands the owner: a handover sheet for the client, and
-            # anything else the board carries as a file rather than as prose.
+            # Serve only client documents under docs/, never state/, logs/,
+            # config.json, or scripts/. Active document types (.html/.svg) are
+            # sandboxed so they cannot read the page origin or invoke POST APIs.
             rel = unquote(path[len("/doc/"):]).lstrip("/")
             doc = None
-            if rel and ".." not in Path(rel).parts:
-                for base in (settings.DOCS_DIR, settings.CLIENT_SCRIPTS_DIR, settings.CLIENT_DIR):
-                    if not base.exists():
-                        continue
-                    cand = (base / rel).resolve()
+            if rel and "\x00" not in rel and ".." not in Path(rel).parts:
+                base = settings.DOCS_DIR
+                if base.exists():
+                    base_resolved = base.resolve()
+                    raw_cand = base / rel
                     try:
-                        if cand.is_relative_to(base.resolve()) and cand.is_file():
-                            doc = cand
-                            break
-                    except ValueError:
-                        continue
+                        if not raw_cand.is_symlink():
+                            cand = raw_cand.resolve()
+                            if cand.is_relative_to(base_resolved) and cand.is_file():
+                                doc = cand
+                    except (OSError, ValueError):
+                        doc = None
             if doc is None:
                 self.send(404, b"no such document", "text/plain")
                 return
             kinds = {".pdf": "application/pdf",
                      ".html": "text/html; charset=utf-8",
+                     ".htm": "text/html; charset=utf-8",
                      ".md": "text/markdown; charset=utf-8",
                      ".txt": "text/plain; charset=utf-8",
                      ".csv": "text/csv; charset=utf-8",
                      ".json": "application/json; charset=utf-8",
                      ".py": "text/plain; charset=utf-8",
+                     ".svg": "image/svg+xml",
                      # Evidence attached to a draft: shown in the box, dragged into the post.
                      ".png": "image/png",
                      ".jpg": "image/jpeg",
                      ".jpeg": "image/jpeg",
                      ".gif": "image/gif",
                      ".webp": "image/webp"}
-            ctype = kinds.get(doc.suffix.lower(), "application/octet-stream")
-            self.send(200, doc.read_bytes(), ctype)
+            suffix = doc.suffix.lower()
+            ctype = kinds.get(suffix, "application/octet-stream")
+            extra = {"Content-Security-Policy": DOC_SANDBOX_CSP} if suffix in (".html", ".htm", ".svg") else None
+            self.send(200, doc.read_bytes(), ctype, extra_headers=extra)
             return
         if path in ("/icon-192.png", "/icon-512.png", "/favicon.ico"):
             name = {"/favicon.ico": "icon-192.png"}.get(path, path.lstrip("/"))
@@ -3822,7 +3918,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 html = rebuild()
             except Exception as exc:  # noqa: BLE001
-                self.send(500, f"render failed: {exc}".encode(), "text/plain")
+                print(f"GET / render failed: {exc}", file=sys.stderr, flush=True)
+                self.send(500, b"render failed", "text/plain")
                 return
             # A finished run has been collected by this load, so clear it.
             # Otherwise the page reloads, sees "done" again, and reloads forever.
@@ -3880,11 +3977,11 @@ class Handler(BaseHTTPRequestHandler):
             self.json_out(202, {"state": "running"})
             return
         if path == "/api/ask":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable question"})
+            body, err_code, err_payload = self._read_json_body(
+                MAX_MEDIA_BODY, require_dict=True, bad_msg="unreadable question"
+            )
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
             ref = str(body.get("ref", ""))
             question = str(body.get("question", "")).strip()
@@ -3924,11 +4021,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_out(202, {"state": "queued", "id": ask_id, "ahead": ahead})
             return
         if path == "/api/cancel":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable"})
+            body, err_code, err_payload = self._read_json_body(require_dict=True)
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
             ask_id = str(body.get("id", "")).strip()
             if not ask_id:
@@ -3937,11 +4032,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_out(200, {"state": "cancelled", "how": cancel_ask(ask_id)})
             return
         if path == "/api/prefs":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable"})
+            body, err_code, err_payload = self._read_json_body()
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
             if not isinstance(body, dict):
                 self.json_out(400, {"error": "prefs are a map"})
@@ -3949,33 +4042,27 @@ class Handler(BaseHTTPRequestHandler):
             self.json_out(200, {"saved": save_prefs(body)})
             return
         if path == "/api/tick":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable"})
+            body, err_code, err_payload = self._read_json_body(require_dict=True)
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
             code, reply = tick_from_page(body)
             self.json_out(code, reply)
             return
         if path == "/api/act":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable"})
+            body, err_code, err_payload = self._read_json_body(require_dict=True)
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
             code, reply = act_on(body)
             self.json_out(code, reply)
             return
         if path == "/api/forget":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-                ident = str(body.get("id", ""))
-            except (ValueError, OSError, AttributeError):
-                self.json_out(400, {"error": "unreadable"})
+            body, err_code, err_payload = self._read_json_body(require_dict=True)
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
+            ident = str(body.get("id", ""))
             # Clear: one conversation by its ref, or all of them.
             if body.get("ref") or body.get("all") is True:
                 self.json_out(200, {"forgot": clear_asks(str(body.get("ref") or ""))})
@@ -4015,14 +4102,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self.local():
                 self.json_out(403, {"error": "setup is only open on this Mac"})
                 return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable"})
-                return
-            if not isinstance(body, dict):
-                self.json_out(400, {"error": "expected a map"})
+            body, err_code, err_payload = self._read_json_body(require_dict=True)
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
             if path.endswith("/run"):
                 code, reply = setup_page.run(str(body.get("action", "")))
@@ -4035,14 +4117,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_out(code, reply)
             return
         if path == "/api/quick-edit":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable"})
-                return
-            if not isinstance(body, dict):
-                self.json_out(400, {"error": "expected a map"})
+            body, err_code, err_payload = self._read_json_body(MAX_MEDIA_BODY, require_dict=True)
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
             code, reply = quick_edit.run(body)
             if code == 200 and (reply.get("action") == "edit" or reply.get("undone")) and not reply.get("reload"):
@@ -4053,14 +4130,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self.local():
                 self.json_out(403, {"error": "opening external AI apps is only available on this Mac"})
                 return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable"})
-                return
-            if not isinstance(body, dict):
-                self.json_out(400, {"error": "expected a map"})
+            body, err_code, err_payload = self._read_json_body(MAX_MEDIA_BODY, require_dict=True)
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
             code, reply = open_in_ai(body)
             self.json_out(code, reply)
@@ -4076,20 +4148,19 @@ class Handler(BaseHTTPRequestHandler):
             # Asana the desk makes, and asana_status.py is shaped so it can make
             # no other. Answered when Asana has, in twenty seconds or so; the
             # board moves with it and the page reloads on its own.
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
-                self.json_out(400, {"error": "unreadable"})
+            body, err_code, err_payload = self._read_json_body(require_dict=True)
+            if err_code:
+                self.json_out(err_code, err_payload)
                 return
-            ref = str((body or {}).get("ticket", "")).strip() if isinstance(body, dict) else ""
+            ref = str(body.get("ticket", "")).strip()
             if not ref:
                 self.json_out(400, {"error": "say which ticket"})
                 return
             try:
                 got = asana_status.set_status(ref)
             except Exception as exc:  # noqa: BLE001
-                got = {"error": str(exc)[:200]}
+                print(f"/api/asana-status failed: {exc}", file=sys.stderr, flush=True)
+                got = {"error": "could not update Asana status"}
             self.json_out(502 if got.get("error") else 200, got)
             return
         if path == "/api/calendar":
@@ -4136,7 +4207,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    io_util.ensure_private_dir(settings.STATE_DIR)
+    io_util.ensure_private_dir(settings.TMP_DIR)
+    io_util.ensure_private_dir(settings.LOGS_DIR)
     for _ in range(ASK_WORKERS):
         threading.Thread(target=ask_worker, daemon=True).start()
     # Only the real desk reads the calendar on a timer. A preview on another
@@ -4166,11 +4239,12 @@ def main() -> int:
     # when the spare is stopped and the command then holds a key no running server accepts.
     # `--no-claim` is for a spare that should be reachable but not findable.
     if args.port == DESK_PORT and not args.no_claim:
-        (settings.STATE_DIR / "serve.json").write_text(
+        io_util.atomic_write_text(
+            settings.STATE_DIR / "serve.json",
             json.dumps({"port": args.port, "key": KEY, "started": time.time()}) + "\n",
-            encoding="utf-8",
+            mode=0o600,
         )
-    print(f"http://127.0.0.1:{args.port}/?k={KEY}", flush=True)
+    print(f"http://127.0.0.1:{args.port}/", flush=True)
 
     try:
         server.serve_forever()

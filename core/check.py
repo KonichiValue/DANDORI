@@ -302,6 +302,21 @@ def scout_delta_holds() -> list[str]:
     ] or ["tests/scout_delta.py failed"]
 
 
+def core_invariants_hold() -> list[str]:
+    """Security boundaries, safe I/O primitives, and path/quoting guards hold."""
+    done = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "core_invariants.py")],
+        capture_output=True, text=True, check=False, cwd=ROOT,
+    )
+    if done.returncode == 0:
+        return []
+    return [
+        line.removeprefix("FAIL: ").strip()
+        for line in (done.stdout + done.stderr).splitlines()
+        if line.startswith("FAIL:")
+    ] or ["tests/core_invariants.py failed"]
+
+
 def pages_render() -> list[str]:
     """Both pages come out of the real glossed board without throwing or repeating glosses.
 
@@ -340,8 +355,8 @@ def pages_render() -> list[str]:
                         f"output/desk.html links to job {missing_id} (data-job-link) "
                         f"but no [data-job=\"{missing_id}\"] card exists in the DOM"
                     )
-                linked_tickets = set(re.findall(r'href="#(t-[0-9a-f]+)"', text))
-                rendered_tickets = set(re.findall(r'id="(t-[0-9a-f]+)"', text))
+                linked_tickets = set(re.findall(r'href="#(t-[0-9A-Za-z]+)"', text))
+                rendered_tickets = set(re.findall(r'id="(t-[0-9A-Za-z]+)"', text))
                 for missing_t in sorted(linked_tickets - rendered_tickets):
                     bad.append(
                         f"output/desk.html links to #{missing_t} but no ticket card with "
@@ -565,19 +580,31 @@ def board_freshness() -> list[str]:
     return [line.strip() for lines in rep.groups.values() for line in lines]
 
 
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Anthropic API key", re.compile(r"\bsk" r"-ant-[A-Za-z0-9_-]{20,}")),
+    ("Slack token", re.compile(r"\bxox" r"[baprs]-[0-9A-Za-z-]{16,}")),
+    ("GitHub token", re.compile(
+        r"\b(?:ghp|gho|ghu|ghs|ghr)" r"_[A-Za-z0-9]{30,}|\bgithub_pat" r"_[A-Za-z0-9_]{30,}"
+    )),
+    ("AWS access key ID", re.compile(r"\bAKIA" r"[0-9A-Z]{16}\b")),
+    ("1Password service account token", re.compile(r"\bops_eyJ" r"[A-Za-z0-9_-]{30,}")),
+    ("PEM private key", re.compile(
+        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?" r"PRIVATE KEY-----"
+    )),
+)
+
+
 def tracked_files_are_generic() -> list[str]:
-    """Nothing in config.json that names a real person, client or workspace
-    has leaked into a git-tracked file.
+    """Nothing in config.json that names a real person, client or workspace,
+    and no raw credentials or private keys, has leaked into a git-tracked file.
 
     Every CDL runs the same git-tracked core with their own local config.json
     and me/profile.md. A quick edit tested locally can easily leave a real
-    client name, Asana project GID or Slack channel in a prompt or module
-    before a pull request is opened. Checking git ls-files against the local
-    config.json catches that before commit.
+    client name, Asana project GID, Slack channel or API token in a prompt or
+    module before a pull request is opened. Checking git ls-files catches that
+    before commit, including on fresh clones / CI without config.json.
     """
     cfg = settings.conf()
-    if not cfg:
-        return []
     needles: list[tuple[str, str]] = []
     example_values = {
         "owner.name": {"Alex Example"},
@@ -588,6 +615,7 @@ def tracked_files_are_generic() -> list[str]:
         "asana.project.name": {
             "The client-shared project your tickets live in"
         },
+        "meeting.name": {"Client Standup", "Daily Standup"},
     }
 
     def add(label: str, val: object, min_len: int = 4) -> None:
@@ -596,49 +624,65 @@ def tracked_files_are_generic() -> list[str]:
             return
         needles.append((label, s))
 
-    owner = cfg.get("owner") or {}
-    add("owner.name", owner.get("name"))
-    add("owner.email", owner.get("email"))
-    add("owner.asana_user_gid", owner.get("asana_user_gid"))
-    add("owner.slack_user_id", owner.get("slack_user_id"))
+    if cfg:
+        owner = cfg.get("owner") or {}
+        add("owner.name", owner.get("name"))
+        add("owner.email", owner.get("email"))
+        add("owner.asana_user_gid", owner.get("asana_user_gid"))
+        add("owner.slack_user_id", owner.get("slack_user_id"))
+        for alias in owner.get("aliases") or []:
+            add("owner.aliases", alias)
 
-    client = cfg.get("client") or {}
-    add("client.name", client.get("name"))
-    add("client.short", client.get("short"), min_len=1)
-    add("client.support_url", client.get("support_url"))
-    for dom in client.get("domains") or []:
-        add("client.domains", dom)
+        client = cfg.get("client") or {}
+        add("client.name", client.get("name"))
+        add("client.short", client.get("short"), min_len=1)
+        add("client.support_url", client.get("support_url"))
+        for dom in client.get("domains") or []:
+            add("client.domains", dom)
 
-    asana = cfg.get("asana") or {}
-    add("asana.workspace_gid", asana.get("workspace_gid"))
-    for proj in (asana.get("projects") or []) + (asana.get("exclude_projects") or []):
-        if isinstance(proj, dict):
-            add("asana.project.gid", proj.get("gid"))
-            add("asana.project.name", proj.get("name"))
+        meeting = cfg.get("meeting") or {}
+        add("meeting.name", meeting.get("name"))
+        for also in meeting.get("also") or []:
+            if isinstance(also, dict):
+                add("meeting.also.name", also.get("name"))
+                add("meeting.also.link", also.get("link"))
 
-    slack = cfg.get("slack") or {}
-    for ch in slack.get("channel_hints") or []:
-        add("slack.channel_hints", ch)
-    for fc in slack.get("form_channels") or []:
-        if isinstance(fc, dict):
-            add("slack.form_channels.channel", fc.get("channel"))
-            add("slack.form_channels.name", fc.get("name"))
+        asana = cfg.get("asana") or {}
+        add("asana.workspace_gid", asana.get("workspace_gid"))
+        for proj in (asana.get("projects") or []) + (asana.get("exclude_projects") or []):
+            if isinstance(proj, dict):
+                add("asana.project.gid", proj.get("gid"))
+                add("asana.project.name", proj.get("name"))
 
-    prio = cfg.get("prioritization") or {}
-    add("prioritization.who", prio.get("who"))
-    add("prioritization.slack_user_id", prio.get("slack_user_id"))
-    add("prioritization.channel", prio.get("channel"))
-    add("prioritization.channel_id", prio.get("channel_id"))
-    for gid in prio.get("ce_projects") or []:
-        add("prioritization.ce_projects", gid)
-    add("prioritization.cdl_owner_field", prio.get("cdl_owner_field"))
+        slack = cfg.get("slack") or {}
+        for ch in slack.get("channel_hints") or []:
+            add("slack.channel_hints", ch)
+        ch_ids = slack.get("channel_ids")
+        if isinstance(ch_ids, dict):
+            for ch_id in ch_ids.values():
+                add("slack.channel_ids", ch_id)
+        elif isinstance(ch_ids, list):
+            for ch_id in ch_ids:
+                add("slack.channel_ids", ch_id)
+        for fc in slack.get("form_channels") or []:
+            if isinstance(fc, dict):
+                add("slack.form_channels.channel", fc.get("channel"))
+                add("slack.form_channels.name", fc.get("name"))
 
-    db = cfg.get("database") or {}
-    add("database.mcp", db.get("mcp"))
-    add("database.conn", db.get("conn"))
+        prio = cfg.get("prioritization") or {}
+        add("prioritization.who", prio.get("who"))
+        add("prioritization.slack_user_id", prio.get("slack_user_id"))
+        add("prioritization.channel", prio.get("channel"))
+        add("prioritization.channel_id", prio.get("channel_id"))
+        add("prioritization.example_thread", prio.get("example_thread"))
+        for gid in prio.get("ce_projects") or []:
+            add("prioritization.ce_projects", gid)
+        add("prioritization.cdl_owner_field", prio.get("cdl_owner_field"))
 
-    if not needles:
-        return []
+        db = cfg.get("database") or {}
+        add("database.mcp", db.get("mcp"))
+        add("database.conn", db.get("conn"))
+
     try:
         out = subprocess.run(
             ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True
@@ -664,6 +708,9 @@ def tracked_files_are_generic() -> list[str]:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        for sec_label, sec_pat in SECRET_PATTERNS:
+            if sec_pat.search(text):
+                bad.append(f"{rel} contains a {sec_label}")
         for label, val, pat in found:
             if pat.search(text):
                 bad.append(f"{rel} contains {label} from config.json ({val!r})")
@@ -719,6 +766,7 @@ CHECKS = (
     ("The page reloads itself, but never over the owner's typing", reload_guard_holds),
     ("The page server stays on this Mac", local_server_stays_local),
     ("The background scout loses nothing and never loops", scout_delta_holds),
+    ("Security boundaries and safe I/O invariants hold", core_invariants_hold),
     ("The local MCP bridge answers cleanly", mcp_server_holds),
     ("The board is the shape the renderers expect", board_shape),
     ("Spoken lines carry their readings", furigana_present),

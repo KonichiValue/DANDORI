@@ -141,10 +141,29 @@ def find_script(name: str) -> Path | None:
     folder = settings.CLIENT_SCRIPTS_DIR
     if not folder.is_dir():
         return None
-    for cand in (folder / name, folder / f"{name}.py"):
-        if cand.is_file():
-            return cand
-    matches = [p for p in sorted(folder.glob("*.py")) if name.lower() in p.stem.lower()]
+    raw = str(name or "").strip()
+    if not raw or "/" in raw or "\\" in raw or Path(raw).name != raw or raw in (".", ".."):
+        return None
+    root = folder.resolve()
+    for cand in (folder / raw, folder / f"{raw}.py"):
+        try:
+            if cand.is_symlink():
+                continue
+            resolved = cand.resolve()
+            if resolved.is_relative_to(root) and resolved.is_file():
+                return resolved
+        except (OSError, ValueError):
+            continue
+    matches: list[Path] = []
+    for p in sorted(folder.glob("*.py")):
+        if raw.lower() not in p.stem.lower() or p.is_symlink():
+            continue
+        try:
+            resolved = p.resolve()
+            if resolved.is_relative_to(root) and resolved.is_file():
+                matches.append(resolved)
+        except (OSError, ValueError):
+            continue
     return matches[0] if len(matches) == 1 else None
 
 

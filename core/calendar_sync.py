@@ -210,10 +210,12 @@ def results(stream: str) -> list[dict]:
             body = str(body or "")
             saved = re.search(r"saved to (\S+?\.(?:txt|json))", body)
             if saved:
-                try:
-                    body = Path(saved.group(1)).read_text(encoding="utf-8")
-                except OSError:
+                import compact  # noqa: E402
+
+                disk_raw = compact.read_saved_file(saved.group(1))
+                if disk_raw is None:
                     continue
+                body = disk_raw
             try:
                 got = json.loads(body)
             except ValueError:
@@ -297,12 +299,21 @@ def fetch(timeout: int = 240) -> dict:
         now = settings.now().isoformat(timespec="minutes")
         data = {"from": first.isoformat(), "to": last.isoformat(), "events": events, "off_days": off}
         prev = load_raw()
+        import io_util  # noqa: E402
+
+        io_util.ensure_private_dir(STORE.parent)
         if prev.get("events") != events or prev.get("off_days") != off or prev.get("from") != data["from"]:
             data["fetched_at"] = now
-            tmp = STORE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-            tmp.replace(STORE)
-        SEEN.write_text(json.dumps({"at": now, "events": len(events)}) + "\n", encoding="utf-8")
+            io_util.atomic_write_text(
+                STORE,
+                json.dumps(data, ensure_ascii=False, indent=1) + "\n",
+                mode=0o600,
+            )
+        io_util.atomic_write_text(
+            SEEN,
+            json.dumps({"at": now, "events": len(events)}) + "\n",
+            mode=0o600,
+        )
         return {"at": now, "events": len(events), "from": data["from"], "to": data["to"]}
     finally:
         LOCK.unlink(missing_ok=True)

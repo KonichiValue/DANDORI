@@ -107,16 +107,37 @@ def _image_blocks(raw_images: list) -> list[dict]:
 
 def _resolve_local_doc(path_str: str) -> Path | None:
     raw = str(path_str or "").strip()
-    if not raw or raw.startswith(("http://", "https://")):
+    if not raw or raw.startswith(("http://", "https://")) or "\x00" in raw:
         return None
-    cand = (settings.REPO / raw).resolve()
-    if cand.is_file():
-        return cand
+    allowed_roots = (
+        settings.DOCS_DIR.resolve(),
+        (settings.TMP_DIR / "ask-images").resolve(),
+    )
+
+    def _within_allowed(path: Path) -> Path | None:
+        try:
+            if path.is_symlink():
+                return None
+            resolved = path.resolve()
+            if not resolved.is_file():
+                return None
+            if any(resolved.is_relative_to(root) for root in allowed_roots):
+                return resolved
+        except (OSError, ValueError):
+            return None
+        return None
+
+    if not Path(raw).is_absolute():
+        direct = _within_allowed(settings.REPO / raw)
+        if direct is not None:
+            return direct
     rel = re.sub(r"^(?:clients/[^/]+/)?(?:docs|scripts)/", "", raw).lstrip("/")
-    for base in (settings.DOCS_DIR, settings.CLIENT_DIR):
-        p = (base / rel).resolve()
-        if p.is_file():
-            return p
+    if not rel or ".." in Path(rel).parts:
+        return None
+    for base in allowed_roots:
+        found = _within_allowed(base / rel)
+        if found is not None:
+            return found
     return None
 
 
@@ -861,14 +882,15 @@ def _load_turns() -> list[dict]:
 
 
 def _save_turns(turns: list[dict]) -> None:
+    import io_util  # noqa: E402
+
     f = _history_file()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_suffix(".json.tmp")
-    tmp.write_text(
+    io_util.ensure_private_dir(f.parent)
+    io_util.atomic_write_text(
+        f,
         json.dumps({"turns": turns[-MAX_HISTORY:]}, ensure_ascii=False, indent=1) + "\n",
-        encoding="utf-8",
+        mode=0o600,
     )
-    os.replace(tmp, f)
 
 
 def history(kind: str, ref: str, draft=1) -> list[dict]:

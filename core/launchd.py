@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -102,8 +103,11 @@ def build(job: str) -> dict:
         # on waking, which launchd does for a calendar interval on its own.
         h, m = _hhmm(settings.morning_sweep() or "08:15", (8, 15))
         plist.update(
-            ProgramArguments=["/bin/zsh", "-lc",
-                              f"'{ROOT / 'bin' / 'DANDORI'}' refresh >> '{logs / 'launchd-brief.out.log'}' 2>&1"],
+            ProgramArguments=[
+                "/bin/zsh", "-lc",
+                f"{shlex.quote(str(ROOT / 'bin' / 'DANDORI'))} refresh >> "
+                f"{shlex.quote(str(logs / 'launchd-brief.out.log'))} 2>&1",
+            ],
             StartCalendarInterval=[{"Weekday": WEEKDAY[d], "Hour": h, "Minute": m}
                                    for d in settings.DAYS[:5]],
             RunAtLoad=False,

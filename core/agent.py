@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -389,14 +390,14 @@ class Claude(Kind):
         conf["hooks"] = {"PreToolUse": [{
             "matcher": "Bash",
             "hooks": [{"type": "command",
-                       "command": f"python3 {settings.CORE / 'guard.py'}",
+                       "command": f"python3 {shlex.quote(str(settings.CORE / 'guard.py'))}",
                        "timeout": 10}],
         }]}
         if job in ("refresh", "delta", "prep", "post"):
             conf["hooks"]["PostToolUse"] = [{
                 "matcher": "mcp__.*",
                 "hooks": [{"type": "command",
-                           "command": f"python3 {settings.CORE / 'compact.py'}",
+                           "command": f"python3 {shlex.quote(str(settings.CORE / 'compact.py'))}",
                            "timeout": 20}],
             }]
         return conf

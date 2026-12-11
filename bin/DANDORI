@@ -303,32 +303,10 @@ if left:
     return 1
   fi
 
-  local -a agent_cmd
-  agent_cmd=("${(@f)$(python3 -c '
-import sys
-import agent
-kind = agent.pick()
-if kind is None:
-    sys.exit(3)
-print("\n".join(kind.command(agent.model_for(sys.argv[1]), effort=agent.effort_for(sys.argv[1]), job=sys.argv[1])))
-' "$job")}") || {
+  if ! python3 -c 'import sys, agent; sys.exit(0 if agent.pick() else 3)'; then
     print -u2 "No agent is installed. Install Claude Code, or type 'refresh' in a chat on this folder instead."
     return 1
-  }
-
-  local -a agent_env
-  agent_env=("${(@f)$(python3 -c '
-import os
-import agent
-kind = agent.pick()
-want = kind.env() if kind else dict(os.environ)
-for name in os.environ:
-    if name not in want:
-        print(f"-u\n{name}")
-for name, value in want.items():
-    if os.environ.get(name) != value:
-        print(f"{name}={value}")
-')}")
+  fi
 
   if [[ -f "$LOCK" ]] && kill -0 "$(cut -d' ' -f1 "$LOCK")" 2>/dev/null; then
     print -u2 "already running ($(cat "$LOCK"))"
@@ -339,7 +317,19 @@ for name, value in want.items():
   trap 'rm -f "$LOCK"' EXIT INT TERM
   python3 "$REPO/core/keep.py" "$job" >/dev/null 2>&1 || true
   print -r -- "$2"
-  python3 "$REPO/core/settings.py" --prompt "$1" | env "${agent_env[@]}" "${agent_cmd[@]}"
+  # Pass agent env via os.execvpe rather than `env KEY=val ...` argv so secrets
+  # such as ANTHROPIC_API_KEY never appear in `ps aux`.
+  python3 "$REPO/core/settings.py" --prompt "$1" | python3 -c '
+import os
+import sys
+import agent
+job = sys.argv[1]
+kind = agent.pick()
+if kind is None:
+    sys.exit(3)
+cmd = kind.command(agent.model_for(job), effort=agent.effort_for(job), job=job)
+os.execvpe(cmd[0], cmd, kind.env())
+' "$job"
 }
 
 case "${1:-}" in

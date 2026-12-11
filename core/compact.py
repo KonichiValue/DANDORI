@@ -31,13 +31,16 @@ untouched, and so is any rewrite that would not be smaller.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+import io_util
 import settings
 
 ROOT = settings.REPO
@@ -74,22 +77,75 @@ def _allowed_saved_path(raw_path: str) -> Path | None:
     MCP payloads can carry untrusted external text (Slack, email, Asana comments),
     so a `saved to /path` match must never read or write arbitrary local files.
     """
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return None
     try:
-        resolved = Path(raw_path).expanduser().resolve()
+        candidate = Path(raw).expanduser()
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve()
     except OSError:
         return None
-    allowed_roots = (
-        (Path.home() / ".claude" / "projects").resolve(),
-        settings.TMP_DIR.resolve(),
-        Path(tempfile.gettempdir()).resolve(),
-    )
-    for root in allowed_roots:
+
+    uid = os.getuid() if hasattr(os, "getuid") else None
+
+    def _owned_file_ok(path: Path) -> bool:
         try:
-            resolved.relative_to(root)
+            if not path.exists():
+                return True
+            if not path.is_file():
+                return False
+            if uid is not None and path.stat().st_uid != uid:
+                return False
+            return True
+        except OSError:
+            return False
+
+    claude_projects = (Path.home() / ".claude" / "projects").resolve()
+    try:
+        rel = resolved.relative_to(claude_projects)
+        if "tool-results" in rel.parts and _owned_file_ok(resolved):
             return resolved
-        except ValueError:
-            continue
+    except ValueError:
+        pass
+
+    tmp_dir = settings.TMP_DIR.resolve()
+    try:
+        resolved.relative_to(tmp_dir)
+        if _owned_file_ok(resolved):
+            return resolved
+    except ValueError:
+        pass
+
+    sys_tmp = Path(tempfile.gettempdir()).resolve()
+    try:
+        rel = resolved.relative_to(sys_tmp)
+        if (
+            len(rel.parts) >= 2
+            and rel.parts[0].startswith("claude-")
+            and "tool-results" in rel.parts
+        ):
+            top = sys_tmp / rel.parts[0]
+            if not top.is_symlink():
+                if uid is None or not top.exists() or top.stat().st_uid == uid:
+                    if _owned_file_ok(resolved):
+                        return resolved
+    except (ValueError, OSError):
+        pass
+
     return None
+
+
+def read_saved_file(raw_path: str) -> str | None:
+    """Read a tool-saved output file only when `_allowed_saved_path` permits it."""
+    path = _allowed_saved_path(raw_path)
+    if path is None or not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
 
 
 def trim_slack_thread(messages: str, oldest: str) -> str:
@@ -253,9 +309,11 @@ def main() -> int:
                     "updatedMCPToolOutput": small,
                 }}, ensure_ascii=False))
                 return 0
-            compact_path = saved_path.with_name(f"{saved_path.stem}.compact{saved_path.suffix}")
+            compact_dir = io_util.ensure_private_dir(settings.TMP_DIR / "compact")
+            digest = hashlib.sha256(str(saved_path).encode("utf-8")).hexdigest()[:10]
+            compact_path = compact_dir / f"{saved_path.stem}-{digest}.compact{saved_path.suffix}"
             try:
-                compact_path.write_text(small, encoding="utf-8")
+                io_util.atomic_write_text(compact_path, small, mode=0o600)
                 note = (
                     f"Compacted output ({len(small)} chars, down from {len(disk_raw)}) "
                     f"saved to {compact_path}. Preview:\n{small[:4000]}"

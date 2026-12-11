@@ -90,10 +90,14 @@ def load_seen() -> dict:
 
 
 def save_seen(data: dict) -> None:
-    SEEN.parent.mkdir(parents=True, exist_ok=True)
-    tmp = SEEN.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    tmp.replace(SEEN)
+    import io_util  # noqa: E402
+
+    io_util.ensure_private_dir(SEEN.parent)
+    io_util.atomic_write_text(
+        SEEN,
+        json.dumps(data, ensure_ascii=False, indent=1) + "\n",
+        mode=0o600,
+    )
 
 
 def last_checked_at(board: dict | None = None) -> str:
@@ -661,17 +665,21 @@ def _run_hook() -> int:
         raw = compact.response_text(event.get("tool_response"))
         saved = SAVED_FILE_RE.search(raw)
         if saved:
-            try:
-                raw = Path(saved.group(1)).read_text(encoding="utf-8")
-            except OSError:
-                pass
+            disk_raw = compact.read_saved_file(saved.group(1))
+            if disk_raw is not None:
+                raw = disk_raw
+            else:
+                raw = compact.compact_text(raw, tool=tool, tool_input=tool_input)
         else:
             raw = compact.compact_text(raw, tool=tool, tool_input=tool_input)
-        out_dir.mkdir(parents=True, exist_ok=True)
+        import io_util  # noqa: E402
+
+        io_util.ensure_private_dir(out_dir)
         fname = f"{time.time_ns()}-{os.getpid()}.json"
-        (out_dir / fname).write_text(
+        io_util.atomic_write_text(
+            out_dir / fname,
             json.dumps({"tool": tool, "input": tool_input, "raw": raw}, ensure_ascii=False),
-            encoding="utf-8",
+            mode=0o600,
         )
         print(json.dumps({
             "hookSpecificOutput": {
@@ -742,10 +750,11 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
                 text = str(body or "")
                 saved = SAVED_FILE_RE.search(text)
                 if saved:
-                    try:
-                        text = Path(saved.group(1)).read_text(encoding="utf-8")
-                    except OSError:
-                        pass
+                    import compact  # noqa: E402
+
+                    disk_raw = compact.read_saved_file(saved.group(1))
+                    if disk_raw is not None:
+                        text = disk_raw
                 if part.get("is_error") and "exceeds maximum allowed tokens" not in text:
                     errors.append(f"{q_meta['tag']}: {text[:160]}")
                 paired.append((q_meta, text))
@@ -1672,10 +1681,14 @@ def check(
             seen["verified_clean_at"] = started_iso
             save_seen(seen)
             if always_write_delta:
-                DELTA.parent.mkdir(parents=True, exist_ok=True)
-                tmp_d = DELTA.with_suffix(".tmp")
-                tmp_d.write_text(json.dumps(analysis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                tmp_d.replace(DELTA)
+                import io_util  # noqa: E402
+
+                io_util.ensure_private_dir(DELTA.parent)
+                io_util.atomic_write_text(
+                    DELTA,
+                    json.dumps(analysis, ensure_ascii=False, indent=2) + "\n",
+                    mode=0o600,
+                )
             else:
                 DELTA.unlink(missing_ok=True)
             _log_run("quiet", took, stats)
@@ -1699,10 +1712,14 @@ def check(
             seen["brief_triggered_for"] = pending["brief_date"]
         save_seen(seen)
 
-        DELTA.parent.mkdir(parents=True, exist_ok=True)
-        tmp_d = DELTA.with_suffix(".tmp")
-        tmp_d.write_text(json.dumps(analysis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp_d.replace(DELTA)
+        import io_util  # noqa: E402
+
+        io_util.ensure_private_dir(DELTA.parent)
+        io_util.atomic_write_text(
+            DELTA,
+            json.dumps(analysis, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
+        )
 
         reasons: list[str] = []
         if analysis["census_added"]:

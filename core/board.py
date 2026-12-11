@@ -637,12 +637,13 @@ def save(board: dict, path: Path | None = None) -> None:
                 "writer saved meanwhile would not render:\n  " + "\n  ".join(problems)
             )
         text = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
-        # Write to a sibling temp file and rename it into place. The rename is
-        # atomic on the same filesystem, so a crash or a full disk mid-write
-        # leaves the old board intact rather than truncating it to nothing.
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        # Write to a unique sibling temp file at 0o600 and rename it into place.
+        # The rename is atomic on the same filesystem, so a crash, full disk, or
+        # concurrent writer in the same process never truncates or races on .tmp.
+        import io_util  # noqa: E402
+
+        io_util.ensure_private_dir(path.parent)
+        io_util.atomic_write_text(path, text, mode=0o600)
     # The caller goes on holding what is now on disk, so a second save from the
     # same writer merges against this one rather than undoing the other writer.
     if merged is not board:

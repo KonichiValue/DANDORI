@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -63,25 +64,46 @@ def _load_seen() -> dict:
 
 
 def _save_seen(seen: dict) -> None:
-    settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = SEEN_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(seen, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    tmp.replace(SEEN_FILE)
+    import io_util  # noqa: E402
+
+    io_util.ensure_private_dir(settings.STATE_DIR)
+    io_util.atomic_write_text(
+        SEEN_FILE,
+        json.dumps(seen, ensure_ascii=False, indent=1) + "\n",
+        mode=0o600,
+    )
+
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _clean_applescript_text(text: str) -> str:
+    return _CTRL_RE.sub(" ", str(text or "")).strip()
 
 
 def _quote(text: str) -> str:
-    return '"' + str(text or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
+    cleaned = _clean_applescript_text(text)
+    return '"' + cleaned.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def send_notification(title: str, message: str, subtitle: str = "", sound: str = "Glass") -> bool:
-    """Display a native macOS banner notification via osascript."""
-    parts = [f"display notification {_quote(message)} with title {_quote(title)}"]
-    if subtitle:
-        parts.append(f"subtitle {_quote(subtitle)}")
-    if sound:
-        parts.append(f"sound name {_quote(sound)}")
-    script = " ".join(parts)
-    res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+    """Display a native macOS banner notification via osascript argv (no interpolation)."""
+    clean_msg = _clean_applescript_text(message)
+    clean_title = _clean_applescript_text(title)
+    clean_sub = _clean_applescript_text(subtitle)
+    clean_sound = _clean_applescript_text(sound)
+    args = [clean_msg, clean_title]
+    expr = "display notification (item 1 of argv) with title (item 2 of argv)"
+    if clean_sub:
+        args.append(clean_sub)
+        expr += f" subtitle (item {len(args)} of argv)"
+    if clean_sound:
+        args.append(clean_sound)
+        expr += f" sound name (item {len(args)} of argv)"
+    res = subprocess.run(
+        ["osascript", "-e", "on run argv", "-e", expr, "-e", "end run", "--", *args],
+        capture_output=True, text=True, check=False,
+    )
     return res.returncode == 0
 
 
