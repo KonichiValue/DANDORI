@@ -87,6 +87,13 @@ def load() -> dict:
     return {}
 
 
+def _chmod_private(path: Path) -> None:
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
 def save(cfg: dict) -> None:
     global CONFIG, PROFILE
     short = str((cfg.get("client") or {}).get("short") or "").strip().lower()
@@ -97,6 +104,7 @@ def save(cfg: dict) -> None:
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _chmod_private(tmp)
     tmp.replace(CONFIG)
 
 
@@ -170,10 +178,41 @@ def as_days(text: str) -> list:
     return [d[:3].title() for d in re.split(r"[,\s/]+", text) if d]
 
 
+def short_check(text: str) -> str:
+    clean = (text or "").strip()
+    if not clean:
+        return "This one is needed."
+    if "/" in clean or "\\" in clean or clean.lower() in ("active", "default", ".", ".."):
+        return "Use letters or digits (not 'active', 'default', or slashes)."
+    return ""
+
+
+def url_opt(text: str) -> str:
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    return "" if clean.startswith(("https://", "http://")) else "Start with https:// or http://."
+
+
+def int_range(lo: int, hi: int, label: str = "A whole number") -> object:
+    def _check(text: str) -> str:
+        if not (text or "").isdigit():
+            return f"{label} ({lo} to {hi})."
+        val = int(text)
+        return "" if lo <= val <= hi else f"{label} between {lo} and {hi}."
+
+    return _check
+
+
 def gid_from(text: str) -> str:
-    """An Asana project gid from a pasted URL or the bare number."""
-    found = re.findall(r"\d{10,}", text)
-    return found[0] if found else text.strip()
+    """An Asana project gid from a pasted URL (v0 or v1) or the bare number."""
+    s = (text or "").strip()
+    for pat in (r"/project/(\d{10,})\b", r"/0/(\d{10,})\b"):
+        m = re.search(pat, s)
+        if m:
+            return m.group(1)
+    found = re.findall(r"\d{10,}", s)
+    return found[0] if found else s
 
 
 # ---------------------------------------------------------------- the questions
@@ -203,7 +242,7 @@ def client(cfg: dict) -> None:
     c["name"] = ask("The client's name", c.get("name", ""), check=need)
     initials = "".join(w[0] for w in c["name"].split() if w[:1].isalpha()).upper()[:4]
     c["short"] = ask("A short name for the page tabs", c.get("short") or initials,
-                     "Two to four letters: it shows as \"<short> my work\".", check=need)
+                     "Two to four letters: it shows as \"<short> my work\".", check=short_check)
     c["domains"] = ask_list("Their email domains", c.get("domains") or [],
                             "So DANDORI can tell a client meeting from a Kraken one.")
     c["language"] = ask("The language you write to them in (en, ja, de, ...)",
@@ -211,7 +250,7 @@ def client(cfg: dict) -> None:
     c["support_url"] = ask(
         "Their Kraken support site account URL (optional)", c.get("support_url", ""),
         "With <account> where the account number goes, e.g.\n"
-        "https://support.example-kraken.energy/accounts/<account>")
+        "https://support.example-kraken.energy/accounts/<account>", check=url_opt)
 
 
 def machine_tz() -> str:
@@ -272,7 +311,7 @@ def rooms(cfg: dict) -> None:
     m["name"] = ask("What it is called in your calendar", m.get("name", ""), check=need)
     m["time_local"] = ask("When it starts, your time", m.get("time_local") or "10:30", check=hhmm)
     m["minutes"] = int(ask("How long, in minutes", str(m.get("minutes") or 30),
-                           check=lambda t: "" if t.isdigit() else "A number."))
+                           check=int_range(1, 1440, "Minutes")))
     m["days"] = as_days(ask("Which days", "/".join(m.get("days") or ["Mon", "Wed"]), check=days))
     m["notes_title"] = ask(
         "The title its notes are saved under, if different", m.get("notes_title", ""),
@@ -347,11 +386,11 @@ def desk(cfg: dict) -> None:
                        "`DANDORI` always works too.",
                        check=lambda c: "" if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", c) else "Letters, digits and dashes.")
     k["port"] = int(ask("The port the page runs on", str(k.get("port") or 8787),
-                        check=lambda t: "" if t.isdigit() else "A number."))
+                        check=int_range(1024, 65535, "A port number")))
     k["auto_sweep_minutes"] = int(ask(
         "Background auto-delta check interval in minutes (0 turns it off)",
         str(k.get("auto_sweep_minutes", 15)),
-        check=lambda t: "" if t.isdigit() else "A number.",
+        check=int_range(0, 1440, "Minutes"),
     ))
     k["morning_sweep"] = ask("Morning sweep time on weekdays, if you turn it on", k.get("morning_sweep") or "08:15",
                              check=hhmm)
@@ -374,7 +413,8 @@ def prioritization(cfg: dict) -> None:
     p["channel_id"] = ask("That channel's id (C...)", p.get("channel_id", ""))
     p["anchor"] = ask("The date of one round, YYYY-MM-DD", p.get("anchor", ""),
                       check=lambda t: "" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", t) else "As YYYY-MM-DD.")
-    p["every_days"] = int(ask("Every how many days", str(p.get("every_days") or 14)))
+    p["every_days"] = int(ask("Every how many days", str(p.get("every_days") or 14),
+                              check=int_range(1, 365, "Days")))
     p["thread_at"] = ask("What time it is posted", p.get("thread_at") or "08:30", check=hhmm)
     ce_raw = ask_list("Asana CE build project URLs or ids (optional)", p.get("ce_projects") or [])
     p["ce_projects"] = [gid_from(x) for x in ce_raw if gid_from(x)]
@@ -394,9 +434,9 @@ SECTIONS = (you, client, place, asana, rooms, slack, language, database, desk, p
 def profile(cfg: dict) -> None:
     say("\n11. Your profile")
     if PROFILE.exists():
-        say(f"   {PROFILE.relative_to(ROOT)} is already there. Edit it any time.")
+        say(f"   {settings.client_rel(PROFILE)} is already there. Edit it any time.")
         return
-    PROFILE.parent.mkdir(exist_ok=True)
+    PROFILE.parent.mkdir(parents=True, exist_ok=True)
     text = PROFILE_EXAMPLE.read_text(encoding="utf-8")
     o, c, m = cfg.get("owner", {}), cfg.get("client", {}), cfg.get("meeting", {})
     filled = {
@@ -407,7 +447,8 @@ def profile(cfg: dict) -> None:
     for heading, line in filled.items():
         text = text.replace(heading + "\n", heading + "\n\n" + line + "\n", 1)
     PROFILE.write_text(text, encoding="utf-8")
-    say(f"   Wrote {PROFILE.relative_to(ROOT)} from the template, with your answers in it.")
+    _chmod_private(PROFILE)
+    say(f"   Wrote {settings.client_rel(PROFILE)} from the template, with your answers in it.")
     say("   The rest of it is prose only you can write: house style, people, lessons.")
     say("   The quickest way is to let Claude interview you: open a chat on this folder")
     say("   and say \"follow core/setup/INTERVIEW.md\".")
@@ -440,7 +481,9 @@ def main(argv: list) -> int:
     say("Setting up DANDORI. Enter keeps the answer in brackets; Ctrl-C stops.")
     say(f"Your answers go in {settings.client_rel(CONFIG)} and {settings.client_rel(PROFILE)}, which git never sees.")
     if CONFIG.exists():
-        shutil.copy(CONFIG, CONFIG.with_suffix(".json.bak"))
+        bak = CONFIG.with_suffix(".json.bak")
+        shutil.copy(CONFIG, bak)
+        _chmod_private(bak)
     try:
         for section in SECTIONS:
             section(cfg)

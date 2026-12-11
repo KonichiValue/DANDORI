@@ -192,7 +192,8 @@ def steps() -> list[dict]:
     elif gaps:
         add("answers", "todo", f"{len(gaps)} still to answer.", gaps=gaps)
     else:
-        add("answers", "done", f"Saved for {cfg['owner'].get('name')}.")
+        owner_name = (cfg.get("owner") or {}).get("name") or "you"
+        add("answers", "done", f"Saved for {owner_name}.")
     add("profile", "done" if _profile_written() else "optional",
         "Written." if _profile_written() else
         "Recommended. The drafts read much more like you with it.")
@@ -360,7 +361,7 @@ def _terminal(action: str, title: str, body: str, said: str) -> None:
         "print 'Finished! The setup window in your browser will update automatically.'\n",
         encoding="utf-8",
     )
-    script.chmod(0o755)
+    script.chmod(0o700)
     try:
         subprocess.run(["open", str(script)], check=True, capture_output=True, timeout=20)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -369,13 +370,16 @@ def _terminal(action: str, title: str, body: str, said: str) -> None:
     set_work("running", action, said)
 
     def watch_done() -> None:
-        deadline = time.time() + 1800
-        while time.time() < deadline:
-            if done_file.exists():
-                set_work("done", action, "Finished in Terminal. Checking your setup now.")
-                recheck()
-                return
-            time.sleep(2)
+        try:
+            deadline = time.time() + 1800
+            while time.time() < deadline:
+                if done_file.exists():
+                    set_work("done", action, "Finished in Terminal. Checking your setup now.")
+                    recheck()
+                    return
+                time.sleep(2)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     threading.Thread(target=watch_done, daemon=True).start()
 
@@ -429,6 +433,14 @@ claude 'follow core/setup/INTERVIEW.md'"""
 
 
 DEFAULT_OP_REF = "op://Employee/LiteLLM API Key/credential"
+OP_REF_RE = re.compile(r"^op://[A-Za-z0-9._/@ -]{1,256}$")
+
+
+def _chmod_private(path: Path) -> None:
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
 
 
 def default_op_ref() -> str:
@@ -436,7 +448,7 @@ def default_op_ref() -> str:
     try:
         conf = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
         helper = str(conf.get("apiKeyHelper") or "")
-        m = re.search(r"op://[^\s\"']+(?:\s+[^\s\"']+)*", helper)
+        m = re.search(r"""op://[^"'\n\r]+""", helper)
         if m:
             return m.group(0).strip()
     except (OSError, ValueError):
@@ -450,7 +462,7 @@ def connect_gateway(body: dict) -> tuple[int, dict]:
     op_ref = str(body.get("op_ref") or "").strip() or default_op_ref()
     if not op_ref.startswith("op://"):
         return 400, {"error": "Enter a 1Password reference starting with op:// (for example op://Employee/LiteLLM API Key/credential)."}
-    if any(ch in op_ref for ch in ('"', "`", "$", ";", "\n", "\r")):
+    if not OP_REF_RE.fullmatch(op_ref):
         return 400, {"error": "Invalid characters in the 1Password reference."}
     if not shutil.which("op"):
         return 400, {
@@ -469,7 +481,9 @@ def connect_gateway(body: dict) -> tuple[int, dict]:
         if cfile.exists():
             try:
                 existing = json.loads(cfile.read_text(encoding="utf-8"))
-                shutil.copy(cfile, cfile.with_suffix(".json.bak"))
+                bak = cfile.with_suffix(".json.bak")
+                shutil.copy(cfile, bak)
+                _chmod_private(bak)
             except (OSError, ValueError):
                 existing = {}
         if not isinstance(existing, dict):
@@ -488,10 +502,11 @@ def connect_gateway(body: dict) -> tuple[int, dict]:
             "ENABLE_PROMPT_CACHING_1H": "1",
             "ENABLE_TOOL_SEARCH": "true",
         })
-        existing["apiKeyHelper"] = f'op read "{op_ref}"'
+        existing["apiKeyHelper"] = f"op read {shlex.quote(op_ref)}"
         existing["env"] = env_block
         tmp = cfile.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _chmod_private(tmp)
         tmp.replace(cfile)
         note(f"Updated ~/.claude/settings.json ({reg_up} gateway, {op_ref})")
 
@@ -509,27 +524,41 @@ def connect_gateway(body: dict) -> tuple[int, dict]:
             return
         note("1Password returned the API key. Verifying connection to litellm.kraken.tech…")
         if shutil.which(kind.binary):
-            out = subprocess.run(
-                [
-                    kind.binary, "--print", "--model", f"claude-low-carbon-{reg}-haiku",
-                    "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                    "--settings", json.dumps({
-                        "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
-                        "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
-                    }),
-                    "Reply with the single word: connected",
-                ],
-                cwd=ROOT,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=45,
-                check=False,
-                env=kind.env(),
-            )
+            try:
+                out = subprocess.run(
+                    [
+                        kind.binary, "--print", "--model", f"claude-low-carbon-{reg}-haiku",
+                        "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                        "--settings", json.dumps({
+                            "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
+                            "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
+                        }),
+                        "Reply with the single word: connected",
+                    ],
+                    cwd=ROOT,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    check=False,
+                    env=kind.env(),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                set_work("failed", "gateway_direct", f"Could not verify gateway connection: {exc}")
+                recheck()
+                return
             reply_line = (out.stdout or out.stderr or "").strip().splitlines()
             if reply_line:
                 note(reply_line[-1][:160])
+            if out.returncode != 0:
+                detail = reply_line[-1][:140] if reply_line else f"exit {out.returncode}"
+                set_work(
+                    "failed",
+                    "gateway_direct",
+                    f"Gateway check failed ({detail}). Check Zscaler and your LiteLLM API key.",
+                )
+                recheck()
+                return
         set_work("done", "gateway_direct", "Connected to Kraken's model gateway.")
         recheck()
 
@@ -561,8 +590,13 @@ def save_profile(body: dict) -> tuple[int, dict]:
         return 400, {"error": "Profile cannot be empty."}
     setup.PROFILE.parent.mkdir(parents=True, exist_ok=True)
     if setup.PROFILE.exists():
-        shutil.copy(setup.PROFILE, setup.PROFILE.with_suffix(".md.bak"))
-    setup.PROFILE.write_text(text + "\n", encoding="utf-8")
+        bak = setup.PROFILE.with_suffix(".md.bak")
+        shutil.copy(setup.PROFILE, bak)
+        _chmod_private(bak)
+    tmp = setup.PROFILE.with_suffix(".md.tmp")
+    tmp.write_text(text + "\n", encoding="utf-8")
+    _chmod_private(tmp)
+    tmp.replace(setup.PROFILE)
     return 200, {
         "saved": True,
         "written": _profile_written(),
@@ -674,13 +708,21 @@ def run(action: str) -> tuple[int, dict]:
     with work_lock:
         if work["state"] == "running" and work["action"] in ("install_claude", "connect", "discover", "gateway_direct"):
             return 409, {"error": "Another setup step is still running."}
+    zsh_bin = shutil.which("zsh") or "/bin/zsh"
     if action == "install_claude":
+        install_cmd = (
+            'tmp="$(mktemp "${TMPDIR:-/tmp}/claude-install.XXXXXX")" && '
+            'trap \'rm -f "$tmp"\' EXIT INT TERM && '
+            'chmod 600 "$tmp" && '
+            'curl --proto "=https" --tlsv1.2 -fsSL -o "$tmp" https://claude.ai/install.sh && '
+            'bash "$tmp"'
+        )
         target = lambda: _stream(  # noqa: E731
-            action, ["/bin/bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"],
+            action, ["/bin/bash", "-c", install_cmd],
             "Installing Claude Code. About a minute.", "Claude Code is installed.")
     elif action == "connect":
         target = lambda: _stream(  # noqa: E731
-            action, ["/bin/zsh", str(settings.SCRIPTS / "setup-mcp.sh")],
+            action, [zsh_bin, str(settings.SCRIPTS / "setup-mcp.sh")],
             "Adding the connections.", "Connections done. Checking them now.",
             use_pty=True)
     elif action == "discover":
@@ -695,7 +737,7 @@ def run(action: str) -> tuple[int, dict]:
             "The interview is open in Terminal. Press Check again when it is done.")
     elif action == "install_app":
         target = lambda: _detached(  # noqa: E731
-            action, ["/bin/zsh", str(ROOT / "install.sh")],
+            action, [zsh_bin, str(ROOT / "install.sh")],
             "Installing. The page restarts itself; this window reconnects.")
     else:
         # Only this checkout's own launchd job is restarted, rewritten for the
@@ -722,18 +764,18 @@ FIELDS = (
     ("owner.name", "text", True), ("owner.email", "text", True),
     ("owner.role", "text", False), ("owner.workstream", "text", False),
     ("owner.asana_user_gid", "digits", False), ("owner.slack_user_id", "text", False),
-    ("client.name", "text", True), ("client.short", "text", True),
+    ("client.name", "text", True), ("client.short", "short", True),
     ("client.domains", "list", False), ("client.language", "text", True),
-    ("client.support_url", "text", False),
+    ("client.support_url", "url", False),
     ("timezone", "tz", True), ("models.region", "region", True),
     ("asana.workspace_gid", "digits", False),
     ("meeting.name", "text", True), ("meeting.time_local", "hhmm", True),
-    ("meeting.minutes", "int", True), ("meeting.days", "days", True),
+    ("meeting.minutes", "minutes", True), ("meeting.days", "days", True),
     ("meeting.notes_title", "text", False),
     ("slack.channel_hints", "list", False),
     ("desk.name", "text", True), ("desk.command", "command", True),
-    ("desk.port", "int", True), ("desk.morning_sweep", "hhmm", False),
-    ("desk.auto_sweep_minutes", "int", False),
+    ("desk.port", "port", True), ("desk.morning_sweep", "hhmm", False),
+    ("desk.auto_sweep_minutes", "auto_mins", False),
 )
 LANGUAGE_FIELDS = (("language.level", "text", False), ("language.register", "text", False),
                    ("language.readings", "bool", False))
@@ -742,7 +784,7 @@ DATABASE_FIELDS = (("database.mcp", "text", True), ("database.command", "text", 
 ROUND_FIELDS = (
     ("prioritization.who", "text", True), ("prioritization.slack_user_id", "text", False),
     ("prioritization.channel", "text", False), ("prioritization.channel_id", "text", False),
-    ("prioritization.anchor", "date", True), ("prioritization.every_days", "int", True),
+    ("prioritization.anchor", "date", True), ("prioritization.every_days", "every_days", True),
     ("prioritization.thread_at", "hhmm", False),
     ("prioritization.ce_projects", "gids", False), ("prioritization.cdl_owner_field", "digits", False),
 )
@@ -783,12 +825,24 @@ def _clean(kind: str, raw):
             return gids, (f"No Asana id in {bad_gids[0][:40]}." if bad_gids else "")
         return items, ""
     text = str(raw if raw is not None else "").strip()
-    if kind == "int":
-        return (int(text), "") if text.isdigit() else (text, "A whole number.")
+    int_ranges = {
+        "int": (0, 10**9, "A whole number."),
+        "port": (1024, 65535, "A port between 1024 and 65535."),
+        "minutes": (1, 1440, "Minutes between 1 and 1440."),
+        "auto_mins": (0, 1440, "Minutes between 0 and 1440."),
+        "every_days": (1, 365, "Days between 1 and 365."),
+    }
+    if kind in int_ranges:
+        lo, hi, msg = int_ranges[kind]
+        if not text.isdigit():
+            return text, msg
+        val = int(text)
+        return (val, "") if lo <= val <= hi else (text, msg)
     if not text:
         return "", ""
     why = {
         "digits": setup.digits, "hhmm": setup.hhmm, "tz": setup.tzcheck,
+        "short": setup.short_check, "url": setup.url_opt,
         "region": lambda r: "" if r in setup.REGIONS else "One of eu, us, apac.",
         "command": lambda c: "" if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", c) else
                    "Letters, digits and dashes.",
@@ -884,9 +938,11 @@ def save_answers(form: dict) -> tuple[int, dict]:
     cfg.setdefault("post", {})
     cfg.setdefault("calendar", {"work_words": []})
     cfg.setdefault("_readme", "Your answers to the setup questions. "
-                              "Every key is explained in setup/QUESTIONS.md.")
+                              "Every key is explained in core/setup/QUESTIONS.md.")
     if setup.CONFIG.exists():
-        shutil.copy(setup.CONFIG, setup.CONFIG.with_suffix(".json.bak"))
+        bak = setup.CONFIG.with_suffix(".json.bak")
+        shutil.copy(setup.CONFIG, bak)
+        _chmod_private(bak)
     setup.save(cfg)
     with contextlib.redirect_stdout(io.StringIO()):
         setup.profile(cfg)
@@ -906,10 +962,10 @@ def save_answers(form: dict) -> tuple[int, dict]:
             except (OSError, ValueError):
                 cjson = {}
             if db_mcp not in (cjson.get("mcpServers") or {}):
-                args = ["claude", "mcp", "add", "--scope", "user", db_mcp,
-                        "-e", "PGSSLMODE=require", "--", str(cmd_path)]
+                args = ["claude", "mcp", "add", "--scope", "user", "-e", "PGSSLMODE=require"]
                 if db_conn:
-                    args.append(db_conn)
+                    args += ["-e", f"KTDB_CONN={db_conn}"]
+                args += [db_mcp, "--", str(cmd_path)]
                 subprocess.run(args, capture_output=True, text=True, timeout=15)
                 recheck()
     # The standup fold-in runs as the meeting ends, so it follows the answers,

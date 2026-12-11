@@ -102,11 +102,12 @@ def build(job: str) -> dict:
         # written then is stale by Monday. A laptop asleep at the hour runs it
         # on waking, which launchd does for a calendar interval on its own.
         h, m = _hhmm(settings.morning_sweep() or "08:15", (8, 15))
+        bin_cmd = shlex.quote(str(ROOT / "bin" / "DANDORI"))
+        log_out = shlex.quote(str(logs / "launchd-brief.out.log"))
         plist.update(
             ProgramArguments=[
                 "/bin/zsh", "-lc",
-                f"{shlex.quote(str(ROOT / 'bin' / 'DANDORI'))} refresh >> "
-                f"{shlex.quote(str(logs / 'launchd-brief.out.log'))} 2>&1",
+                f"{bin_cmd} refresh >> {log_out} 2>&1",
             ],
             StartCalendarInterval=[{"Weekday": WEEKDAY[d], "Hour": h, "Minute": m}
                                    for d in settings.DAYS[:5]],
@@ -129,7 +130,10 @@ def build(job: str) -> dict:
 
 
 def _launchctl(*args: str) -> bool:
-    return subprocess.run(["launchctl", *args], capture_output=True).returncode == 0
+    try:
+        return subprocess.run(["launchctl", *args], capture_output=True).returncode == 0
+    except OSError:
+        return False
 
 
 def off(job: str, prefix: str = PREFIX) -> None:
@@ -147,17 +151,29 @@ def on(job: str) -> bool:
         off(job, old)
     off(job)
     if job == "serve":
-        subprocess.run(["pkill", "-f", f"serve.py --port {settings.port()}"], capture_output=True)
+        try:
+            subprocess.run(["pkill", "-f", f"serve.py --port {settings.port()}"], capture_output=True)
+        except OSError:
+            pass
         time.sleep(0.5)
     path = plist_path(job)
-    with path.open("wb") as fh:
+    tmp = path.with_suffix(".plist.tmp")
+    with tmp.open("wb") as fh:
         plistlib.dump(build(job), fh)
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
     uid = os.getuid()
     return _launchctl("bootstrap", f"gui/{uid}", str(path)) or _launchctl("load", "-w", str(path))
 
 
 def loaded() -> set[str]:
-    out = subprocess.run(["launchctl", "list"], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["launchctl", "list"], capture_output=True, text=True).stdout
+    except OSError:
+        return set()
     return {line.split()[-1] for line in out.splitlines() if any(p in line for p in (PREFIX, *OLD_PREFIXES))}
 
 

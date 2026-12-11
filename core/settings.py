@@ -125,6 +125,8 @@ def activate_client(slug: str) -> Path:
     global CLIENT_DIR, CONFIG, PROFILE, STATE_DIR, OUTPUT_DIR, DOCS_DIR, LOGS_DIR, TMP_DIR, CLIENT_SCRIPTS_DIR, PLUGIN_FILE, _prefs_cache
     prev_dir = CLIENT_DIR
     clean = "".join(c for c in slug.strip().lower() if c.isalnum() or c in "-_") or "default"
+    if clean == "active":
+        clean = "client"
     target = CLIENTS / clean
     target.mkdir(parents=True, exist_ok=True)
     if prev_dir == CLIENTS / "default" and prev_dir != target and prev_dir.exists():

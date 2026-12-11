@@ -1168,7 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/api/setup/state":
-            if not self.keyed():
+            if not self.local() or not self.keyed():
                 self.json_out(403, {"error": "bad key"})
                 return
             self.json_out(200, setup_page.state())

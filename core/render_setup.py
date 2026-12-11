@@ -353,7 +353,7 @@ def render(cfg: dict | None = None, states: list[dict] | None = None) -> str:
 <main class="su-main">
 <ol class="steps">{''.join(steps)}</ol>
 <p class="su-foot">{esc(name)} {esc(settings.version_label())}. Every step can also be done in Terminal: <code>README.md</code> in
-the DANDORI folder has each one as a command, under <i>The whole setup by hand</i>. Your answers
+the DANDORI folder has each one as a command, under <i>Manual setup in Terminal</i>. Your answers
 live in <code>clients/&lt;client&gt;/config.json</code> and <code>clients/&lt;client&gt;/profile.md</code>, which git never sees.
 Come back here any time from <b>Settings</b> in {esc(name)} to change them.</p>
 </main>

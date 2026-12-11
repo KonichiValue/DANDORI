@@ -12,6 +12,7 @@ set -uo pipefail
 
 HUB="https://hub.ai.ktl.net/mcp"
 REPO="${0:A:h:h:h}"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PYTHONPATH="$REPO/core${PYTHONPATH:+:$PYTHONPATH}"
 
 command -v claude >/dev/null 2>&1 || {
@@ -111,11 +112,15 @@ wanted=(${(f)"$(python3 -c 'import agent; print("\n".join(agent._mcp_allow()))' 
 (( ${#wanted} )) || wanted=(asana slack google notion)
 
 # Read the state fresh: a server added a moment ago always needs its grant.
+# Strip ANSI colour escapes first so PTY runs (`setup_page.py`) match server names.
 # Asana and Slack go first, because a sweep cannot run without them.
 needs=()
-while IFS= read -r line; do
+while IFS= read -r raw_line; do
+  line="$(print -r -- "$raw_line" | sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g')"
   [[ "$line" == *"Needs authentication"* ]] || continue
   name="${line%%:*}"
+  name="${name#"${name%%[![:space:]]*}"}"
+  name="${name%"${name##*[![:space:]]}"}"
   (( ${wanted[(Ie)$name]} )) || continue
   if [[ "$name" == (asana|slack) ]]; then needs=("$name" "${needs[@]}"); else needs+=("$name"); fi
 done < <(states)

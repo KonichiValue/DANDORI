@@ -302,6 +302,21 @@ def scout_delta_holds() -> list[str]:
     ] or ["tests/scout_delta.py failed"]
 
 
+def installer_setup_holds() -> list[str]:
+    """Installer scripts, setup validation, launchd safety, and `/setup` security hold."""
+    done = subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "installer_setup.py")],
+        capture_output=True, text=True, check=False, cwd=ROOT,
+    )
+    if done.returncode == 0:
+        return []
+    return [
+        line.removeprefix("FAIL: ").strip()
+        for line in (done.stdout + done.stderr).splitlines()
+        if line.startswith("FAIL:")
+    ] or ["tests/installer_setup.py failed"]
+
+
 def core_invariants_hold() -> list[str]:
     """Security boundaries, safe I/O primitives, and path/quoting guards hold."""
     done = subprocess.run(
@@ -808,6 +823,7 @@ CHECKS = (
     ("Every font shorthand is one the browser keeps", font_shorthands_hold),
     ("The page reloads itself, but never over the owner's typing", reload_guard_holds),
     ("The page server stays on this Mac", local_server_stays_local),
+    ("Installer and setup checks hold", installer_setup_holds),
     ("The background scout loses nothing and never loops", scout_delta_holds),
     ("Security boundaries and safe I/O invariants hold", core_invariants_hold),
     ("Renderer XSS escaping and formatting invariants hold", render_security_holds),

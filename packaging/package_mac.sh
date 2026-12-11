@@ -71,7 +71,7 @@ mkdir -p "$RUNTIME"
 while IFS= read -r rel; do
   [[ -z "$rel" ]] && continue
   mkdir -p "$RUNTIME/${rel:h}"
-  cp -R "$REPO/$rel" "$RUNTIME/$rel"
+  cp -RP "$REPO/$rel" "$RUNTIME/$rel"
 done < <(git -C "$REPO" ls-files)
 
 mkdir -p "$RUNTIME/clients" "$RUNTIME/packaging"
@@ -113,10 +113,10 @@ if [[ ! -d "$TARGET/core" ]]; then
   exec "$TARGET/install.sh"
 elif [[ -f "$RUNTIME/core/.bundle-version" ]] && [[ "$(cat "$RUNTIME/core/.bundle-version" 2>/dev/null)" != "$(cat "$TARGET/core/.bundle-version" 2>/dev/null)" ]]; then
   for item in core bin packaging tests .claude .github install.sh bootstrap.sh AGENTS.md CLAUDE.md GEMINI.md GUIDE.md README.md; do
-    [[ -e "$RUNTIME/$item" ]] && cp -R "$RUNTIME/$item" "$TARGET/"
+    [[ -e "$RUNTIME/$item" || -L "$RUNTIME/$item" ]] && cp -RfP "$RUNTIME/$item" "$TARGET/"
   done
   mkdir -p "$TARGET/clients"
-  [[ -f "$RUNTIME/clients/README.md" ]] && cp "$RUNTIME/clients/README.md" "$TARGET/clients/README.md"
+  [[ -f "$RUNTIME/clients/README.md" ]] && cp -f "$RUNTIME/clients/README.md" "$TARGET/clients/README.md"
   chmod +x "$TARGET/install.sh" "$TARGET/bootstrap.sh" "$TARGET/bin/DANDORI" "$TARGET/core/"*.py "$TARGET/core/scripts/"*.sh
   DANDORI_NO_OPEN=1 "$TARGET/install.sh" >/dev/null 2>&1 || true
 fi
@@ -147,17 +147,32 @@ mkdir -p "$PKG_ROOT/Applications" "$PKG_SCRIPTS"
 cp -R "$APP_BUNDLE" "$PKG_ROOT/Applications/$APP_NAME.app"
 cat >"$PKG_SCRIPTS/postinstall" <<'POST'
 #!/bin/zsh
+set -euo pipefail
 xattr -dr com.apple.quarantine "/Applications/DANDORI.app" 2>/dev/null || true
 USER_NAME="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
-if [[ -n "$USER_NAME" && "$USER_NAME" != "root" ]]; then
+if [[ -n "$USER_NAME" && "$USER_NAME" != "root" && "$USER_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
   USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-  if [[ -n "$USER_HOME" && -d "/Applications/DANDORI.app/Contents/Resources/runtime" ]]; then
-    TARGET="$USER_HOME/Projects/DANDORI"
-    if [[ ! -d "$TARGET/core" ]]; then
-      su -l "$USER_NAME" -c "mkdir -p '$USER_HOME/Projects' && cp -R '/Applications/DANDORI.app/Contents/Resources/runtime' '$TARGET' && chmod +x '$TARGET/install.sh' '$TARGET/bootstrap.sh' '$TARGET/bin/DANDORI' '$TARGET/core/'*.py '$TARGET/core/scripts/'*.sh && '$TARGET/install.sh'" >/dev/null 2>&1 || true
-    else
-      su -l "$USER_NAME" -c "for item in core bin packaging tests .claude .github install.sh bootstrap.sh AGENTS.md CLAUDE.md GEMINI.md GUIDE.md README.md; do [ -e '/Applications/DANDORI.app/Contents/Resources/runtime/'\$item ] && cp -R '/Applications/DANDORI.app/Contents/Resources/runtime/'\$item '$TARGET/'; done && chmod +x '$TARGET/install.sh' '$TARGET/bootstrap.sh' '$TARGET/bin/DANDORI' '$TARGET/core/'*.py '$TARGET/core/scripts/'*.sh && DANDORI_NO_OPEN=1 '$TARGET/install.sh'" >/dev/null 2>&1 || true
-    fi
+  if [[ -n "$USER_HOME" && -d "$USER_HOME" && -d "/Applications/DANDORI.app/Contents/Resources/runtime" ]]; then
+    # Run as the console user via stdin script so USER_HOME is never interpolated into shell syntax.
+    su -l "$USER_NAME" -c '/bin/zsh -s --' <<'USER_RUN' >/dev/null 2>&1 || true
+set -euo pipefail
+RUNTIME="/Applications/DANDORI.app/Contents/Resources/runtime"
+TARGET="$HOME/Projects/DANDORI"
+if [[ ! -d "$TARGET/core" ]]; then
+  mkdir -p "$HOME/Projects"
+  cp -RP "$RUNTIME" "$TARGET"
+  chmod +x "$TARGET/install.sh" "$TARGET/bootstrap.sh" "$TARGET/bin/DANDORI" "$TARGET/core/"*.py "$TARGET/core/scripts/"*.sh
+  DANDORI_NO_OPEN=1 "$TARGET/install.sh"
+else
+  for item in core bin packaging tests .claude .github install.sh bootstrap.sh AGENTS.md CLAUDE.md GEMINI.md GUIDE.md README.md; do
+    [[ -e "$RUNTIME/$item" || -L "$RUNTIME/$item" ]] && cp -RfP "$RUNTIME/$item" "$TARGET/"
+  done
+  mkdir -p "$TARGET/clients"
+  [[ -f "$RUNTIME/clients/README.md" ]] && cp -f "$RUNTIME/clients/README.md" "$TARGET/clients/README.md"
+  chmod +x "$TARGET/install.sh" "$TARGET/bootstrap.sh" "$TARGET/bin/DANDORI" "$TARGET/core/"*.py "$TARGET/core/scripts/"*.sh
+  DANDORI_NO_OPEN=1 "$TARGET/install.sh"
+fi
+USER_RUN
   fi
 fi
 exit 0
