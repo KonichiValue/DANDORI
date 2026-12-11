@@ -395,7 +395,11 @@ def _apply_tick(tick_spec: object, default_item_id: str | None = None) -> bool:
         args.append("--dropped")
         if note:
             args += ["-n", note]
-    elif mode in ("done", "sent"):
+    elif mode == "sent":
+        args.append("--sent")
+        if note:
+            args += ["-n", note]
+    elif mode == "done":
         if note:
             args += ["-n", note]
     proc = subprocess.run(
@@ -647,6 +651,25 @@ def _render_script_payload(board_data: dict, ticket_ref: str) -> dict:
     return {"script_html": render.render_script(blocks)}
 
 
+_BARE_KANJI_RE = re.compile(r"[一-龯々〆ヵヶ]{3,}")
+_RUBY_TAG_RE = re.compile(r"\{[^|{}]+\|[^|{}]+\}")
+_DEFAULT_OK_BARE = frozenset({
+    "対応中", "対応済", "確認中", "確認済", "未対応", "未確認", "今日中", "大丈夫",
+})
+
+
+def _scan_readings(text: str, label: str, ok_bare: set[str], r_terms: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    stripped = _RUBY_TAG_RE.sub("", str(text or ""))
+    for m in _BARE_KANJI_RE.finditer(stripped):
+        if m.group(0) not in ok_bare:
+            out.append(f"{label} has bare kanji compound {m.group(0)!r} without {{word|reading}} markup")
+    for term in r_terms:
+        if term in stripped:
+            out.append(f"{label} has bare reading term {term!r} without {{word|reading}} markup")
+    return out
+
+
 def _validate_candidate(b: dict) -> list[str]:
     problems = list(B.check(b))
     for _name, fn in plugins.board_checks():
@@ -657,39 +680,17 @@ def _validate_candidate(b: dict) -> list[str]:
         if res:
             problems.extend(res)
     if settings.readings():
-        bare_kanji = re.compile(r"[一-龯々〆ヵヶ]{3,}")
-        ok_bare = set(settings.language().get("plain_runs") or []) | {
-            "対応中", "対応済", "確認中", "確認済", "未対応", "未確認", "今日中", "大丈夫"
-        }
+        ok_bare = set(settings.language().get("plain_runs") or []) | set(_DEFAULT_OK_BARE)
         r_terms = tuple(str(x) for x in (settings.language().get("reading_terms") or []) if x)
         for t in b.get("tickets", []):
+            ref = t.get("ref")
             prep = t.get("prep") or {}
             for blk in (prep.get("script") or []):
                 for ln in (blk.get("lines") or []):
-                    stripped = re.sub(r"\{[^|{}]+\|[^|{}]+\}", "", str(ln.get("ja_ruby") or ""))
-                    for m in bare_kanji.finditer(stripped):
-                        if m.group(0) not in ok_bare:
-                            problems.append(
-                                f"spoken line on {t.get('ref')} has bare kanji compound {m.group(0)!r} without {{word|reading}} markup"
-                            )
-                    for term in r_terms:
-                        if term in stripped:
-                            problems.append(
-                                f"spoken line on {t.get('ref')} has bare reading term {term!r} without {{word|reading}} markup"
-                            )
+                    problems.extend(_scan_readings(ln.get("ja_ruby") or "", f"spoken line on {ref}", ok_bare, r_terms))
             for qa in ((prep.get("explainer") or {}).get("if_asked") or []):
                 if isinstance(qa, dict) and qa.get("say_ja"):
-                    stripped = re.sub(r"\{[^|{}]+\|[^|{}]+\}", "", str(qa.get("say_ja") or ""))
-                    for m in bare_kanji.finditer(stripped):
-                        if m.group(0) not in ok_bare:
-                            problems.append(
-                                f"explainer if_asked on {t.get('ref')} has bare kanji compound {m.group(0)!r} without {{word|reading}} markup"
-                            )
-                    for term in r_terms:
-                        if term in stripped:
-                            problems.append(
-                                f"explainer if_asked on {t.get('ref')} has bare reading term {term!r} without {{word|reading}} markup"
-                            )
+                    problems.extend(_scan_readings(qa.get("say_ja") or "", f"explainer if_asked on {ref}", ok_bare, r_terms))
     return problems
 
 
@@ -997,12 +998,398 @@ def run(body: dict) -> tuple[int, dict]:
     return code, reply
 
 
+def _ask_or_answer(
+    sys_prompt: str,
+    u_prompt: str,
+    model_id: str,
+    images: list,
+    ticket: dict,
+    *,
+    default_item_id: str | None = None,
+    edit_predicate=None,
+) -> tuple[dict | None, tuple[int, dict] | None]:
+    """Run `_ask_json`, apply any `tick`, and return either `(parsed, None)` for an edit
+    or `(None, (status, response))` for an error or answer."""
+    ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
+    board_before = _board_mtime()
+    parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
+    if err:
+        return None, (502, {"error": err})
+    if parsed.get("tick") and _board_mtime() == board_before:
+        _apply_tick(parsed.get("tick"), default_item_id=default_item_id)
+    board_changed = _board_mtime() != board_before
+    is_edit = edit_predicate(parsed) if edit_predicate else (parsed.get("action") != "answer")
+    if not is_edit:
+        resp = _format_answer_response(parsed, ticket)
+        if board_changed:
+            resp["reload"] = True
+        return None, (200, resp)
+    return parsed, None
+
+
+def _validate_and_retry(
+    b_fresh: dict,
+    baseline_problems: set[str],
+    u_prompt: str,
+    sys_prompt: str,
+    model_id: str,
+    parsed: dict,
+    fix_hint: str,
+    apply_retry,
+    err_prefix: str = "Blocked by check: ",
+) -> tuple[dict, tuple[int, dict] | None]:
+    new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
+    if not new_problems:
+        return parsed, None
+    fix_prompt = (
+        f"{u_prompt}\n\nYour previous JSON failed these validation checks:\n"
+        + "\n".join(f"- {p}" for p in new_problems)
+        + f"\n{fix_hint}"
+    )
+    raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
+    parsed2 = _parse_json_obj(raw2) if not err2 else None
+    if parsed2 and apply_retry(parsed2):
+        parsed = parsed2
+        new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
+    if new_problems:
+        return parsed, (422, {"error": err_prefix + "; ".join(new_problems[:2])})
+    return parsed, None
+
+
+def _commit_edit(b_fresh: dict, undo_snap: dict) -> str:
+    keep.keep("quick-edit")
+    B.save(b_fresh)
+    T.rebuild()
+    return _record_undo(undo_snap)
+
+
+def _edit_draft(b: dict, req: dict) -> tuple[int, dict]:
+    ref, draft_num = req["ref"], req["draft_num"]
+    item_id = ref.partition(":")[2] if ":" in ref else ref
+    ticket, item = B.by_id(b, item_id)
+    if not ticket or not item:
+        return 404, {"error": f"no job matching {ref}"}
+    ds = B.drafts(item)
+    if not (1 <= draft_num <= len(ds)):
+        return 404, {"error": f"Draft {draft_num} does not exist on Job {item_id}"}
+    d = ds[draft_num - 1]
+    is_ja = B.is_ja(d)
+
+    ctx = {
+        "ticket": _ticket_context(ticket, b),
+        "focused_job_id": item.get("id"),
+        "focused_draft_number": draft_num,
+        "focused_draft": d,
+    }
+    schema_note = (
+        "{\n"
+        '  "action": "edit" or "answer",\n'
+        '  "summary": "When action==\'edit\': 1 short sentence saying what changed.",\n'
+        + ('  "body_ruby": "Full updated Japanese text with {漢字|かんじ} readings (required when action==\'edit\')",\n' if is_ja else "")
+        + '  "body_en": "Full updated English translation (when Japanese) or full English draft (required when action==\'edit\')",\n'
+        + ANSWER_SCHEMA_FIELDS + "\n}"
+    )
+    u_prompt = (
+        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+        + (f"Earlier exchange in this box:\n{req['prior']}\n\n" if req["prior"] else "")
+        + req["quote_block"]
+        + _form_rule(_form_for(d))
+        + f"Owner's request on Draft {draft_num}:\n{req['instruction']}\n\n"
+        + "If the owner asks to revise, rewrite, shorten, soften, or change the draft, set `action` to `\"edit\"` and return the complete updated draft text. "
+        + "If the owner is asking a question (e.g. 'what does this mean?', 'is this right?', 'explain', 'check facts'), set `action` to `\"answer\"`.\n"
+        + f"Return ONLY valid JSON with this shape:\n{schema_note}"
+    )
+    parsed, early = _ask_or_answer(
+        req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
+        default_item_id=str(item_id),
+    )
+    if early is not None:
+        return early
+
+    b_fresh = B.load()
+    _, f_item = B.by_id(b_fresh, item_id)
+    if not f_item:
+        return 404, {"error": "job disappeared"}
+    f_ds = B.drafts(f_item)
+    if not (1 <= draft_num <= len(f_ds)):
+        return 404, {"error": f"Draft {draft_num} disappeared"}
+    f_d = f_ds[draft_num - 1]
+    before_snap = {
+        "body_ruby": f_d.get("body_ruby"),
+        "body_en": f_d.get("body_en"),
+        "body": f_d.get("body"),
+    }
+
+    if is_ja:
+        new_ruby = _clean_em_dashes(str(parsed.get("body_ruby") or "").strip(), ja=True)
+        new_en = _clean_em_dashes(str(parsed.get("body_en") or "").strip(), ja=False)
+        if not new_ruby:
+            return 502, {"error": "Model returned empty Japanese draft."}
+        f_d["body_ruby"] = new_ruby
+        f_d["language"] = "ja"
+        if new_en or f_d.get("body_en"):
+            f_d["body_en"] = new_en or f_d.get("body_en", "")
+    else:
+        new_en = _clean_em_dashes(str(parsed.get("body_en") or parsed.get("body_ruby") or "").strip(), ja=False)
+        if not new_en:
+            return 502, {"error": "Model returned empty draft."}
+        if "body_en" in f_d or not f_d.get("body"):
+            f_d["body_en"] = new_en
+        else:
+            f_d["body"] = new_en
+
+    def _retry_draft(p2: dict) -> bool:
+        if is_ja and p2.get("body_ruby"):
+            f_d["body_ruby"] = _clean_em_dashes(str(p2["body_ruby"]).strip(), ja=True)
+            if p2.get("body_en"):
+                f_d["body_en"] = _clean_em_dashes(str(p2["body_en"]).strip(), ja=False)
+            return True
+        if not is_ja and p2.get("body_en"):
+            f_d["body_en"] = _clean_em_dashes(str(p2["body_en"]).strip(), ja=False)
+            return True
+        return False
+
+    parsed, blocked = _validate_and_retry(
+        b_fresh, req["baseline_problems"], u_prompt, req["sys_prompt"], req["model_id"],
+        parsed,
+        "Fix every issue above and return ONLY the corrected JSON.",
+        _retry_draft,
+        err_prefix="Blocked by house-style check: ",
+    )
+    if blocked is not None:
+        return blocked
+
+    undo_id = _commit_edit(b_fresh, {
+        "kind": "draft",
+        "item_id": str(item_id),
+        "draft_num": draft_num,
+        "before": before_snap,
+    })
+    return 200, {
+        "action": "edit",
+        "summary": _clean_em_dashes(str(parsed.get("summary") or "Updated draft.").strip()),
+        "undo_id": undo_id,
+        **_render_draft_payload(b_fresh, str(item_id), draft_num),
+    }
+
+
+def _edit_script(b: dict, req: dict) -> tuple[int, dict]:
+    ref = req["ref"]
+    t_ref = ref.partition(":")[2] if ":" in ref else ref
+    ticket = next((x for x in b.get("tickets", []) if str(x.get("ref")) == t_ref), None)
+    if not ticket or not isinstance(ticket.get("prep"), dict):
+        return 404, {"error": f"no speaking prep on {t_ref}"}
+    ctx = _ticket_context(ticket, b)
+    u_prompt = (
+        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+        + (f"Earlier exchange:\n{req['prior']}\n\n" if req["prior"] else "")
+        + req["quote_block"]
+        + f"Owner's request on speaking script for {t_ref}:\n{req['instruction']}\n\n"
+        + "If the owner asks a question (e.g. what a line means, whether a claim is accurate, why we ask this), set `action` to `\"answer\"`. "
+        + "If the owner asks to revise, simplify, shorten, or change what they say out loud, set `action` to `\"edit\"` and return the complete `script` list.\n"
+        + "Return ONLY valid JSON:\n{\n"
+        + '  "action": "edit" or "answer",\n'
+        + '  "summary": "When action==\'edit\': 1 short sentence saying what changed",\n'
+        + '  "script": [ { "heading": "現状", "heading_en": "Where it stands", "lines": [ { "ja_ruby": "...with {漢字|かんじ} readings...", "en": "...English..." } ] } ],\n'
+        + ANSWER_SCHEMA_FIELDS + "\n}"
+    )
+    parsed, early = _ask_or_answer(
+        req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
+    )
+    if early is not None:
+        return early
+
+    new_script = parsed.get("script")
+    if not isinstance(new_script, list) or not new_script:
+        return 502, {"error": "Model returned no speaking lines."}
+
+    b_fresh = B.load()
+    f_t = next((x for x in b_fresh.get("tickets", []) if str(x.get("ref")) == t_ref), None)
+    if not f_t or not isinstance(f_t.get("prep"), dict):
+        return 404, {"error": "ticket prep disappeared"}
+    before_script = copy.deepcopy(f_t["prep"].get("script") or [])
+    f_t["prep"]["script"] = new_script
+
+    def _retry_script(p2: dict) -> bool:
+        if isinstance(p2.get("script"), list):
+            f_t["prep"]["script"] = p2["script"]
+            return True
+        return False
+
+    parsed, blocked = _validate_and_retry(
+        b_fresh, req["baseline_problems"], u_prompt, req["sys_prompt"], req["model_id"],
+        parsed,
+        "Wrap every 3+ kanji compound and reading term in `{漢字|かんじ}` and remove any internal leak. Return ONLY valid JSON.",
+        _retry_script,
+    )
+    if blocked is not None:
+        return blocked
+
+    undo_id = _commit_edit(b_fresh, {
+        "kind": "script",
+        "ticket_ref": t_ref,
+        "before_script": before_script,
+    })
+    return 200, {
+        "action": "edit",
+        "summary": _clean_em_dashes(str(parsed.get("summary") or "Updated speaking lines.").strip()),
+        "undo_id": undo_id,
+        **_render_script_payload(b_fresh, t_ref),
+    }
+
+
+def _edit_ticket(b: dict, req: dict) -> tuple[int, dict]:
+    ref = req["ref"]
+    t_ref = ref.partition(":")[2] if ":" in ref else ref
+    ticket = next((x for x in b.get("tickets", []) if str(x.get("ref")) == t_ref), None)
+    if not ticket:
+        return 404, {"error": f"no ticket matching {t_ref}"}
+    ctx = _ticket_context(ticket, b)
+    u_prompt = (
+        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+        + (f"Earlier exchange:\n{req['prior']}\n\n" if req["prior"] else "")
+        + req["quote_block"]
+        + f"Owner's question or request on ticket {t_ref}:\n{req['instruction']}\n\n"
+        + "Default to `action: \"answer\"` unless the owner explicitly asks to rewrite/update the ticket's walkthrough (`explainer`). "
+        + "When `action == \"edit\"`, return a complete, concrete, jargon-free `explainer` object (`badge`, `new_to_you`, `summary`, `why_say`, `flow` with `{step, who, where, detail}`, `journey`, `facts`, `if_asked`).\n"
+        + "Return ONLY valid JSON:\n{\n"
+        + '  "action": "answer" or "edit",\n'
+        + '  "summary": "When action==\'edit\': 1 short sentence saying what changed",\n'
+        + '  "explainer": { "badge": "...", "summary": "...", "why_say": "...", "flow": [{"step": "1. ...", "who": "You", "where": "PROD UI", "detail": "..."}], "journey": [...], "facts": [...], "if_asked": [...] },\n'
+        + ANSWER_SCHEMA_FIELDS + "\n}"
+    )
+    parsed, early = _ask_or_answer(
+        req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
+        edit_predicate=lambda p: p.get("action") == "edit" and isinstance(p.get("explainer"), dict),
+    )
+    if early is not None:
+        return early
+
+    b_fresh = B.load()
+    f_t = next((x for x in b_fresh.get("tickets", []) if str(x.get("ref")) == t_ref), None)
+    if not f_t:
+        return 404, {"error": "ticket disappeared"}
+    f_t.setdefault("prep", {})
+    before_exp = copy.deepcopy(f_t["prep"].get("explainer"))
+    f_t["prep"]["explainer"] = parsed["explainer"]
+
+    def _retry_ticket(p2: dict) -> bool:
+        if isinstance(p2.get("explainer"), dict):
+            f_t["prep"]["explainer"] = p2["explainer"]
+            return True
+        return False
+
+    parsed, blocked = _validate_and_retry(
+        b_fresh, req["baseline_problems"], u_prompt, req["sys_prompt"], req["model_id"],
+        parsed,
+        "Fix every issue above (wrap 3+ kanji compounds and reading terms in `{漢字|かんじ}` on `say_ja` and remove any internal leak). Return ONLY valid JSON.",
+        _retry_ticket,
+    )
+    if blocked is not None:
+        return blocked
+
+    undo_id = _commit_edit(b_fresh, {
+        "kind": "ticket",
+        "ticket_ref": t_ref,
+        "before_explainer": before_exp,
+    })
+    return 200, {
+        "action": "edit",
+        "summary": _clean_em_dashes(str(parsed.get("summary") or f"Updated walkthrough on {t_ref}.").strip()),
+        "undo_id": undo_id,
+        "reload": True,
+    }
+
+
+def _edit_job(b: dict, req: dict) -> tuple[int, dict]:
+    ref = req["ref"]
+    item_id = ref.partition(":")[2] if ":" in ref else ref
+    ticket, item = B.by_id(b, item_id)
+    if not ticket or not item:
+        return 404, {"error": f"no job matching {ref}"}
+    ctx = {
+        "ticket": _ticket_context(ticket, b),
+        "focused_job_id": item.get("id"),
+    }
+    u_prompt = (
+        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+        + (f"Earlier exchange:\n{req['prior']}\n\n" if req["prior"] else "")
+        + req["quote_block"]
+        + f"Owner's request on Job {item_id}:\n{req['instruction']}\n\n"
+        + "Default to `action: \"answer\"` when the owner asks a question or asks you to walk through how to do a step. "
+        + "Set `action: \"edit\"` only when the owner asks to update/simplify `steps` or `where_it_stands` on the board.\n"
+        + "Return ONLY valid JSON:\n{\n"
+        + '  "action": "answer" or "edit",\n'
+        + '  "summary": "When action==\'edit\': 1-sentence summary of what you edited",\n'
+        + '  "where_it_stands": "Optional updated status string when action==\'edit\'",\n'
+        + '  "steps": ["Optional updated list of actionable steps when action==\'edit\'"],\n'
+        + ANSWER_SCHEMA_FIELDS + "\n}"
+    )
+    parsed, early = _ask_or_answer(
+        req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
+        default_item_id=str(item_id),
+        edit_predicate=lambda p: p.get("action") == "edit",
+    )
+    if early is not None:
+        return early
+
+    b_fresh = B.load()
+    _, f_item = B.by_id(b_fresh, item_id)
+    if not f_item:
+        return 404, {"error": "job disappeared"}
+    before_job = {
+        "where_it_stands": copy.deepcopy(f_item.get("where_it_stands")),
+        "steps": copy.deepcopy(f_item.get("steps")),
+    }
+
+    def _apply_job(p: dict) -> bool:
+        if isinstance(p.get("where_it_stands"), str) and p["where_it_stands"].strip():
+            f_item["where_it_stands"] = _clean_em_dashes(p["where_it_stands"].strip())
+        if isinstance(p.get("steps"), list) and p["steps"]:
+            f_item["steps"] = [_clean_em_dashes(str(s).strip()) for s in p["steps"] if str(s).strip()]
+        return True
+
+    _apply_job(parsed)
+    parsed, blocked = _validate_and_retry(
+        b_fresh, req["baseline_problems"], u_prompt, req["sys_prompt"], req["model_id"],
+        parsed,
+        "Fix every issue above and return ONLY the corrected JSON.",
+        _apply_job,
+    )
+    if blocked is not None:
+        return blocked
+
+    undo_id = _commit_edit(b_fresh, {
+        "kind": "job",
+        "item_id": str(item_id),
+        "before": before_job,
+    })
+    return 200, {
+        "action": "edit",
+        "summary": _clean_em_dashes(str(parsed.get("summary") or f"Updated Job {item_id}.").strip()),
+        "undo_id": undo_id,
+        "reload": True,
+    }
+
+
+_KIND_HANDLERS = {
+    "draft": _edit_draft,
+    "script": _edit_script,
+    "ticket": _edit_ticket,
+    "job": _edit_job,
+}
+
+
 def _run(body: dict) -> tuple[int, dict]:
     """Execute an inline AI question or surgical edit on `draft`, `script`, `ticket`, or `job`."""
     if body.get("undo"):
         return undo(str(body["undo"]))
 
     kind = str(body.get("kind") or "draft").strip()
+    handler = _KIND_HANDLERS.get(kind)
+    if handler is None:
+        return 400, {"error": f"unknown quick-edit kind: {kind}"}
+
     ref = str(body.get("ref") or "").strip()
     instruction = str(body.get("instruction") or "").strip()
     quote = str(body.get("quote") or "").strip()
@@ -1026,7 +1413,7 @@ def _run(body: dict) -> tuple[int, dict]:
         else settings.model_id("opus", "5-5")
     )
 
-    b = B.load()
+    b = B.load(track_base=False)
     baseline_problems = set(_validate_candidate(b))
 
     try:
@@ -1058,355 +1445,15 @@ def _run(body: dict) -> tuple[int, dict]:
     )
 
     quote_block = f"Selected excerpt the owner highlighted:\n> {quote}\n\n" if quote else ""
-
-    if kind == "draft":
-        item_id = ref.partition(":")[2] if ":" in ref else ref
-        ticket, item = B.by_id(b, item_id)
-        if not ticket or not item:
-            return 404, {"error": f"no job matching {ref}"}
-        ds = B.drafts(item)
-        if not (1 <= draft_num <= len(ds)):
-            return 404, {"error": f"Draft {draft_num} does not exist on Job {item_id}"}
-        d = ds[draft_num - 1]
-        is_ja = B.is_ja(d)
-
-        ctx = {
-            "ticket": _ticket_context(ticket, b),
-            "focused_job_id": item.get("id"),
-            "focused_draft_number": draft_num,
-            "focused_draft": d,
-        }
-        schema_note = (
-            "{\n"
-            '  "action": "edit" or "answer",\n'
-            '  "summary": "When action==\'edit\': 1 short sentence saying what changed.",\n'
-            + ('  "body_ruby": "Full updated Japanese text with {漢字|かんじ} readings (required when action==\'edit\')",\n' if is_ja else "")
-            + '  "body_en": "Full updated English translation (when Japanese) or full English draft (required when action==\'edit\')",\n'
-            + ANSWER_SCHEMA_FIELDS + "\n}"
-        )
-        u_prompt = (
-            f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
-            + (f"Earlier exchange in this box:\n{prior}\n\n" if prior else "")
-            + quote_block
-            + _form_rule(_form_for(d))
-            + f"Owner's request on Draft {draft_num}:\n{instruction}\n\n"
-            + "If the owner asks to revise, rewrite, shorten, soften, or change the draft, set `action` to `\"edit\"` and return the complete updated draft text. "
-            + "If the owner is asking a question (e.g. 'what does this mean?', 'is this right?', 'explain', 'check facts'), set `action` to `\"answer\"`.\n"
-            + f"Return ONLY valid JSON with this shape:\n{schema_note}"
-        )
-
-        ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
-        board_before = _board_mtime()
-        parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
-        if err:
-            return 502, {"error": err}
-
-        if parsed.get("tick") and _board_mtime() == board_before:
-            _apply_tick(parsed.get("tick"), default_item_id=str(item_id))
-        board_changed = _board_mtime() != board_before
-
-        if parsed.get("action") == "answer":
-            resp = _format_answer_response(parsed, ticket)
-            if board_changed:
-                resp["reload"] = True
-            return 200, resp
-
-        b_fresh = B.load()
-        _, f_item = B.by_id(b_fresh, item_id)
-        if not f_item:
-            return 404, {"error": "job disappeared"}
-        f_ds = B.drafts(f_item)
-        f_d = f_ds[draft_num - 1]
-        before_snap = {
-            "body_ruby": f_d.get("body_ruby"),
-            "body_en": f_d.get("body_en"),
-            "body": f_d.get("body"),
-        }
-
-        if is_ja:
-            new_ruby = _clean_em_dashes(str(parsed.get("body_ruby") or "").strip(), ja=True)
-            new_en = _clean_em_dashes(str(parsed.get("body_en") or "").strip(), ja=False)
-            if not new_ruby:
-                return 502, {"error": "Model returned empty Japanese draft."}
-            f_d["body_ruby"] = new_ruby
-            f_d["language"] = "ja"
-            if new_en or f_d.get("body_en"):
-                f_d["body_en"] = new_en or f_d.get("body_en", "")
-        else:
-            new_en = _clean_em_dashes(str(parsed.get("body_en") or parsed.get("body_ruby") or "").strip(), ja=False)
-            if not new_en:
-                return 502, {"error": "Model returned empty draft."}
-            if "body_en" in f_d or not f_d.get("body"):
-                f_d["body_en"] = new_en
-            else:
-                f_d["body"] = new_en
-
-        new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
-        if new_problems:
-            fix_prompt = (
-                f"{u_prompt}\n\nYour previous JSON failed these validation checks:\n"
-                + "\n".join(f"- {p}" for p in new_problems)
-                + "\nFix every issue above and return ONLY the corrected JSON."
-            )
-            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
-            parsed2 = _parse_json_obj(raw2) if not err2 else None
-            if parsed2:
-                if is_ja and parsed2.get("body_ruby"):
-                    f_d["body_ruby"] = _clean_em_dashes(str(parsed2["body_ruby"]).strip(), ja=True)
-                    if parsed2.get("body_en"):
-                        f_d["body_en"] = _clean_em_dashes(str(parsed2["body_en"]).strip(), ja=False)
-                elif not is_ja and parsed2.get("body_en"):
-                    f_d["body_en"] = _clean_em_dashes(str(parsed2["body_en"]).strip(), ja=False)
-                parsed = parsed2
-                new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
-            if new_problems:
-                return 422, {"error": "Blocked by house-style check: " + "; ".join(new_problems[:2])}
-
-        keep.keep("quick-edit")
-        B.save(b_fresh)
-        T.rebuild()
-        undo_id = _record_undo({
-            "kind": "draft",
-            "item_id": str(item_id),
-            "draft_num": draft_num,
-            "before": before_snap,
-        })
-        return 200, {
-            "action": "edit",
-            "summary": _clean_em_dashes(str(parsed.get("summary") or "Updated draft.").strip()),
-            "undo_id": undo_id,
-            **_render_draft_payload(b_fresh, str(item_id), draft_num),
-        }
-
-    if kind == "script":
-        t_ref = ref.partition(":")[2] if ":" in ref else ref
-        ticket = next((x for x in b.get("tickets", []) if str(x.get("ref")) == t_ref), None)
-        if not ticket or not isinstance(ticket.get("prep"), dict):
-            return 404, {"error": f"no speaking prep on {t_ref}"}
-        ctx = _ticket_context(ticket, b)
-        u_prompt = (
-            f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
-            + (f"Earlier exchange:\n{prior}\n\n" if prior else "")
-            + quote_block
-            + f"Owner's request on speaking script for {t_ref}:\n{instruction}\n\n"
-            + "If the owner asks a question (e.g. what a line means, whether a claim is accurate, why we ask this), set `action` to `\"answer\"`. "
-            + "If the owner asks to revise, simplify, shorten, or change what they say out loud, set `action` to `\"edit\"` and return the complete `script` list.\n"
-            + "Return ONLY valid JSON:\n{\n"
-            + '  "action": "edit" or "answer",\n'
-            + '  "summary": "When action==\'edit\': 1 short sentence saying what changed",\n'
-            + '  "script": [ { "heading": "現状", "heading_en": "Where it stands", "lines": [ { "ja_ruby": "...with {漢字|かんじ} readings...", "en": "...English..." } ] } ],\n'
-            + ANSWER_SCHEMA_FIELDS + "\n}"
-        )
-        ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
-        board_before = _board_mtime()
-        parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
-        if err:
-            return 502, {"error": err}
-        if parsed.get("tick") and _board_mtime() == board_before:
-            _apply_tick(parsed.get("tick"))
-        board_changed = _board_mtime() != board_before
-        if parsed.get("action") == "answer":
-            resp = _format_answer_response(parsed, ticket)
-            if board_changed:
-                resp["reload"] = True
-            return 200, resp
-
-        new_script = parsed.get("script")
-        if not isinstance(new_script, list) or not new_script:
-            return 502, {"error": "Model returned no speaking lines."}
-
-        b_fresh = B.load()
-        f_t = next((x for x in b_fresh.get("tickets", []) if str(x.get("ref")) == t_ref), None)
-        if not f_t or not isinstance(f_t.get("prep"), dict):
-            return 404, {"error": "ticket prep disappeared"}
-        before_script = copy.deepcopy(f_t["prep"].get("script") or [])
-        f_t["prep"]["script"] = new_script
-
-        new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
-        if new_problems:
-            fix_prompt = (
-                f"{u_prompt}\n\nYour previous JSON failed these validation checks:\n"
-                + "\n".join(f"- {p}" for p in new_problems)
-                + "\nWrap every 3+ kanji compound and reading term in `{漢字|かんじ}` and remove any internal leak. Return ONLY valid JSON."
-            )
-            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
-            parsed2 = _parse_json_obj(raw2) if not err2 else None
-            if parsed2 and isinstance(parsed2.get("script"), list):
-                f_t["prep"]["script"] = parsed2["script"]
-                parsed = parsed2
-                new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
-            if new_problems:
-                return 422, {"error": "Blocked by check: " + "; ".join(new_problems[:2])}
-
-        keep.keep("quick-edit")
-        B.save(b_fresh)
-        T.rebuild()
-        undo_id = _record_undo({
-            "kind": "script",
-            "ticket_ref": t_ref,
-            "before_script": before_script,
-        })
-        return 200, {
-            "action": "edit",
-            "summary": _clean_em_dashes(str(parsed.get("summary") or "Updated speaking lines.").strip()),
-            "undo_id": undo_id,
-            **_render_script_payload(b_fresh, t_ref),
-        }
-
-    if kind == "ticket":
-        t_ref = ref.partition(":")[2] if ":" in ref else ref
-        ticket = next((x for x in b.get("tickets", []) if str(x.get("ref")) == t_ref), None)
-        if not ticket:
-            return 404, {"error": f"no ticket matching {t_ref}"}
-        ctx = _ticket_context(ticket, b)
-        u_prompt = (
-            f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
-            + (f"Earlier exchange:\n{prior}\n\n" if prior else "")
-            + quote_block
-            + f"Owner's question or request on ticket {t_ref}:\n{instruction}\n\n"
-            + "Default to `action: \"answer\"` unless the owner explicitly asks to rewrite/update the ticket's walkthrough (`explainer`). "
-            + "When `action == \"edit\"`, return a complete, concrete, jargon-free `explainer` object (`badge`, `new_to_you`, `summary`, `why_say`, `flow` with `{step, who, where, detail}`, `journey`, `facts`, `if_asked`).\n"
-            + "Return ONLY valid JSON:\n{\n"
-            + '  "action": "answer" or "edit",\n'
-            + '  "summary": "When action==\'edit\': 1 short sentence saying what changed",\n'
-            + '  "explainer": { "badge": "...", "summary": "...", "why_say": "...", "flow": [{"step": "1. ...", "who": "You", "where": "PROD UI", "detail": "..."}], "journey": [...], "facts": [...], "if_asked": [...] },\n'
-            + ANSWER_SCHEMA_FIELDS + "\n}"
-        )
-        ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
-        board_before = _board_mtime()
-        parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
-        if err:
-            return 502, {"error": err}
-        if parsed.get("tick") and _board_mtime() == board_before:
-            _apply_tick(parsed.get("tick"))
-        board_changed = _board_mtime() != board_before
-        if parsed.get("action") != "edit" or not isinstance(parsed.get("explainer"), dict):
-            resp = _format_answer_response(parsed, ticket)
-            if board_changed:
-                resp["reload"] = True
-            return 200, resp
-
-        b_fresh = B.load()
-        f_t = next((x for x in b_fresh.get("tickets", []) if str(x.get("ref")) == t_ref), None)
-        if not f_t:
-            return 404, {"error": "ticket disappeared"}
-        f_t.setdefault("prep", {})
-        before_exp = copy.deepcopy(f_t["prep"].get("explainer"))
-        f_t["prep"]["explainer"] = parsed["explainer"]
-
-        new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
-        if new_problems:
-            fix_prompt = (
-                f"{u_prompt}\n\nYour previous JSON failed these validation checks:\n"
-                + "\n".join(f"- {p}" for p in new_problems)
-                + "\nFix every issue above (wrap 3+ kanji compounds and reading terms in `{漢字|かんじ}` on `say_ja` and remove any internal leak). Return ONLY valid JSON."
-            )
-            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
-            parsed2 = _parse_json_obj(raw2) if not err2 else None
-            if parsed2 and isinstance(parsed2.get("explainer"), dict):
-                f_t["prep"]["explainer"] = parsed2["explainer"]
-                parsed = parsed2
-                new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
-            if new_problems:
-                return 422, {"error": "Blocked by check: " + "; ".join(new_problems[:2])}
-
-        keep.keep("quick-edit")
-        B.save(b_fresh)
-        T.rebuild()
-        undo_id = _record_undo({
-            "kind": "ticket",
-            "ticket_ref": t_ref,
-            "before_explainer": before_exp,
-        })
-        return 200, {
-            "action": "edit",
-            "summary": _clean_em_dashes(str(parsed.get("summary") or f"Updated walkthrough on {t_ref}.").strip()),
-            "undo_id": undo_id,
-            "reload": True,
-        }
-
-    if kind == "job":
-        item_id = ref.partition(":")[2] if ":" in ref else ref
-        ticket, item = B.by_id(b, item_id)
-        if not ticket or not item:
-            return 404, {"error": f"no job matching {ref}"}
-        ctx = {
-            "ticket": _ticket_context(ticket, b),
-            "focused_job_id": item.get("id"),
-        }
-        u_prompt = (
-            f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
-            + (f"Earlier exchange:\n{prior}\n\n" if prior else "")
-            + quote_block
-            + f"Owner's request on Job {item_id}:\n{instruction}\n\n"
-            + "Default to `action: \"answer\"` when the owner asks a question or asks you to walk through how to do a step. "
-            + "Set `action: \"edit\"` only when the owner asks to update/simplify `steps` or `where_it_stands` on the board.\n"
-            + "Return ONLY valid JSON:\n{\n"
-            + '  "action": "answer" or "edit",\n'
-            + '  "summary": "When action==\'edit\': 1-sentence summary of what you edited",\n'
-            + '  "where_it_stands": "Optional updated status string when action==\'edit\'",\n'
-            + '  "steps": ["Optional updated list of actionable steps when action==\'edit\'"],\n'
-            + ANSWER_SCHEMA_FIELDS + "\n}"
-        )
-        ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
-        board_before = _board_mtime()
-        parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
-        if err:
-            return 502, {"error": err}
-        if parsed.get("tick") and _board_mtime() == board_before:
-            _apply_tick(parsed.get("tick"), default_item_id=str(item_id))
-        board_changed = _board_mtime() != board_before
-        if parsed.get("action") != "edit":
-            resp = _format_answer_response(parsed, ticket)
-            if board_changed:
-                resp["reload"] = True
-            return 200, resp
-
-        b_fresh = B.load()
-        _, f_item = B.by_id(b_fresh, item_id)
-        if not f_item:
-            return 404, {"error": "job disappeared"}
-        before_job = {
-            "where_it_stands": copy.deepcopy(f_item.get("where_it_stands")),
-            "steps": copy.deepcopy(f_item.get("steps")),
-        }
-        if isinstance(parsed.get("where_it_stands"), str) and parsed["where_it_stands"].strip():
-            f_item["where_it_stands"] = _clean_em_dashes(parsed["where_it_stands"].strip())
-        if isinstance(parsed.get("steps"), list) and parsed["steps"]:
-            f_item["steps"] = [_clean_em_dashes(str(s).strip()) for s in parsed["steps"] if str(s).strip()]
-
-        new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
-        if new_problems:
-            fix_prompt = (
-                f"{u_prompt}\n\nYour previous JSON failed these validation checks:\n"
-                + "\n".join(f"- {p}" for p in new_problems)
-                + "\nFix every issue above and return ONLY the corrected JSON."
-            )
-            raw2, err2 = _call_llm(sys_prompt, fix_prompt, model_id, allow_tools=False)
-            parsed2 = _parse_json_obj(raw2) if not err2 else None
-            if parsed2:
-                if isinstance(parsed2.get("where_it_stands"), str) and parsed2["where_it_stands"].strip():
-                    f_item["where_it_stands"] = _clean_em_dashes(parsed2["where_it_stands"].strip())
-                if isinstance(parsed2.get("steps"), list) and parsed2["steps"]:
-                    f_item["steps"] = [_clean_em_dashes(str(s).strip()) for s in parsed2["steps"] if str(s).strip()]
-                parsed = parsed2
-                new_problems = [p for p in _validate_candidate(b_fresh) if p not in baseline_problems]
-            if new_problems:
-                return 422, {"error": "Blocked by check: " + "; ".join(new_problems[:2])}
-
-        keep.keep("quick-edit")
-        B.save(b_fresh)
-        T.rebuild()
-        undo_id = _record_undo({
-            "kind": "job",
-            "item_id": str(item_id),
-            "before": before_job,
-        })
-        return 200, {
-            "action": "edit",
-            "summary": _clean_em_dashes(str(parsed.get("summary") or f"Updated Job {item_id}.").strip()),
-            "undo_id": undo_id,
-            "reload": True,
-        }
-
-    return 400, {"error": f"unknown quick-edit kind: {kind}"}
+    req = {
+        "ref": ref,
+        "draft_num": draft_num,
+        "instruction": instruction,
+        "prior": prior,
+        "images": images,
+        "model_id": model_id,
+        "sys_prompt": sys_prompt,
+        "quote_block": quote_block,
+        "baseline_problems": baseline_problems,
+    }
+    return handler(b, req)

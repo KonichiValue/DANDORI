@@ -71,7 +71,7 @@ def clean_date(value: str) -> str:
     try:
         return datetime.strptime((value or "")[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
     except ValueError:
-        return date.today().isoformat()
+        return settings.today().isoformat()
 
 
 def as_date(value: str, at: str = "") -> str:
@@ -83,7 +83,7 @@ def as_date(value: str, at: str = "") -> str:
         hh, mm = 9, 30
     return (
         f'(current date) - (time of (current date)) + ({hh} * hours) + ({mm} * minutes) '
-        f'+ ({(d.date() - date.today()).days} * days)'
+        f'+ ({(d.date() - settings.today()).days} * days)'
     )
 
 

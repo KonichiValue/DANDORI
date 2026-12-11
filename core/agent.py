@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shlex
 import subprocess
 import sys
@@ -909,44 +910,61 @@ def tools_ready(kind: Kind, timeout: int = 180) -> tuple[bool, str]:
     """
     cmd = kind.command(model_for("refresh"), job="refresh") + kind.stream
     proc = subprocess.Popen(
-        cmd, cwd=ROOT, env=kind.env(), text=True, bufsize=1,
+        cmd, cwd=ROOT, env=kind.env(),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     try:
         if proc.stdin:
-            proc.stdin.write("Reply with OK.\n")
+            proc.stdin.write(b"Reply with OK.\n")
             proc.stdin.close()
     except OSError:
         pass
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    buf = b""
     try:
-        while time.time() < deadline:
-            line = proc.stdout.readline() if proc.stdout else ""
-            if not line:
-                break
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if event.get("type") != "system" or event.get("subtype") != "init":
-                continue
-            tools = event.get("tools") or []
-            short = [
-                name for name in NEEDED_MCPS
-                if not any(t.startswith(f"mcp__{name}__") for t in tools)
-            ]
-            if not short:
-                return True, ""
-            pending = {
-                s.get("name"): s.get("status")
-                for s in event.get("mcp_servers") or []
-                if s.get("name") in short
-            }
-            return False, (
-                f"{human(short)} answered the health check but brought no tools into "
-                f"the run ({pending}). A sweep would read nothing and report gaps that "
-                "are not there, so it has not been started."
-            )
+        if proc.stdout:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            fd = proc.stdout.fileno()
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if not sel.select(timeout=rem):
+                    break
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", "replace")
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("type") != "system" or event.get("subtype") != "init":
+                        continue
+                    tools = event.get("tools") or []
+                    short = [
+                        name for name in NEEDED_MCPS
+                        if not any(t.startswith(f"mcp__{name}__") for t in tools)
+                    ]
+                    if not short:
+                        return True, ""
+                    pending = {
+                        s.get("name"): s.get("status")
+                        for s in event.get("mcp_servers") or []
+                        if s.get("name") in short
+                    }
+                    return False, (
+                        f"{human(short)} answered the health check but brought no tools into "
+                        f"the run ({pending}). A sweep would read nothing and report gaps that "
+                        "are not there, so it has not been started."
+                    )
         # No `init` at all. That is not evidence of tools, so fall back to what
         # the grants say: a needs-auth there is always a real one.
         short = missing_mcps(kind)
@@ -954,8 +972,12 @@ def tools_ready(kind: Kind, timeout: int = 180) -> tuple[bool, str]:
             return True, ""
         return False, f"{human(short)} {'needs' if len(short) == 1 else 'need'} authorising."
     finally:
+        sel.close()
         proc.kill()
-        proc.wait(timeout=10)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def human(names: list[str]) -> str:
@@ -1036,21 +1058,19 @@ def blockers(kind: Kind | None) -> tuple[list[str], str]:
             )
     except Exception:  # noqa: BLE001
         pass
-    missing = missing_mcps(kind) or ["tools"]
-    if missing:
-        try:
-            states = kind.mcp_states()
-        except (OSError, subprocess.SubprocessError):
-            states = {}
-        if missing == ["tools"]:
-            return ["tools"], why
-        absent = [n for n in missing if n not in states]
-        names = " and ".join(n.title() for n in missing)
-        verb = "needs" if len(missing) == 1 else "need"
-        if absent:
-            return missing, (
-                f"{names} {verb} connecting before a refresh can read anything. "
-                "Press Sign in to add and approve them."
-            )
-        return missing, f"{names} {verb} authorising before a refresh can read anything."
-    return ["tools"], why
+    try:
+        states: dict[str, str] | None = kind.mcp_states()
+    except (OSError, subprocess.SubprocessError):
+        states = None
+    missing = [n for n in NEEDED_MCPS if states.get(n) != "connected"] if states is not None else []
+    if not missing:
+        return ["tools"], why
+    absent = [n for n in missing if n not in states]
+    names = " and ".join(n.title() for n in missing)
+    verb = "needs" if len(missing) == 1 else "need"
+    if absent:
+        return missing, (
+            f"{names} {verb} connecting before a refresh can read anything. "
+            "Press Sign in to add and approve them."
+        )
+    return missing, f"{names} {verb} authorising before a refresh can read anything."

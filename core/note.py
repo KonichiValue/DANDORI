@@ -32,9 +32,9 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime
 
 import board as B
+import settings
 
 
 def find_ticket(b: dict, key: str) -> dict:
@@ -65,7 +65,7 @@ def cmd_checked(b: dict, args: argparse.Namespace) -> str:
 def cmd_event(b: dict, args: argparse.Namespace) -> str:
     t = find_ticket(b, args.ticket)
     t.setdefault("events", []).append({
-        "on": args.on or datetime.now().strftime("%Y-%m-%d"),
+        "on": args.on or settings.today().isoformat(),
         "at": args.at,
         "who": args.who,
         "what": args.what,

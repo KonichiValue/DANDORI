@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Security boundary and safe-I/O invariant tests for DANDORI Core.
+"""Security boundary, safe-I/O, concurrency, and core bug-fix invariant tests.
 
-Covers Track 1 hardening primitives so regressions fail `./core/check.py`:
+Covers Track 1 and Track 3 invariants so regressions fail `./core/check.py`:
 - `io_util`: `0o600`/`0o700` atomic writes, concurrent thread safety, `flock`
   exclusivity, Python 3.9 `parse_iso` (`Z` suffix + timezone normalization),
   and `CachedJson` invalidation.
@@ -11,12 +11,19 @@ Covers Track 1 hardening primitives so regressions fail `./core/check.py`:
 - Shell and AppleScript quoting in `agent.py`, `launchd.py`, `notify.py`,
   `remind.py`, and `bin/DANDORI`.
 - Universal secret scanning in `check.py`.
+- Track 3 concurrency & bug fixes: 8-thread `board.save()` + readers without
+  `_BASES` eviction, non-numeric item IDs, `people.load()` atomic snapshot swap,
+  `audit.check_stale_prose()` / `check_duplicate_targets()`, `quick_edit._apply_tick`
+  `"sent"` mode, `mcp_server` JSON-RPC error guards + `keep.keep("mcp")`,
+  `agent.tools_ready()` deadline + single `mcp_states()` call in `blockers()`,
+  and `digest` scale-retry precompute hoisting.
 
 Prints `FAIL: ...` lines for check.py and exits 1 on any failure.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
@@ -24,25 +31,35 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / "core"
 sys.path.insert(0, str(CORE))
 
 import agent  # noqa: E402
+import audit  # noqa: E402
+import board as B  # noqa: E402
 import calendar_sync  # noqa: E402
 import check  # noqa: E402
 import compact  # noqa: E402
+import digest  # noqa: E402
+import doctor  # noqa: E402
 import io_util  # noqa: E402
+import keep  # noqa: E402
 import launchd  # noqa: E402
+import mcp_server  # noqa: E402
 import notify  # noqa: E402
+import people  # noqa: E402
 import plugins  # noqa: E402
 import quick_edit  # noqa: E402
 import remind  # noqa: E402
 import scout  # noqa: E402
 import settings  # noqa: E402
+import targets  # noqa: E402
+import tick  # noqa: E402
 
 
 def _check_io_util() -> list[str]:
@@ -305,12 +322,493 @@ def _check_quoting_and_secrets() -> list[str]:
     return bad
 
 
+def _check_board_concurrency() -> list[str]:
+    bad: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="dandori-board-conc-") as td:
+        base = Path(td)
+        board_path = base / "board.json"
+        lock_path = base / "board.lock"
+        initial = {
+            "version": 1,
+            "checked_at": "2026-12-11T09:00:00+09:00",
+            "next_id": 100,
+            "tickets": [
+                {
+                    "id": "1001",
+                    "ref": "CONC-1",
+                    "title_en": "Concurrency ticket",
+                    "items": [
+                        {
+                            "id": 1,
+                            "title": "Existing item",
+                            "state": "todo",
+                            "urgency": "today",
+                            "done_when": "Done",
+                        }
+                    ],
+                    "events": [],
+                }
+            ],
+        }
+        io_util.atomic_write_text(board_path, json.dumps(initial), mode=0o600)
+
+        errors: list[str] = []
+        stop_readers = threading.Event()
+        barrier = threading.Barrier(8)
+
+        with mock.patch.object(B, "BOARD", board_path), mock.patch.object(B, "LOCKFILE", lock_path):
+            def reader() -> None:
+                while not stop_readers.is_set():
+                    try:
+                        # Hammer track_base=False so readers never evict writer bases.
+                        B.load(track_base=False)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"reader: {exc}")
+                        break
+
+            def writer(idx: int) -> None:
+                try:
+                    data = B.load()
+                    # Wait so all 8 writers share the same base snapshot while
+                    # readers perform >64 read-only loads concurrently.
+                    barrier.wait(timeout=5.0)
+                    time.sleep(0.01 * (idx % 3))
+                    data["tickets"][0]["items"].append({
+                        "id": B.next_id(data),
+                        "title": f"Thread {idx} item",
+                        "state": "todo",
+                        "urgency": "this-week",
+                        "done_when": "Done",
+                    })
+                    data["tickets"][0]["events"].append({
+                        "on": "2026-12-11",
+                        "at": f"10:0{idx}",
+                        "who": f"W{idx}",
+                        "what": f"Event {idx}",
+                        "where": "Slack",
+                    })
+                    B.save(data)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"writer {idx}: {exc}")
+
+            readers = [threading.Thread(target=reader) for _ in range(3)]
+            writers = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+            for r in readers:
+                r.start()
+            for w in writers:
+                w.start()
+            for w in writers:
+                w.join()
+            stop_readers.set()
+            for r in readers:
+                r.join()
+
+        if errors:
+            bad.append(f"concurrent board.save/load failed: {errors[0]}")
+        else:
+            final = B.load(board_path, track_base=False)
+            titles = {it.get("title") for it in final["tickets"][0]["items"]}
+            missing = [f"Thread {i} item" for i in range(8) if f"Thread {i} item" not in titles]
+            if missing:
+                bad.append(f"concurrent 3-way merge lost items: {missing}")
+            events = {e.get("what") for e in final["tickets"][0]["events"]}
+            missing_ev = [f"Event {i}" for i in range(8) if f"Event {i}" not in events]
+            if missing_ev:
+                bad.append(f"concurrent 3-way merge lost events: {missing_ev}")
+
+    # Non-numeric item IDs must not crash next_id() or tick.show().
+    weird = {
+        "tickets": [
+            {
+                "ref": "WEIRD-1",
+                "title_en": "Weird IDs",
+                "items": [
+                    {"id": "abc", "title": "Non-numeric", "state": "todo", "urgency": "today"},
+                    {"id": 7, "title": "Numeric", "state": "todo", "urgency": "today"},
+                ],
+            }
+        ]
+    }
+    try:
+        nid = B.next_id(weird)
+        if nid != 8:
+            bad.append(f"board.next_id with non-numeric id returned {nid}, expected 8")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"board.next_id crashed on non-numeric id: {exc}")
+
+    buf = io.StringIO()
+    try:
+        with mock.patch("sys.stdout", buf):
+            tick.show(weird)
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"tick.show crashed on non-numeric id: {exc}")
+
+    return bad
+
+
+def _check_people_concurrency() -> list[str]:
+    bad: list[str] = []
+    sample_b = {
+        "tickets": [
+            {
+                "ref": "P-1",
+                "events": [
+                    {"on": "2026-12-11", "at": "09:00", "who": "Alice Smith, Kraken CE", "what": "Reviewed"},
+                    {"on": "2026-12-11", "at": "09:05", "who": "Kenji Sato, EE", "what": "Confirmed"},
+                ],
+                "items": [
+                    {
+                        "id": 1,
+                        "state": "waiting",
+                        "waits_on": {"who": "Alice Smith, Kraken CE", "what": "PR", "chase_on": "2026-12-12"},
+                    }
+                ],
+            }
+        ]
+    }
+    errors: list[str] = []
+    stop = threading.Event()
+    people.load(sample_b)
+
+    def reloader() -> None:
+        for _ in range(30):
+            try:
+                people.load(sample_b)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"load: {exc}")
+                break
+
+    def finder() -> None:
+        while not stop.is_set():
+            try:
+                if people.find("Alice") is None:
+                    errors.append("people.find('Alice') saw empty/partial DIRECTORY mid-reload")
+                    break
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"find: {exc}")
+                break
+
+    t_find = [threading.Thread(target=finder) for _ in range(3)]
+    t_load = [threading.Thread(target=reloader) for _ in range(2)]
+    for t in t_find + t_load:
+        t.start()
+    for t in t_load:
+        t.join()
+    stop.set()
+    for t in t_find:
+        t.join()
+
+    if errors:
+        bad.append(f"people concurrent load/find failed: {errors[0]}")
+    return bad
+
+
+def _check_audit_and_iso_fixes() -> list[str]:
+    bad: list[str] = []
+    # parse_iso('...Z') through targets and scout helpers.
+    if targets.parse_iso("2026-12-11T00:30:00Z") is None:
+        bad.append("targets.parse_iso failed on trailing Z timestamp")
+    if scout._parse_iso("2026-12-11T00:30:00Z") is None:
+        bad.append("scout._parse_iso failed on trailing Z timestamp")
+
+    # audit.check_stale_prose: unsent draft 1 is valid; sent draft 1 or nonexistent draft 2 is flagged.
+    b_ok = {
+        "tickets": [
+            {
+                "ref": "T-1",
+                "where_it_stands": "Ready to post draft 1.",
+                "items": [
+                    {
+                        "id": 1,
+                        "title": "Post reply",
+                        "state": "todo",
+                        "urgency": "today",
+                        "steps": ["Send draft 1"],
+                        "drafts": [{"target": "Slack #eng", "body_en": "Hi"}],
+                    }
+                ],
+            }
+        ]
+    }
+    rep_ok = audit.Report()
+    audit.check_stale_prose(b_ok, rep_ok)
+    if rep_ok.total:
+        bad.append(f"audit.check_stale_prose false-positived on valid unsent draft 1: {rep_ok.groups}")
+
+    b_stale = {
+        "tickets": [
+            {
+                "ref": "T-2",
+                "where_it_stands": "Ready to post draft 2.",
+                "items": [
+                    {
+                        "id": 2,
+                        "title": "Follow up",
+                        "state": "todo",
+                        "urgency": "today",
+                        "drafts": [{"target": "Slack #eng", "body_en": "Hi", "sent": True}],
+                    }
+                ],
+            },
+            {
+                "ref": "T-2b",
+                "where_it_stands": "Ready to send draft 1.",
+                "items": [
+                    {
+                        "id": 3,
+                        "title": "Already sent",
+                        "state": "todo",
+                        "urgency": "today",
+                        "drafts": [{"target": "Slack #eng", "body_en": "Hi", "sent": True}],
+                    }
+                ],
+            },
+        ]
+    }
+    rep_stale = audit.Report()
+    audit.check_stale_prose(b_stale, rep_stale)
+    if rep_stale.total < 2:
+        bad.append(f"audit.check_stale_prose missed stale draft references: {rep_stale.groups}")
+
+    # audit.check_duplicate_targets checks ALL unsent drafts on an item and skips sent drafts.
+    b_dup = {
+        "tickets": [
+            {
+                "ref": "T-3",
+                "items": [
+                    {
+                        "id": 10,
+                        "state": "todo",
+                        "urgency": "today",
+                        "drafts": [
+                            {"target": "Slack #alpha", "body_en": "One"},
+                            {"target": "Slack #shared-room", "body_en": "Two"},
+                        ],
+                    },
+                    {
+                        "id": 11,
+                        "state": "todo",
+                        "urgency": "today",
+                        "drafts": [
+                            {"target": "Slack #shared-room", "body_en": "Three"},
+                        ],
+                    },
+                    {
+                        "id": 12,
+                        "state": "todo",
+                        "urgency": "today",
+                        "drafts": [
+                            {"target": "Slack #shared-room", "body_en": "Already sent", "sent": True},
+                        ],
+                    },
+                ],
+            }
+        ]
+    }
+    rep_dup = audit.Report()
+    audit.check_duplicate_targets(b_dup, rep_dup)
+    dup_hits = rep_dup.groups.get("Several drafts going to the same place", [])
+    if len(dup_hits) != 1 or "10, 11" not in dup_hits[0] or "12" in dup_hits[0]:
+        bad.append(f"audit.check_duplicate_targets mismatch: {rep_dup.groups}")
+
+    return bad
+
+
+def _check_quick_edit_and_mcp_and_agent() -> list[str]:
+    bad: list[str] = []
+
+    # quick_edit._apply_tick(..., "sent") must pass --sent, not fall through to done.
+    captured_cmd: list[list[str]] = []
+
+    def fake_run(cmd, *a, **kw):
+        captured_cmd.append(list(cmd))
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    with mock.patch("quick_edit.subprocess.run", side_effect=fake_run):
+        res = quick_edit._apply_tick({"item_id": 5, "mode": "sent", "note": "posted in Slack"})
+    if not res or not captured_cmd or "--sent" not in captured_cmd[0]:
+        bad.append(f"quick_edit._apply_tick('sent') did not pass --sent: {captured_cmd}")
+
+    # mcp_server stdio loop must return JSON-RPC -32602 on bad int arg and stay alive.
+    in_lines = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "dandori_tick", "arguments": {"item_id": 1, "verb": "draft", "number": "not-an-int"}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+    ]) + "\n"
+    out_buf = io.StringIO()
+    with mock.patch("sys.stdin", io.StringIO(in_lines)), mock.patch("sys.stdout", out_buf):
+        rc = mcp_server.main()
+    out_msgs = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    if rc != 0 or len(out_msgs) != 2:
+        bad.append(f"mcp_server did not survive bad argument: rc={rc}, msgs={out_msgs}")
+    else:
+        if out_msgs[0].get("error", {}).get("code") != -32602:
+            bad.append(f"mcp_server expected -32602 for bad int arg, got {out_msgs[0]}")
+        if out_msgs[1].get("id") != 2 or "result" not in out_msgs[1]:
+            bad.append(f"mcp_server did not answer follow-up ping: {out_msgs[1]}")
+
+    # dandori_apply_patch must call keep.keep("mcp") before saving.
+    keep_calls: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="dandori-mcp-patch-") as td:
+        base = Path(td)
+        board_path = base / "board.json"
+        lock_path = base / "board.lock"
+        io_util.atomic_write_text(
+            board_path,
+            json.dumps({"version": 1, "next_id": 1, "checked_at": "2026-12-11T09:00:00+09:00", "tickets": []}),
+            mode=0o600,
+        )
+        with (
+            mock.patch.object(B, "BOARD", board_path),
+            mock.patch.object(B, "LOCKFILE", lock_path),
+            mock.patch.object(mcp_server.T, "rebuild", return_value=None),
+            mock.patch.object(keep, "keep", side_effect=lambda reason="": keep_calls.append(reason)),
+        ):
+            patch_res = mcp_server._call_tool_full("dandori_apply_patch", {"patch": {"swept": False}})
+    if keep_calls != ["mcp"] or patch_res.get("isError"):
+        bad.append(f"dandori_apply_patch did not call keep.keep('mcp'): calls={keep_calls}, res={patch_res}")
+
+    # agent.tools_ready must respect deadline even if child never emits a newline.
+    state_calls: list[int] = []
+
+    class _FakeKind:
+        name = "fake-test"
+        stream: list[str] = []
+
+        def command(self, model, job="refresh"):
+            return [sys.executable, "-c", "import time; time.sleep(5)"]
+
+        def env(self):
+            return os.environ.copy()
+
+        def signed_in(self):
+            return True
+
+        def mcp_states(self):
+            state_calls.append(1)
+            return {"asana": "needs-auth", "slack": "connected"}
+
+    t0 = time.monotonic()
+    ready, detail = agent.tools_ready(_FakeKind(), timeout=0.4)
+    elapsed = time.monotonic() - t0
+    if ready or elapsed > 2.5:
+        bad.append(f"agent.tools_ready ignored deadline: ready={ready}, elapsed={elapsed:.2f}s, detail={detail}")
+
+    # agent.blockers() must call mcp_states() once (not twice) when tools_ready fails.
+    state_calls.clear()
+    with mock.patch.object(agent, "tools_ready", return_value=(False, "missing tools")):
+        missing, _msg = agent.blockers(_FakeKind())
+    if missing != ["asana"] or len(state_calls) != 1:
+        bad.append(f"agent.blockers called mcp_states {len(state_calls)} times (missing={missing})")
+
+    return bad
+
+
+def _check_digest_hoisting_and_doctor() -> list[str]:
+    bad: list[str] = []
+    # Build a large board so digest.main() hits the scale-retry loop (> BUDGET)
+    # and verify audit/calendar/scout precomputations run only once.
+    big_tickets = []
+    for i in range(18):
+        big_tickets.append({
+            "id": f"120000000000{i:04d}",
+            "ref": f"BIG-{i}",
+            "title_en": f"Big ticket {i} " + ("detail " * 25),
+            "where_it_stands": "Long status summary " * 25,
+            "asana": {"status": "In progress", "section": "Current Cycle", "completed": False},
+            "events": [
+                {"on": "2026-12-11", "at": "09:00", "who": "Alex", "what": "Update " * 20, "where": "Slack"}
+                for _ in range(4)
+            ],
+            "items": [
+                {
+                    "id": i + 1,
+                    "title": f"Item {i + 1}",
+                    "state": "todo",
+                    "urgency": "today",
+                    "steps": ["Step " + ("text " * 15)],
+                    "done_when": "Done",
+                }
+            ],
+        })
+    big_board = {
+        "version": 1,
+        "checked_at": "2026-12-11T09:00:00+09:00",
+        "tickets": big_tickets,
+    }
+    counts = {"audit": 0, "cal": 0, "scout": 0}
+
+    def fake_audit(b, rep):
+        counts["audit"] += 1
+
+    def fake_standup(b=None):
+        counts["cal"] += 1
+        return None
+
+    def fake_seen():
+        counts["scout"] += 1
+        return {}
+
+    board_calls = 0
+    orig_board = digest._board
+
+    def wrapped_board(*a, **kw):
+        nonlocal board_calls
+        board_calls += 1
+        return orig_board(*a, **kw)
+
+    out = io.StringIO()
+    with (
+        mock.patch.object(digest.B, "load", return_value=big_board),
+        mock.patch.object(digest, "_board", side_effect=wrapped_board),
+        mock.patch.object(digest.audit, "CHECKS", [fake_audit]),
+        mock.patch.object(digest.plugins, "audit_checks", return_value=[]),
+        mock.patch.object(digest.calendar_sync, "standup_notes", side_effect=fake_standup),
+        mock.patch.object(digest.calendar_sync, "unread_notes", return_value=[]),
+        mock.patch.object(digest.calendar_sync, "unfolded_room_notes", return_value=[]),
+        mock.patch.object(digest.scout, "load_seen", side_effect=fake_seen),
+        mock.patch.object(digest.scout, "pre_room_sync", return_value=None),
+        mock.patch.object(digest.scout, "huddle_stale_today", return_value=[]),
+        mock.patch.object(digest.targets, "configured_mcps", return_value={"asana", "slack"}),
+        mock.patch.object(digest.targets, "active_canvases", return_value={}),
+        mock.patch.object(digest.prioritize, "config", return_value={}),
+        mock.patch.object(digest, "BUDGET", 4000),
+        mock.patch("sys.argv", ["digest.py"]),
+        mock.patch("sys.stdout", out),
+    ):
+        digest.main()
+
+    if board_calls < 2:
+        bad.append(f"digest scale retry did not trigger multiple renders (board_calls={board_calls})")
+    if counts != {"audit": 1, "cal": 1, "scout": 1}:
+        bad.append(f"digest scale retry re-ran precomputed checks: {counts}")
+
+    # doctor.run_all() preserves deterministic check ordering when running in parallel.
+    with (
+        mock.patch.object(doctor, "check_server", return_value={"name": "srv", "status": "ok"}),
+        mock.patch.object(doctor, "check_network", return_value={"name": "net", "status": "ok"}),
+        mock.patch.object(doctor, "check_database", return_value={"name": "db", "status": "ok"}),
+        mock.patch.object(doctor, "check_mcp", return_value={"name": "mcp", "status": "ok"}),
+        mock.patch.object(doctor, "check_board_state", return_value=[{"name": "brd1", "status": "ok"}, {"name": "brd2", "status": "ok"}]),
+    ):
+        report = doctor.run_all()
+    if [c["name"] for c in report["checks"]] != ["srv", "net", "db", "mcp", "brd1", "brd2"]:
+        bad.append(f"doctor.run_all() check order drifted: {[c['name'] for c in report['checks']]}")
+
+    return bad
+
+
 def main() -> int:
     problems = (
         _check_io_util()
         + _check_saved_file_boundaries()
         + _check_path_traversal_guards()
         + _check_quoting_and_secrets()
+        + _check_board_concurrency()
+        + _check_people_concurrency()
+        + _check_audit_and_iso_fixes()
+        + _check_quick_edit_and_mcp_and_agent()
+        + _check_digest_hoisting_and_doctor()
     )
     for p in problems:
         print(f"FAIL: {p}")

@@ -54,6 +54,7 @@ sys.path.insert(0, str(ROOT))
 import audit  # noqa: E402
 import board as B  # noqa: E402
 import calendar_sync  # noqa: E402
+import io_util  # noqa: E402
 import plugins  # noqa: E402
 import prioritize  # noqa: E402
 import settings  # noqa: E402
@@ -63,6 +64,8 @@ SEEN = settings.STATE_DIR / "scout-seen.json"
 DELTA = settings.TMP_DIR / "delta.json"
 LOCK = settings.STATE_DIR / "scout.lock"
 LOG = settings.LOGS_DIR / "scout.log"
+
+_seen_cache: io_util.CachedJson | None = None
 
 SLACK_LIVE_DAYS = 30
 CANVAS_RE = re.compile(
@@ -82,22 +85,22 @@ def model() -> str:
 
 
 def load_seen() -> dict:
-    try:
-        data = json.loads(SEEN.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    global _seen_cache
+    if _seen_cache is None or _seen_cache.path != SEEN:
+        _seen_cache = io_util.CachedJson(SEEN)
+    data = _seen_cache.load({}, copy_value=True)
+    return data if isinstance(data, dict) else {}
 
 
 def save_seen(data: dict) -> None:
-    import io_util  # noqa: E402
-
     io_util.ensure_private_dir(SEEN.parent)
     io_util.atomic_write_text(
         SEEN,
         json.dumps(data, ensure_ascii=False, indent=1) + "\n",
         mode=0o600,
     )
+    if _seen_cache is not None:
+        _seen_cache.invalidate()
 
 
 def last_checked_at(board: dict | None = None) -> str:
@@ -116,25 +119,14 @@ def last_checked_at(board: dict | None = None) -> str:
 
 
 def _parse_iso(stamp: str) -> datetime | None:
-    raw = str(stamp or "").strip()
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.replace(" ", "T"))
-        if len(raw) <= 10:
-            dt = datetime(dt.year, dt.month, dt.day, tzinfo=settings.tz())
-        elif dt.tzinfo is None:
-            dt = dt.replace(tzinfo=settings.tz())
-        return dt
-    except ValueError:
-        return None
+    return io_util.parse_iso(stamp, default_tz=settings.tz())
 
 
 def _utc_since(stamp: str, overlap_secs: int = 120) -> str:
     dt = _parse_iso(stamp)
     if dt is not None:
         return (dt.astimezone(timezone.utc) - timedelta(seconds=overlap_secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT00:00:00Z")
+    return (settings.now().astimezone(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT00:00:00Z")
 
 
 def _slack_ts(url: str) -> tuple[str, str] | None:
@@ -523,9 +515,9 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
             seen_threads.add(key)
             last_str = lasts.get(key, "")
             try:
-                fallback_day = datetime.fromtimestamp(float(key[1])).date()
+                fallback_day = datetime.fromtimestamp(float(key[1]), tz=settings.tz()).date()
             except (ValueError, OSError):
-                fallback_day = settings.now().date()
+                fallback_day = settings.today()
             last_day = audit.as_date(last_str) or fallback_day
             if last_day < cut:
                 old_channels.add(key[0])
@@ -1515,11 +1507,17 @@ def check(
 
     if not B.BOARD.exists():
         return {"error": "no board yet; run a full refresh first"}
-    if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 240:
+
+    try:
+        lock_cm = io_util.file_lock(
+            LOCK,
+            blocking=False,
+            metadata=f"{os.getpid()} {settings.now():%H:%M:%S}\n",
+        )
+        lock_cm.__enter__()
+    except BlockingIOError:
         return {"error": "a scout check is already running"}
 
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    LOCK.write_text(f"{os.getpid()} {time.strftime('%H:%M:%S')}\n", encoding="utf-8")
     began = time.monotonic()
     started_iso = settings.now().isoformat(timespec="seconds")
 
@@ -1531,129 +1529,128 @@ def check(
         if calendar_sync.stale_for_sweep():
             calendar_sync.fetch()
 
-        b = B.load()
+        b = B.load(track_base=False)
         seen = _sync_seen_with_board(b, load_seen())
         queries, meta = build_queries(b, seen)
 
         hook_dir = Path(tempfile.mkdtemp(prefix="dandori-scout-"))
-        needed_tools = sorted({q["tool"] for q in queries})
-        needed_servers = sorted({t.split("__")[1] for t in needed_tools if t.startswith("mcp__")})
-        cmd = [
-            kind.binary, "--print", "--model", model(),
-            "--effort", "low",
-            "--tools", "ToolSearch",
-            "--setting-sources", "user",
-            *agent.strict_mcp_flags(needed_servers),
-            "--settings", json.dumps({
-                "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
-                "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
-                "hooks": {
-                    "PostToolUse": [{
-                        "matcher": "mcp__.*",
-                        "hooks": [{
-                            "type": "command",
-                            "command": f"python3 {shlex.quote(str(settings.CORE / 'scout.py'))} --hook {shlex.quote(str(hook_dir))}",
-                            "timeout": 20,
+        try:
+            needed_tools = sorted({q["tool"] for q in queries})
+            needed_servers = sorted({t.split("__")[1] for t in needed_tools if t.startswith("mcp__")})
+            cmd = [
+                kind.binary, "--print", "--model", model(),
+                "--effort", "low",
+                "--tools", "ToolSearch",
+                "--setting-sources", "user",
+                *agent.strict_mcp_flags(needed_servers),
+                "--settings", json.dumps({
+                    "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
+                    "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
+                    "hooks": {
+                        "PostToolUse": [{
+                            "matcher": "mcp__.*",
+                            "hooks": [{
+                                "type": "command",
+                                "command": f"python3 {shlex.quote(str(settings.CORE / 'scout.py'))} --hook {shlex.quote(str(hook_dir))}",
+                                "timeout": 20,
+                            }],
                         }],
-                    }],
-                },
-            }),
-            "--output-format", "stream-json", "--verbose",
-        ]
-        for t in needed_tools:
-            cmd += ["--allowedTools", t]
-
-        db = settings.database_mcp()
-        disallowed = [
-            "mcp__dandori__*", "mcp__incident_io__*", "mcp__miro__*", "mcp__glean*",
-            *((f"mcp__{db}__*",) if db else ()),
-            "mcp__asana__add_*", "mcp__asana__create*", "mcp__asana__update*",
-            "mcp__asana__delete*", "mcp__asana__*portfolio*", "mcp__asana__*agent*",
-            "mcp__asana__*preview*", "mcp__asana__get_teams", "mcp__asana__get_workspace*",
-            "mcp__asana__get_status_overview", "mcp__asana__get_task_stories",
-            "mcp__slack__slack_send*", "mcp__slack__slack_schedule*",
-            "mcp__slack__slack_create*", "mcp__slack__slack_update*",
-            "mcp__slack__slack_add*", "mcp__slack__slack_get_reactions",
-        ]
-        if "mcp__google__gmail_search_messages" in needed_tools:
-            disallowed += [
-                "mcp__google__calendar_*", "mcp__google__drive_*",
-                "mcp__google__sheets_*", "mcp__google__slides_*", "mcp__google__search_*",
-                "mcp__google__gmail_send*", "mcp__google__gmail_create*",
-                "mcp__google__gmail_delete*", "mcp__google__gmail_trash*",
-                "mcp__google__gmail_untrash*", "mcp__google__gmail_archive*",
-                "mcp__google__gmail_modify*", "mcp__google__gmail_rename*",
-                "mcp__google__gmail_set*", "mcp__google__gmail_get*",
-                "mcp__google__gmail_list*",
+                    },
+                }),
+                "--output-format", "stream-json", "--verbose",
             ]
-        else:
-            disallowed.append("mcp__google__*")
-        if "mcp__notion__notion-query-meeting-notes" in needed_tools:
-            disallowed += [
-                "mcp__notion__notion-create*", "mcp__notion__notion-update*",
-                "mcp__notion__notion-delete*", "mcp__notion__notion-restore*",
-                "mcp__notion__notion-move*", "mcp__notion__notion-duplicate*",
-                "mcp__notion__notion-upload*", "mcp__notion__notion-download*",
-                "mcp__notion__notion-convert*", "mcp__notion__notion-link-*",
-                "mcp__notion__notion-set-*", "mcp__notion__notion-resolve-*",
-                "mcp__notion__notion-calendar-*", "mcp__notion__notion-fetch",
-                "mcp__notion__notion-search", "mcp__notion__*session*",
-                "mcp__notion__*skill*", "mcp__notion__*agents*",
-                "mcp__notion__notion-list-*", "mcp__notion__notion-get-*",
-                "mcp__notion__notion-query-data-sources",
-                "mcp__notion__notion-query-multiple*",
-                "mcp__notion__notion-memory-*", "mcp__notion__notion-connector-*",
-                "mcp__notion__notion-complete-*", "mcp__notion__notion-view-*",
+            for t in needed_tools:
+                cmd += ["--allowedTools", t]
+
+            db = settings.database_mcp()
+            disallowed = [
+                "mcp__dandori__*", "mcp__incident_io__*", "mcp__miro__*", "mcp__glean*",
+                *((f"mcp__{db}__*",) if db else ()),
+                "mcp__asana__add_*", "mcp__asana__create*", "mcp__asana__update*",
+                "mcp__asana__delete*", "mcp__asana__*portfolio*", "mcp__asana__*agent*",
+                "mcp__asana__*preview*", "mcp__asana__get_teams", "mcp__asana__get_workspace*",
+                "mcp__asana__get_status_overview", "mcp__asana__get_task_stories",
+                "mcp__slack__slack_send*", "mcp__slack__slack_schedule*",
+                "mcp__slack__slack_create*", "mcp__slack__slack_update*",
+                "mcp__slack__slack_add*", "mcp__slack__slack_get_reactions",
             ]
-        else:
-            disallowed.append("mcp__notion__*")
-        if "mcp__asana__get_task" not in needed_tools:
-            disallowed.append("mcp__asana__get_task")
-        if "mcp__slack__slack_read_canvas" not in needed_tools:
-            disallowed.append("mcp__slack__slack_read_canvas")
-        for gone in disallowed:
-            cmd += ["--disallowedTools", gone]
+            if "mcp__google__gmail_search_messages" in needed_tools:
+                disallowed += [
+                    "mcp__google__calendar_*", "mcp__google__drive_*",
+                    "mcp__google__sheets_*", "mcp__google__slides_*", "mcp__google__search_*",
+                    "mcp__google__gmail_send*", "mcp__google__gmail_create*",
+                    "mcp__google__gmail_delete*", "mcp__google__gmail_trash*",
+                    "mcp__google__gmail_untrash*", "mcp__google__gmail_archive*",
+                    "mcp__google__gmail_modify*", "mcp__google__gmail_rename*",
+                    "mcp__google__gmail_set*", "mcp__google__gmail_get*",
+                    "mcp__google__gmail_list*",
+                ]
+            else:
+                disallowed.append("mcp__google__*")
+            if "mcp__notion__notion-query-meeting-notes" in needed_tools:
+                disallowed += [
+                    "mcp__notion__notion-create*", "mcp__notion__notion-update*",
+                    "mcp__notion__notion-delete*", "mcp__notion__notion-restore*",
+                    "mcp__notion__notion-move*", "mcp__notion__notion-duplicate*",
+                    "mcp__notion__notion-upload*", "mcp__notion__notion-download*",
+                    "mcp__notion__notion-convert*", "mcp__notion__notion-link-*",
+                    "mcp__notion__notion-set-*", "mcp__notion__notion-resolve-*",
+                    "mcp__notion__notion-calendar-*", "mcp__notion__notion-fetch",
+                    "mcp__notion__notion-search", "mcp__notion__*session*",
+                    "mcp__notion__*skill*", "mcp__notion__*agents*",
+                    "mcp__notion__notion-list-*", "mcp__notion__notion-get-*",
+                    "mcp__notion__notion-query-data-sources",
+                    "mcp__notion__notion-query-multiple*",
+                    "mcp__notion__notion-memory-*", "mcp__notion__notion-connector-*",
+                    "mcp__notion__notion-complete-*", "mcp__notion__notion-view-*",
+                ]
+            else:
+                disallowed.append("mcp__notion__*")
+            if "mcp__asana__get_task" not in needed_tools:
+                disallowed.append("mcp__asana__get_task")
+            if "mcp__slack__slack_read_canvas" not in needed_tools:
+                disallowed.append("mcp__slack__slack_read_canvas")
+            for gone in disallowed:
+                cmd += ["--disallowedTools", gone]
 
-        call_lines = "\n".join(
-            f"{idx}. {q['tool']} with {json.dumps(q['args'], ensure_ascii=False)}"
-            for idx, q in enumerate(queries, 1)
-        )
-        prompt = (
-            "Execute ALL of the following read-only MCP tool calls in parallel in a single turn "
-            "(load them first via ToolSearch in one select call). "
-            "Do NOT read any saved files, do NOT run extra queries, and do NOT summarize the results. "
-            "As soon as the tool calls return, reply with only the single word DONE.\n\n"
-            f"{call_lines}\n"
-        )
+            call_lines = "\n".join(
+                f"{idx}. {q['tool']} with {json.dumps(q['args'], ensure_ascii=False)}"
+                for idx, q in enumerate(queries, 1)
+            )
+            prompt = (
+                "Execute ALL of the following read-only MCP tool calls in parallel in a single turn "
+                "(load them first via ToolSearch in one select call). "
+                "Do NOT read any saved files, do NOT run extra queries, and do NOT summarize the results. "
+                "As soon as the tool calls return, reply with only the single word DONE.\n\n"
+                f"{call_lines}\n"
+            )
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd="/tmp",
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=kind.env(),
-        )
-        if on_proc:
-            on_proc(proc)
-        try:
-            stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=10)
-            return {"error": f"scout timed out after {timeout}s"}
-        finally:
+            proc = subprocess.Popen(
+                cmd,
+                cwd="/tmp",
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=kind.env(),
+            )
             if on_proc:
-                on_proc(None)
+                on_proc(proc)
+            try:
+                stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+                return {"error": f"scout timed out after {timeout}s"}
+            finally:
+                if on_proc:
+                    on_proc(None)
 
-        if proc.returncode != 0 and not stdout.strip():
-            shutil.rmtree(hook_dir, ignore_errors=True)
-            if agent.KEY_REFUSED_RE.search(f"{stdout}\n{stderr}"):
-                kind.forget_credential()
-            return {"error": f"scout exited {proc.returncode}: {(stderr or '')[-200:].strip()}"}
+            if proc.returncode != 0 and not stdout.strip():
+                if agent.KEY_REFUSED_RE.search(f"{stdout}\n{stderr}"):
+                    kind.forget_credential()
+                return {"error": f"scout exited {proc.returncode}: {(stderr or '')[-200:].strip()}"}
 
-        try:
             paired, stats = _parse_stream(stdout, queries, hook_dir=hook_dir)
         finally:
             shutil.rmtree(hook_dir, ignore_errors=True)
@@ -1763,7 +1760,7 @@ def check(
             "pre_room_prep_sync": analysis.get("pre_room_prep_sync"),
         }
     finally:
-        LOCK.unlink(missing_ok=True)
+        lock_cm.__exit__(None, None, None)
 
 
 def record_self_asana_mod(mods: dict[str, str]) -> None:

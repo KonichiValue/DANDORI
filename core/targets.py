@@ -37,8 +37,11 @@ sys.path.insert(0, str(ROOT))
 import audit  # noqa: E402
 import board as B  # noqa: E402
 import calendar_sync  # noqa: E402
+import io_util  # noqa: E402
 import prioritize  # noqa: E402
 import settings  # noqa: E402
+
+_claude_json_cache: io_util.CachedJson | None = None
 
 SLACK_LIVE_DAYS = 30
 SLACK_URL_RE = re.compile(
@@ -61,18 +64,7 @@ GDOC_URL_RE = re.compile(
 
 
 def parse_iso(stamp: str) -> datetime | None:
-    raw = str(stamp or "").strip()
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.replace(" ", "T"))
-        if len(raw) <= 10:
-            dt = datetime(dt.year, dt.month, dt.day, tzinfo=settings.tz())
-        elif dt.tzinfo is None:
-            dt = dt.replace(tzinfo=settings.tz())
-        return dt
-    except ValueError:
-        return None
+    return io_util.parse_iso(stamp, default_tz=settings.tz())
 
 
 def slack_ts(url: str) -> tuple[str, str] | None:
@@ -85,12 +77,16 @@ def slack_ts(url: str) -> tuple[str, str] | None:
 
 
 def configured_mcps() -> set[str]:
-    """Server names configured in `~/.claude.json` (read in <1ms, no subprocess)."""
-    try:
-        data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
-        return set((data.get("mcpServers") or {}).keys())
-    except (OSError, ValueError):
+    """Server names configured in `~/.claude.json` (mtime-cached, no subprocess)."""
+    global _claude_json_cache
+    target = Path.home() / ".claude.json"
+    if _claude_json_cache is None or _claude_json_cache.path != target:
+        _claude_json_cache = io_util.CachedJson(target)
+    data = _claude_json_cache.load({}, copy_value=False)
+    if not isinstance(data, dict):
         return set()
+    servers = data.get("mcpServers")
+    return set(servers.keys()) if isinstance(servers, dict) else set()
 
 
 def email_query(gate_base: str, overlap_secs: int = 180) -> tuple[str, str]:
@@ -119,7 +115,7 @@ def email_query(gate_base: str, overlap_secs: int = 180) -> tuple[str, str]:
     if dt is not None:
         epoch = max(0, int(dt.timestamp()) - overlap_secs)
     else:
-        epoch = int((datetime.now(timezone.utc) - timedelta(days=7)).timestamp())
+        epoch = int((settings.now().astimezone(timezone.utc) - timedelta(days=7)).timestamp())
     return f"{base_q} after:{epoch}", base_q
 
 
@@ -243,7 +239,7 @@ def snapshot(board: dict | None = None, db_info: dict | None = None) -> dict:
     """Build the full Refresh & Delta Targets manifest for `/api/targets` and CLI."""
     import scout  # noqa: PLC0415
 
-    b = board if board is not None else (B.load() if B.BOARD.exists() else {})
+    b = board if board is not None else (B.load(track_base=False) if B.BOARD.exists() else {})
     seen = scout.load_seen()
     mcps = configured_mcps()
     checked = str(b.get("checked_at") or "")

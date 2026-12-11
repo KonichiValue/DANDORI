@@ -43,6 +43,7 @@ sys.path.insert(0, str(CORE))
 import apply as A  # noqa: E402
 import asana_status  # noqa: E402
 import board as B  # noqa: E402
+import keep  # noqa: E402
 import plugins  # noqa: E402
 import render as R  # noqa: E402
 import settings  # noqa: E402
@@ -60,7 +61,7 @@ def build_ui_board_snapshot(focus_ref: str = "", focus_draft: int = 0) -> dict:
     only `copy_plain` + `copy_html` so the snapshot stays compact instead of
     repeating four full-text copies of every historical draft on the board.
     """
-    b = B.load()
+    b = B.load(track_base=False)
     checked = str(b.get("checked_at") or "")
     checked_short = checked[11:16] if "T" in checked else (checked[:16] or "never")
     todo_total = 0
@@ -250,7 +251,7 @@ def build_context_bundle(
     include_prep: bool = True,
 ) -> str:
     """Build a self-contained, token-lean Markdown handoff bundle for `item:N`, `ticket:REF`, or `board`."""
-    b = B.load()
+    b = B.load(track_base=False)
     raw = str(ref or "board").strip()
     if raw.isdigit():
         raw = f"item:{raw}"
@@ -513,6 +514,18 @@ TOOLS = [
 ]
 
 
+def _parse_int_arg(args: dict, key: str, default: int = 0) -> int:
+    raw = args.get(key)
+    if raw in (None, ""):
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be an integer")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} must be an integer, got {raw!r}") from exc
+
+
 def _call_tool_full(name: str, args: dict) -> dict:
     if name in ("dandori_board", "dandori_app_state"):
         focus = str(args.get("focus") or "").strip()
@@ -548,7 +561,7 @@ def _call_tool_full(name: str, args: dict) -> dict:
     if name == "dandori_app_context":
         text = build_context_bundle(
             str(args.get("ref") or "board"),
-            draft_num=int(args.get("draft") or 0),
+            draft_num=_parse_int_arg(args, "draft", 0),
             include_db=False,
         )
         return {"content": [{"type": "text", "text": text}], "isError": False}
@@ -556,7 +569,7 @@ def _call_tool_full(name: str, args: dict) -> dict:
     if name == "dandori_context":
         text = build_context_bundle(
             str(args.get("ref") or "board"),
-            draft_num=int(args.get("draft") or 0),
+            draft_num=_parse_int_arg(args, "draft", 0),
             include_db=bool(args.get("include_db", False)),
         )
         return {"content": [{"type": "text", "text": text}], "isError": False}
@@ -573,7 +586,7 @@ def _call_tool_full(name: str, args: dict) -> dict:
         verb = str(args.get("verb") or "done")
         who = str(args.get("who") or "")
         note = str(args.get("note") or "")
-        num = int(args.get("number") or 0)
+        num = _parse_int_arg(args, "number", 0)
         cmd = [sys.executable, str(CORE / "tick.py"), ident]
         if verb == "waiting":
             cmd += ["-w", who]
@@ -606,7 +619,8 @@ def _call_tool_full(name: str, args: dict) -> dict:
             said = A.apply(b, patch)
             problems = B.check(b)
             if problems:
-                return {"content": [{"type": "text", "text": "Refused — board shape error:\n" + "\n".join(problems)}], "isError": True}
+                return {"content": [{"type": "text", "text": "Refused: board shape error:\n" + "\n".join(problems)}], "isError": True}
+            keep.keep("mcp")
             B.save(b)
             T.rebuild()
             return {"content": [{"type": "text", "text": "Applied & rebuilt: " + "; ".join(said)}], "isError": False}
@@ -725,60 +739,69 @@ def main() -> int:
             req = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(req, dict):
+            continue
         method = req.get("method", "")
         req_id = req.get("id")
-        params = req.get("params") or {}
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
 
-        if method == "initialize":
-            _reply(req_id, {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {},
-                    "resources": {},
-                    "prompts": {},
-                    "extensions": {
-                        "io.modelcontextprotocol/ui": {
-                            "mimeTypes": [UI_MIME_TYPE]
-                        }
+        try:
+            if method == "initialize":
+                _reply(req_id, {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {},
+                        "extensions": {
+                            "io.modelcontextprotocol/ui": {
+                                "mimeTypes": [UI_MIME_TYPE]
+                            }
+                        },
                     },
-                },
-                "serverInfo": {"name": "dandori", "version": settings.version()},
-            })
-        elif method in ("notifications/initialized", "cancelled"):
-            continue
-        elif method == "ping":
-            _reply(req_id, {})
-        elif method == "prompts/list":
-            _reply(req_id, {"prompts": PROMPTS})
-        elif method == "prompts/get":
-            p_name = str(params.get("name") or "")
-            p_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            got_p = _get_prompt(p_name, p_args)
-            if got_p is None:
-                _error(req_id, -32602, f"Unknown prompt: {p_name}")
-            else:
-                _reply(req_id, got_p)
-        elif method == "tools/list":
-            visible_tools = [
-                t for t in TOOLS
-                if "model" in (((t.get("_meta") or {}).get("ui") or {}).get("visibility") or ["model"])
-            ]
-            _reply(req_id, {"tools": visible_tools})
-        elif method == "resources/list":
-            _reply(req_id, {"resources": RESOURCES})
-        elif method == "resources/read":
-            uri = str(params.get("uri") or "")
-            res = _read_resource(uri)
-            if res is None:
-                _error(req_id, -32602, f"Unknown resource URI: {uri}")
-            else:
-                _reply(req_id, res)
-        elif method == "tools/call":
-            t_name = str(params.get("name") or "")
-            t_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            _reply(req_id, _call_tool_full(t_name, t_args))
-        elif req_id is not None:
-            _error(req_id, -32601, f"Method not found: {method}")
+                    "serverInfo": {"name": "dandori", "version": settings.version()},
+                })
+            elif method in ("notifications/initialized", "cancelled"):
+                continue
+            elif method == "ping":
+                _reply(req_id, {})
+            elif method == "prompts/list":
+                _reply(req_id, {"prompts": PROMPTS})
+            elif method == "prompts/get":
+                p_name = str(params.get("name") or "")
+                p_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                got_p = _get_prompt(p_name, p_args)
+                if got_p is None:
+                    _error(req_id, -32602, f"Unknown prompt: {p_name}")
+                else:
+                    _reply(req_id, got_p)
+            elif method == "tools/list":
+                visible_tools = [
+                    t for t in TOOLS
+                    if "model" in (((t.get("_meta") or {}).get("ui") or {}).get("visibility") or ["model"])
+                ]
+                _reply(req_id, {"tools": visible_tools})
+            elif method == "resources/list":
+                _reply(req_id, {"resources": RESOURCES})
+            elif method == "resources/read":
+                uri = str(params.get("uri") or "")
+                res = _read_resource(uri)
+                if res is None:
+                    _error(req_id, -32602, f"Unknown resource URI: {uri}")
+                else:
+                    _reply(req_id, res)
+            elif method == "tools/call":
+                t_name = str(params.get("name") or "")
+                t_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                _reply(req_id, _call_tool_full(t_name, t_args))
+            elif req_id is not None:
+                _error(req_id, -32601, f"Method not found: {method}")
+        except ValueError as exc:
+            if req_id is not None:
+                _error(req_id, -32602, f"Invalid params: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            if req_id is not None:
+                _error(req_id, -32603, f"Internal error: {exc}")
     return 0
 
 

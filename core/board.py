@@ -534,10 +534,11 @@ import fcntl
 import json
 import os
 import re
+import threading
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 
+import io_util
 import settings
 
 ROOT = settings.REPO
@@ -546,9 +547,11 @@ LOCKFILE = settings.STATE_DIR / "board.lock"
 
 # What each loaded board looked like on disk, so save() can tell what this writer
 # changed from what somebody else wrote meanwhile. Keyed by the object, bounded
-# because the server loads the board on every timeline request and never saves.
+# so read-only callers that forget `track_base=False` cannot grow it without end.
+_BASES_LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
 _BASES: dict[int, tuple[dict, str]] = {}
-_BASES_KEPT = 8
+_BASES_KEPT = 64
 EARLIER_KEPT = 40
 
 OPEN_STATES = ("todo", "hold", "waiting")
@@ -556,24 +559,38 @@ CLOSED_STATES = ("done", "sent", "dropped")
 
 
 def now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return settings.now().isoformat(timespec="seconds")
+
+
+def _int_id(val: object, default: int | None = None) -> int | None:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    s = str(val or "").strip()
+    if s.isdigit():
+        return int(s)
+    return default
 
 
 def _remember(board: dict, text: str) -> None:
     # The board object itself is held beside its text, so its id() cannot be
     # handed to a new dict while the entry is here and match the wrong base.
-    _BASES[id(board)] = (board, text)
-    while len(_BASES) > _BASES_KEPT:
-        _BASES.pop(next(iter(_BASES)))
+    with _BASES_LOCK:
+        key = id(board)
+        _BASES.pop(key, None)
+        _BASES[key] = (board, text)
+        while len(_BASES) > _BASES_KEPT:
+            _BASES.pop(next(iter(_BASES)))
 
 
-def load(path: Path | None = None) -> dict:
+def load(path: Path | None = None, track_base: bool = True) -> dict:
     path = path or BOARD
     if not path.exists():
         return {"version": 1, "checked_at": "", "next_id": 1, "tickets": []}
     text = path.read_text(encoding="utf-8")
     board = json.loads(text)
-    if path == BOARD:
+    if track_base and path == BOARD:
         _remember(board, text)
     return board
 
@@ -588,12 +605,13 @@ def locked():
     an ask and a refresh run side by side.
     """
     LOCKFILE.parent.mkdir(parents=True, exist_ok=True)
-    with LOCKFILE.open("a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with _WRITE_LOCK:
+        with LOCKFILE.open("a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def save(board: dict, path: Path | None = None) -> None:
@@ -616,7 +634,8 @@ def save(board: dict, path: Path | None = None) -> None:
     with locked():
         disk_text = path.read_text(encoding="utf-8") if path.exists() else ""
         disk = json.loads(disk_text) if disk_text else None
-        entry = _BASES.get(id(board))
+        with _BASES_LOCK:
+            entry = _BASES.get(id(board))
         base_text = entry[1] if entry and entry[0] is board else None
         merged = board
         # Somebody wrote the board after this writer read it. Their change and
@@ -640,8 +659,6 @@ def save(board: dict, path: Path | None = None) -> None:
         # Write to a unique sibling temp file at 0o600 and rename it into place.
         # The rename is atomic on the same filesystem, so a crash, full disk, or
         # concurrent writer in the same process never truncates or races on .tmp.
-        import io_util  # noqa: E402
-
         io_util.ensure_private_dir(path.parent)
         io_util.atomic_write_text(path, text, mode=0o600)
     # The caller goes on holding what is now on disk, so a second save from the
@@ -778,8 +795,12 @@ def _renumber_collisions(board: dict, theirs: dict) -> None:
     count: dict[str, int] = {}
     for item in rows:
         count[str(item.get("id"))] = count.get(str(item.get("id")), 0) + 1
-    top = max((int(i.get("id")) for i in rows if str(i.get("id", "")).isdigit()), default=0)
-    top = max(top, int(theirs.get("next_id", 1)) - 1, int(board.get("next_id", 1)) - 1)
+    top = max((n for i in rows if (n := _int_id(i.get("id"))) is not None), default=0)
+    top = max(
+        top,
+        (_int_id(theirs.get("next_id"), 1) or 1) - 1,
+        (_int_id(board.get("next_id"), 1) or 1) - 1,
+    )
     for key in [k for k, n in count.items() if n > 1]:
         twins = [i for i in rows if str(i.get("id")) == key]
         keeper = next((i for i in twins if i == on_disk.get(key)), twins[0])
@@ -1434,14 +1455,15 @@ def step_for_draft(item: dict, draft: dict) -> int:
 
 def next_id(board: dict) -> int:
     """Numbers are never reused, so 'do 4' means the same thing next week."""
-    used = [int(i.get("id", 0)) for _, i in items(board)]
-    nid = max(board.get("next_id", 1), max(used, default=0) + 1)
+    used = [n for _, i in items(board) if (n := _int_id(i.get("id"))) is not None]
+    cur = _int_id(board.get("next_id"), 1) or 1
+    nid = max(cur, max(used, default=0) + 1)
     board["next_id"] = nid + 1
     return nid
 
 
 def set_state(item: dict, state: str, note: str = "", who: str = "") -> None:
-    stamp = datetime.now().strftime("%H:%M")
+    stamp = settings.now().strftime("%H:%M")
     item["state"] = state
     item["state_at"] = stamp
     item["state_note"] = note
@@ -1467,4 +1489,4 @@ def is_open(item: dict) -> bool:
 
 def closed_today(item: dict) -> bool:
     closed = item.get("closed_at", "")
-    return bool(closed) and closed[:10] == datetime.now().strftime("%Y-%m-%d")
+    return bool(closed) and closed[:10] == settings.today().isoformat()

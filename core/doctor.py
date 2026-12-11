@@ -19,6 +19,7 @@ morning before a client meeting:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import shutil
 import ssl
@@ -26,7 +27,6 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parent
@@ -34,6 +34,7 @@ sys.path.insert(0, str(CORE))
 
 import board as B  # noqa: E402
 import calendar_sync  # noqa: E402
+import io_util  # noqa: E402
 import prioritize  # noqa: E402
 import settings  # noqa: E402
 
@@ -184,14 +185,13 @@ def check_board_state() -> list[dict]:
         })
         return out
 
-    b = B.load()
+    b = B.load(track_base=False)
     stamp = str(b.get("checked_at") or "")
     age_hours = 999.0
     if stamp:
-        try:
-            age_hours = (datetime.now().astimezone() - datetime.fromisoformat(stamp)).total_seconds() / 3600.0
-        except ValueError:
-            pass
+        then = io_util.parse_iso(stamp, default_tz=settings.tz())
+        if then is not None:
+            age_hours = (settings.now() - then).total_seconds() / 3600.0
     if age_hours > 6:
         out.append({
             "name": "Board freshness",
@@ -203,7 +203,7 @@ def check_board_state() -> list[dict]:
         label = f"{mins}m ago" if mins < 60 else f"{age_hours:.1f}h ago"
         out.append({"name": "Board freshness", "status": "ok", "detail": f"swept {label}"})
 
-    today = settings.now().date().isoformat()
+    today = settings.today().isoformat()
     sessions = [s for s in (b.get("sessions") or []) if not s.get("skipped")]
     today_sessions = [s for s in sessions if s.get("date") == today]
     for_date = str((b.get("script") or {}).get("for_date") or "")
@@ -260,13 +260,19 @@ def check_board_state() -> list[dict]:
 
 
 def run_all(deep: bool = False) -> dict:
-    checks = [
-        check_server(),
-        check_network(),
-        check_database(),
-        check_mcp(deep=deep),
-        *check_board_state(),
-    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        f_server = pool.submit(check_server)
+        f_network = pool.submit(check_network)
+        f_db = pool.submit(check_database)
+        f_mcp = pool.submit(check_mcp, deep)
+        f_board = pool.submit(check_board_state)
+        checks = [
+            f_server.result(),
+            f_network.result(),
+            f_db.result(),
+            f_mcp.result(),
+            *f_board.result(),
+        ]
     warnings = [c for c in checks if c["status"] != "ok"]
     return {
         "checked_at": settings.now().isoformat(timespec="seconds"),

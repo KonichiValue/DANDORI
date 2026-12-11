@@ -47,6 +47,7 @@ sys.path.insert(0, str(CORE))
 import board as B  # noqa: E402
 import calendar_sync  # noqa: E402
 import doctor  # noqa: E402
+import io_util  # noqa: E402
 import prioritize  # noqa: E402
 import remind  # noqa: E402
 import scout  # noqa: E402
@@ -181,13 +182,13 @@ def _trigger_desk_job(job: str, reason: str) -> bool:
     if job in ("refresh", "prep"):
         logs = settings.LOGS_DIR
         logs.mkdir(parents=True, exist_ok=True)
-        log_fh = (logs / f"auto-{job}.log").open("a", encoding="utf-8")
-        subprocess.Popen(
-            [str(settings.REPO / "bin" / "DANDORI"), job],
-            stdout=log_fh,
-            stderr=log_fh,
-            cwd=settings.REPO,
-        )
+        with (logs / f"auto-{job}.log").open("a", encoding="utf-8") as log_fh:
+            subprocess.Popen(
+                [str(settings.REPO / "bin" / "DANDORI"), job],
+                stdout=log_fh,
+                stderr=log_fh,
+                cwd=settings.REPO,
+            )
         send_notification(f"{settings.desk_name()}: Auto-{job.title()}", reason)
         return True
     return False
@@ -326,7 +327,7 @@ def sync_reminders(quiet: bool = False) -> bool:
     if not B.BOARD.exists():
         return False
     try:
-        data = B.load()
+        data = B.load(track_base=False)
         items = remind.build(data)
         remind.push(items, remind.default_list(), remind.TAG, remind.OLD_TAGS)
         if not quiet:
@@ -364,7 +365,7 @@ def check_and_notify() -> list[str]:
     if not B.BOARD.exists():
         return fired
 
-    b = B.load()
+    b = B.load(track_base=False)
     today = now.date().isoformat()
     desk = settings.desk_name()
 
@@ -387,9 +388,8 @@ def check_and_notify() -> list[str]:
     for ev in calendar_sync.events_on(today):
         if not ev.get("work"):
             continue
-        try:
-            start = datetime.fromisoformat(ev["start"])
-        except (KeyError, ValueError):
+        start = io_util.parse_iso(ev.get("start"), default_tz=settings.tz())
+        if start is None:
             continue
         mins_until = (start - now).total_seconds() / 60.0
         if 3 <= mins_until <= 20:

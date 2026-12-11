@@ -317,24 +317,18 @@ def core_invariants_hold() -> list[str]:
     ] or ["tests/core_invariants.py failed"]
 
 
-def pages_render() -> list[str]:
-    """Both pages come out of the real glossed board without throwing or repeating glosses.
-
-    A renderer that dies on one field takes the whole page with it, so this is
-    the difference between finding out here and finding out in front of the owner.
-    On a fresh clone that is the empty board, which must still draw a page.
-    """
+def _render_board_pair(
+    data: dict,
+    render,
+    render_desk,
+    render_desk_md,
+    label: str = "",
+) -> list[str]:
     import copy
 
-    try:
-        import render
-        import render_desk
-        import render_desk_md
-    except Exception as exc:  # an import error is a real failure here
-        return [f"could not import the renderers: {type(exc).__name__}: {exc}"]
-    data = board()
+    prefix = f"[{label}] " if label else ""
     dup_gloss_re = re.compile(r"(\([^()\n<>]{2,80}\))\s+\1")
-    bad = []
+    bad: list[str] = []
     for name, fn in (("output/desk.html", render_desk.render),
                      ("output/desk.md", render_desk_md.render)):
         try:
@@ -343,27 +337,57 @@ def pages_render() -> list[str]:
             # An empty board legitimately draws a short desk.md: a heading and
             # nothing to list. The floor only means something with tickets in it.
             if len(text) < 1000 and (data.get("tickets") or name.endswith(".html")):
-                bad.append(f"{name} rendered only {len(text)} bytes, which is empty")
+                bad.append(f"{prefix}{name} rendered only {len(text)} bytes, which is empty")
             m_dup = dup_gloss_re.search(text)
             if m_dup:
-                bad.append(f"{name} contains repeated parenthetical gloss {m_dup.group(0)!r}")
+                bad.append(f"{prefix}{name} contains repeated parenthetical gloss {m_dup.group(0)!r}")
             if name == "output/desk.html":
                 linked_jobs = set(re.findall(r'data-job-link="(\d+)"', text))
                 rendered_jobs = set(re.findall(r'data-job="(\d+)"', text))
                 for missing_id in sorted(linked_jobs - rendered_jobs, key=int):
                     bad.append(
-                        f"output/desk.html links to job {missing_id} (data-job-link) "
+                        f"{prefix}output/desk.html links to job {missing_id} (data-job-link) "
                         f"but no [data-job=\"{missing_id}\"] card exists in the DOM"
                     )
                 linked_tickets = set(re.findall(r'href="#(t-[0-9A-Za-z]+)"', text))
                 rendered_tickets = set(re.findall(r'id="(t-[0-9A-Za-z]+)"', text))
                 for missing_t in sorted(linked_tickets - rendered_tickets):
                     bad.append(
-                        f"output/desk.html links to #{missing_t} but no ticket card with "
+                        f"{prefix}output/desk.html links to #{missing_t} but no ticket card with "
                         f"id=\"{missing_t}\" exists in the DOM"
                     )
         except Exception as exc:
-            bad.append(f"{name} threw {type(exc).__name__}: {exc}")
+            bad.append(f"{prefix}{name} threw {type(exc).__name__}: {exc}")
+    return bad
+
+
+def pages_render() -> list[str]:
+    """Both pages come out of the real glossed board without throwing or repeating glosses.
+
+    A renderer that dies on one field takes the whole page with it, so this is
+    the difference between finding out here and finding out in front of the owner.
+    On a fresh clone the active board is empty, so we also verify full rendering
+    and week-strip coverage against `core/setup/sample-board.json`.
+    """
+    try:
+        import render
+        import render_desk
+        import render_desk_md
+    except Exception as exc:  # an import error is a real failure here
+        return [f"could not import the renderers: {type(exc).__name__}: {exc}"]
+    data = board()
+    bad = _render_board_pair(data, render, render_desk, render_desk_md)
+
+    sample_path = settings.SETUP_DIR / "sample-board.json"
+    if sample_path.is_file():
+        try:
+            sample = json.loads(sample_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            bad.append(f"sample-board.json could not be read: {exc}")
+        else:
+            bad.extend(_render_board_pair(sample, render, render_desk, render_desk_md, label="sample-board.json"))
+            bad.extend(_week_shows_the_work_for(sample, label="sample-board.json"))
+
     # The setup page is the first thing a new owner sees, and it draws from
     # config.json rather than the board, so an empty one and this one both.
     try:
@@ -377,27 +401,14 @@ def pages_render() -> list[str]:
     return bad
 
 
-def week_shows_the_work() -> list[str]:
-    """Every job the owner could start today is drawn on the week strip.
-
-    The strip is what the owner plans against, and its first version read only
-    `waits_on.chase_on`, which is the field for work sitting with *somebody
-    else*. The owner's own jobs carry no date at all, so a calendar meant to
-    answer "what am I doing this week" showed five of other people's chases and
-    none of the owner's four jobs.
-
-    So this asserts the thing that was wrong: anything the desk labels "Do now"
-    has a column on the strip. It also catches the subtler version, where the
-    owner's work is filed correctly but folded into "and 2 more" behind somebody
-    else's chases.
-    """
+def _week_shows_the_work_for(data: dict, label: str = "") -> list[str]:
     try:
         import render_desk
         import render_week
         from render import item_state, next_live, when_tag
     except Exception as exc:
         return [f"could not import the renderers: {exc}"]
-    data = board()
+    prefix = f"[{label}] " if label else ""
     tickets = data.get("tickets", [])
     soon = next_live(data)
     mine = []
@@ -415,11 +426,28 @@ def week_shows_the_work() -> list[str]:
         re.findall(r'class="wd-n">(\d+)<', render_week.render(data, tickets, refs))
     )
     return [
-        f'job {ident} ("{title[:40]}") is Do now but has no place on the week '
+        f'{prefix}job {ident} ("{title[:40]}") is Do now but has no place on the week '
         f"strip, so the calendar does not show work the owner could start today"
         for ident, title in mine
         if ident not in drawn
     ]
+
+
+def week_shows_the_work() -> list[str]:
+    """Every job the owner could start today is drawn on the week strip.
+
+    The strip is what the owner plans against, and its first version read only
+    `waits_on.chase_on`, which is the field for work sitting with *somebody
+    else*. The owner's own jobs carry no date at all, so a calendar meant to
+    answer "what am I doing this week" showed five of other people's chases and
+    none of the owner's four jobs.
+
+    So this asserts the thing that was wrong: anything the desk labels "Do now"
+    has a column on the strip. It also catches the subtler version, where the
+    owner's work is filed correctly but folded into "and 2 more" behind somebody
+    else's chases.
+    """
+    return _week_shows_the_work_for(board())
 
 
 def themes_keep_the_text() -> list[str]:

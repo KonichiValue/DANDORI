@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 from collections import Counter
 
 import settings
@@ -103,7 +104,9 @@ SURNAME = re.compile(rf"^({NAME})(?:-san)?$")
 JA = re.compile(r"[（(]([぀-ヿ㐀-鿿]+)[）)]")
 SPLIT = re.compile(r"\s*(?:,? and |\s/\s|、|, then | then |, cc )\s*")
 
-# What a sweep, a tick or a render last worked out. Read-only after `load()`.
+# What a sweep, a tick or a render last worked out. Swapped atomically under
+# `_LOCK` so concurrent renders and `/api/week` calls never see a cleared index.
+_LOCK = threading.Lock()
 DIRECTORY: list[dict] = []
 _BY_KEY: dict[str, dict] = {}
 
@@ -311,13 +314,22 @@ def build(board: dict) -> list[dict]:
 
 def load(board: dict) -> None:
     """Work the directory out from this board, for everything this render draws."""
-    DIRECTORY[:] = build(board)
-    _BY_KEY.clear()
-    for p in DIRECTORY:
+    global DIRECTORY, _BY_KEY
+    new_dir = build(board)
+    new_by_key: dict[str, dict] = {}
+    for p in new_dir:
         for k in [p["name"], value(p), *p["aliases"]]:
-            _BY_KEY.setdefault(k.strip().lower(), p)
+            new_by_key.setdefault(k.strip().lower(), p)
         if p.get("ja"):
-            _BY_KEY.setdefault(p["ja"], p)
+            new_by_key.setdefault(p["ja"], p)
+    with _LOCK:
+        DIRECTORY = new_dir
+        _BY_KEY = new_by_key
+
+
+def _snapshot() -> tuple[list[dict], dict[str, dict]]:
+    with _LOCK:
+        return DIRECTORY, _BY_KEY
 
 
 def value(p: dict) -> str:
@@ -330,19 +342,20 @@ def value(p: dict) -> str:
 def find(text: str) -> list[dict]:
     """The people a string names, in order. Empty when it names nobody known."""
     text = (text or "").strip()
-    if not text or not DIRECTORY:
+    directory, by_key = _snapshot()
+    if not text or not directory:
         return []
-    hit = _BY_KEY.get(text.lower())
+    hit = by_key.get(text.lower())
     if hit:
         return [hit]
     out: list[dict] = []
     for part in SPLIT.split(text):
-        hit = _BY_KEY.get(part.strip().lower())
+        hit = by_key.get(part.strip().lower())
         if not hit:
             full, sur, org, ja = parse(part)
-            hit = _BY_KEY.get((full or sur or org).lower()) if (full or sur or org) else None
+            hit = by_key.get((full or sur or org).lower()) if (full or sur or org) else None
             if not hit and sur:
-                hits = [p for p in DIRECTORY if not p.get("team") and sur in p["name"].split()]
+                hits = [p for p in directory if not p.get("team") and sur in p["name"].split()]
                 hit = hits[0] if len(hits) == 1 else None
         if hit and hit not in out:
             out.append(hit)
@@ -380,11 +393,12 @@ def near(board: dict) -> dict[str, list[str]]:
     more likely to be one of the dozen names in its own thread than one of the
     hundred on the board.
     """
+    directory, _ = _snapshot()
     out: dict[str, list[str]] = {}
     for t in board.get("tickets", []):
         ref = str(t.get("ref", ""))
         here = sorted(
-            (p for p in DIRECTORY if p["refs"].get(ref) and not p.get("team")),
+            (p for p in directory if p["refs"].get(ref) and not p.get("team")),
             key=lambda p: (-p["refs"][ref], p["name"]),
         )
         ids = [p["id"] for p in here[:8]]

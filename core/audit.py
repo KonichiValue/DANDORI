@@ -25,9 +25,11 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-from datetime import date, datetime
+from collections import Counter
+from datetime import date
 
 import board as B
+import io_util
 import plugins
 import settings
 
@@ -53,7 +55,7 @@ def as_date(text: object) -> date | None:
 
 def days_past(text: object) -> int | None:
     day = as_date(text)
-    return None if day is None else (date.today() - day).days
+    return None if day is None else (settings.today() - day).days
 
 
 class Report:
@@ -140,23 +142,25 @@ def check_freshness(b: dict, rep: Report) -> None:
 
     stamp = b.get("checked_at")
     if stamp:
-        try:
-            age = (datetime.now().astimezone() - datetime.fromisoformat(stamp)).total_seconds()
+        then = io_util.parse_iso(stamp, default_tz=settings.tz())
+        if then is None:
+            rep.add("The board itself", f"  checked_at is not a timestamp: {stamp!r}")
+        else:
+            age = (settings.now() - then).total_seconds()
             if age > STALE_HOURS * 3600:
                 rep.add(
                     "The board itself",
                     f"  checked_at is {int(age // 3600)}h old ({stamp}). Anything "
                     f"read off the page now is a guess.",
                 )
-        except ValueError:
-            rep.add("The board itself", f"  checked_at is not a timestamp: {stamp!r}")
 
 
 def check_wiring(b: dict, rep: Report) -> None:
     """Numbers and links that point at nothing, or at something already finished."""
-    index = {str(i.get("id")): (t, i) for t, i in B.items(b)}
+    all_items = B.items(b)
+    index = {str(i.get("id")): (t, i) for t, i in all_items}
 
-    for ticket, item in B.items(b):
+    for ticket, item in all_items:
         if not B.is_open(item):
             continue
         where = f"{item.get('id')} ({ticket.get('ref')})"
@@ -177,8 +181,8 @@ def check_wiring(b: dict, rep: Report) -> None:
                 f"field so the queue reads true.",
             )
 
-    ids = [str(i.get("id")) for _, i in B.items(b)]
-    dupes = sorted({n for n in ids if ids.count(n) > 1})
+    ids = [str(i.get("id")) for _, i in all_items]
+    dupes = sorted(n for n, c in Counter(ids).items() if c > 1)
     if dupes:
         rep.add(
             "Two items sharing a number",
@@ -298,10 +302,12 @@ def check_duplicate_targets(b: dict, rep: Report) -> None:
                     f"Prioritization card and the calendar's 'by Raise builds' entry. "
                     f"Drop the item and keep the build in prioritization.builds instead.",
                 )
-            draft = item.get("draft") or {}
-            target = str(draft.get("target") or "").strip().lower()
-            if target:
-                seen.setdefault(target, []).append(ident)
+            for d in B.drafts(item):
+                if not B.unsent(d):
+                    continue
+                target = str(d.get("target") or "").strip().lower()
+                if target:
+                    seen.setdefault(target, []).append(ident)
         for target, nums in seen.items():
             if len(nums) > 1:
                 rep.add(
@@ -437,7 +443,7 @@ def check_reminders(b: dict, rep: Report) -> None:
     them all. A `remind` whose day has passed has already rung; one past the cap
     is a sign the bar slipped.
     """
-    today = date.today()
+    today = settings.today()
     live = []
     for ticket, item in B.items(b):
         rem = item.get("remind")
@@ -543,6 +549,8 @@ def check_milestones(b: dict, rep: Report) -> None:
     two owners, one of them finished, and no job behind it. A live phase names
     the jobs that move it, and one owner.
     """
+    today = settings.today()
+    open_ids = {str(it.get("id")) for _, it in B.items(b) if B.is_open(it)}
     for ms in b.get("milestones") or []:
         for n, p in enumerate(ms.get("phases") or [], 1):
             where = f"  {ms.get('id')} phase {n} (\"{str(p.get('what', ''))[:50]}\")"
@@ -551,13 +559,12 @@ def check_milestones(b: dict, rep: Report) -> None:
                         f"{where}: who is \"{p['who']}\". Split the finished handover "
                         f"into a done phase and give the rest one owner.")
             if p.get("state") in ("now", "blocked"):
-                open_items = [i for i in p.get("items") or []
-                              if any(str(it.get("id")) == str(i) and B.is_open(it) for _, it in B.items(b))]
+                open_items = [i for i in p.get("items") or [] if str(i) in open_ids]
                 if not open_items:
                     rep.add("Milestone phases that do not say who acts",
                             f"{where} is {p['state']} with no open item. Name the job "
                             f"that moves it, or move the phase on.")
-                if (d := as_date(p.get("due"))) and d < date.today():
+                if (d := as_date(p.get("due"))) and d < today:
                     rep.add("Milestone phases that do not say who acts",
                             f"{where} was due {p['due']} and is still {p['state']}.")
 
@@ -616,8 +623,9 @@ def check_prepared_size(b: dict, rep: Report) -> None:
 
 def check_sessions(b: dict, rep: Report) -> None:
     """A script written for a room that has already happened."""
+    today = settings.today()
     sessions = b.get("sessions") or []
-    past = [s for s in sessions if (as_date(s.get("date")) or date.today()) < date.today()]
+    past = [s for s in sessions if (as_date(s.get("date")) or today) < today]
     for s in past:
         rep.add(
             "Sessions that have been and gone",
@@ -626,7 +634,7 @@ def check_sessions(b: dict, rep: Report) -> None:
             f"wrong room.",
         )
     for_date = as_date((b.get("script") or {}).get("for_date"))
-    if for_date and for_date < date.today():
+    if for_date and for_date < today:
         rep.add(
             "Sessions that have been and gone",
             f"  script.for_date is {(b.get('script') or {}).get('for_date')}. What "
@@ -665,7 +673,7 @@ def check_stale_prose(b: dict, rep: Report) -> None:
     4. Completed Asana ticket whose `internal_ticket.build.stage` is still "released"
        and waiting on client verification.
     """
-    today = date.today()
+    today = settings.today()
     items_by_id: dict[str, dict] = {}
     for _, item in B.items(b):
         items_by_id[str(item.get("id"))] = item
@@ -706,9 +714,9 @@ def check_stale_prose(b: dict, rep: Report) -> None:
 
         pending_draft_nums: set[str] = set()
         for oi in open_items:
-            for d in B.drafts(oi):
-                if not d.get("sent"):
-                    pending_draft_nums.add(str(d.get("n") or ""))
+            for n, d in enumerate(B.drafts(oi), 1):
+                if B.unsent(d):
+                    pending_draft_nums.add(str(n))
 
         fields = [
             ("where_it_stands", str(t.get("where_it_stands") or "")),
@@ -771,7 +779,7 @@ def main() -> int:
     ap.add_argument("--quiet", action="store_true", help="just the count")
     args = ap.parse_args()
 
-    b = B.load()
+    b = B.load(track_base=False)
     rep = Report()
     for check in CHECKS + plugins.audit_checks():
         check(b, rep)

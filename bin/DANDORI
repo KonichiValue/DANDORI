@@ -46,19 +46,35 @@ cd "$REPO" || { print -u2 "no repo at $REPO"; exit 1 }
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PYTHONPATH="$REPO/core${PYTHONPATH:+:$PYTHONPATH}"
 
-# The owner's timezone from config.json, so `date` agrees with the page.
-TZ_NAME="$(python3 -c 'import settings; print(settings.tz_name())' 2>/dev/null)"
-[[ -n "$TZ_NAME" ]] && export TZ="$TZ_NAME"
-CMD="$(python3 -c 'import settings; print(settings.command())' 2>/dev/null)"
-CMD="${CMD:-DANDORI}"
+# Load workspace paths, timezone, command, and port in one Python invocation.
+TZ_NAME="" CMD="" STATE_DIR="" OUTPUT_DIR="" LOGS_DIR="" TMP_DIR="" PORT=""
+{
+  IFS= read -r TZ_NAME
+  IFS= read -r CMD
+  IFS= read -r STATE_DIR
+  IFS= read -r OUTPUT_DIR
+  IFS= read -r LOGS_DIR
+  IFS= read -r TMP_DIR
+  IFS= read -r PORT
+} < <(python3 -c '
+import settings
+for v in (
+    settings.tz_name(),
+    settings.command(),
+    settings.STATE_DIR,
+    settings.OUTPUT_DIR,
+    settings.LOGS_DIR,
+    settings.TMP_DIR,
+    settings.port(),
+):
+    print(str(v).replace("\n", " "))
+' 2>/dev/null) || true
 
-STATE_DIR="$(python3 -c 'import settings; print(settings.STATE_DIR)' 2>/dev/null)"
+[[ -n "$TZ_NAME" ]] && export TZ="$TZ_NAME"
+CMD="${CMD:-DANDORI}"
 STATE_DIR="${STATE_DIR:-$REPO/clients/default/state}"
-OUTPUT_DIR="$(python3 -c 'import settings; print(settings.OUTPUT_DIR)' 2>/dev/null)"
 OUTPUT_DIR="${OUTPUT_DIR:-$REPO/clients/default/output}"
-LOGS_DIR="$(python3 -c 'import settings; print(settings.LOGS_DIR)' 2>/dev/null)"
 LOGS_DIR="${LOGS_DIR:-$REPO/clients/default/logs}"
-TMP_DIR="$(python3 -c 'import settings; print(settings.TMP_DIR)' 2>/dev/null)"
 TMP_DIR="${TMP_DIR:-$REPO/clients/default/tmp}"
 
 BOARD="$STATE_DIR/board.json"
@@ -67,7 +83,6 @@ ASKS="$STATE_DIR/asks.json"
 # takes it has returned and its locals have gone.
 LOCK="$STATE_DIR/refresh.lock"
 
-PORT="$(python3 -c 'import settings; print(settings.port())' 2>/dev/null)"
 PORT="${PORT:-8787}"
 CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 

@@ -38,6 +38,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+import io_util  # noqa: E402
 import settings  # noqa: E402
 STORE = settings.STATE_DIR / "calendar.json"
 # When it last looked, kept apart from the events. The page reloads when
@@ -45,6 +46,9 @@ STORE = settings.STATE_DIR / "calendar.json"
 # take the page away from the owner.
 SEEN = settings.STATE_DIR / "calendar-seen.json"
 LOCK = settings.STATE_DIR / "calendar.lock"
+
+_store_cache: io_util.CachedJson | None = None
+_seen_cache: io_util.CachedJson | None = None
 
 TOOL = "mcp__google__calendar_search_events"
 
@@ -235,10 +239,11 @@ def fetch(timeout: int = 240) -> dict:
     sys.path.insert(0, str(ROOT))
     import agent  # noqa: E402  (stdlib-only repo; agent.py sits beside this)
 
-    if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 300:
+    try:
+        lock_cm = io_util.file_lock(LOCK, blocking=False, metadata=f"{os.getpid()}\n")
+        lock_cm.__enter__()
+    except BlockingIOError:
         return {"error": "a calendar read is already running"}
-    LOCK.parent.mkdir(exist_ok=True)
-    LOCK.write_text(str(os.getpid()))
     try:
         kind = agent.pick("claude")
         if kind is None or kind.name != "claude":
@@ -299,8 +304,6 @@ def fetch(timeout: int = 240) -> dict:
         now = settings.now().isoformat(timespec="minutes")
         data = {"from": first.isoformat(), "to": last.isoformat(), "events": events, "off_days": off}
         prev = load_raw()
-        import io_util  # noqa: E402
-
         io_util.ensure_private_dir(STORE.parent)
         if prev.get("events") != events or prev.get("off_days") != off or prev.get("from") != data["from"]:
             data["fetched_at"] = now
@@ -309,29 +312,45 @@ def fetch(timeout: int = 240) -> dict:
                 json.dumps(data, ensure_ascii=False, indent=1) + "\n",
                 mode=0o600,
             )
+            if _store_cache is not None:
+                _store_cache.invalidate()
         io_util.atomic_write_text(
             SEEN,
             json.dumps({"at": now, "events": len(events)}) + "\n",
             mode=0o600,
         )
+        if _seen_cache is not None:
+            _seen_cache.invalidate()
         return {"at": now, "events": len(events), "from": data["from"], "to": data["to"]}
     finally:
-        LOCK.unlink(missing_ok=True)
+        lock_cm.__exit__(None, None, None)
+
+
+def _norm_now(now: datetime | None) -> datetime:
+    if now is None:
+        return settings.now()
+    if now.tzinfo is None:
+        return now.replace(tzinfo=settings.tz())
+    return now
 
 
 def load_raw() -> dict:
-    try:
-        return json.loads(STORE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    global _store_cache
+    if _store_cache is None or _store_cache.path != STORE:
+        _store_cache = io_util.CachedJson(STORE)
+    data = _store_cache.load({}, copy_value=False)
+    return data if isinstance(data, dict) else {}
 
 
 def seen_at() -> str:
     """When the calendar was last read, whether or not it had changed."""
-    try:
-        return str(json.loads(SEEN.read_text(encoding="utf-8")).get("at") or "")
-    except (OSError, ValueError):
-        return str(load_raw().get("fetched_at") or "")
+    global _seen_cache
+    if _seen_cache is None or _seen_cache.path != SEEN:
+        _seen_cache = io_util.CachedJson(SEEN)
+    data = _seen_cache.load(None, copy_value=False)
+    if isinstance(data, dict) and data.get("at"):
+        return str(data.get("at") or "")
+    return str(load_raw().get("fetched_at") or "")
 
 
 def events_on(day: str) -> list[dict]:
@@ -351,14 +370,11 @@ def due(now: datetime | None = None) -> bool:
     page can offer them. Nothing at night or at the weekend: the strip does not
     change while the owner is not looking at it.
     """
-    now = now or settings.now()
+    now = _norm_now(now)
     if now.weekday() >= 5 or not (7 <= now.hour < 20):
         return False
     last = seen_at()
-    try:
-        then = datetime.fromisoformat(last) if last else None
-    except ValueError:
-        then = None
+    then = io_util.parse_iso(last, default_tz=settings.tz()) if last else None
     if then is None or now - then > timedelta(minutes=60):
         return True
     # From ten minutes to an hour and a half after a work meeting ended, every
@@ -374,6 +390,8 @@ def _awaiting_notes(now: datetime) -> list[datetime]:
     """When each work meeting since yesterday ended, for those that have ended
     without Gemini's notes on them yet. A shared running doc is not Gemini's
     notes, so only those count."""
+    now = _norm_now(now)
+    tz = settings.tz()
     out = []
     for day in ((now - timedelta(days=1)).date().isoformat(), now.date().isoformat()):
         events = events_on(day)
@@ -388,11 +406,8 @@ def _awaiting_notes(now: datetime) -> list[datetime]:
                 continue
             if e.get("join") and e["join"] in done_calls:
                 continue
-            try:
-                end = datetime.fromisoformat(e["end"])
-            except (KeyError, ValueError):
-                continue
-            if end <= now:
+            end = io_util.parse_iso(e.get("end"), default_tz=tz)
+            if end is not None and end <= now:
                 out.append(end)
     return out
 
@@ -407,12 +422,9 @@ def stale_for_sweep(now: datetime | None = None) -> bool:
     ended without Gemini's notes and the calendar has not been read since half
     an hour after it ended, which is about when Gemini has finished writing.
     """
-    now = now or settings.now()
+    now = _norm_now(now)
     last = seen_at()
-    try:
-        then = datetime.fromisoformat(last) if last else None
-    except ValueError:
-        then = None
+    then = io_util.parse_iso(last, default_tz=settings.tz()) if last else None
     if then is None:
         return True
     return any(then < end + timedelta(minutes=30) for end in _awaiting_notes(now))
@@ -504,14 +516,13 @@ def unread_notes(board: dict, days: int = 14) -> list[dict]:
     floor = (now.date() - timedelta(days=days)).isoformat()
     rooms = records()
     out = []
+    tz = settings.tz()
     for e in load_raw().get("events") or []:
         gem = [n for n in e.get("notes") or [] if GEMINI.search(n.get("title", ""))]
         if not e.get("work") or not gem or e["date"] < floor:
             continue
-        try:
-            if datetime.fromisoformat(e["end"]) > now:
-                continue
-        except (KeyError, ValueError):
+        end = io_util.parse_iso(e.get("end"), default_tz=tz)
+        if end is None or end > now:
             continue
         if {n["url"] for n in gem} & urls or {doc_id(n["url"]) for n in gem} & seen:
             continue
@@ -550,15 +561,14 @@ def standup_notes(board: dict, days: int = 7) -> dict | None:
     now = settings.now()
     floor = (now.date() - timedelta(days=days)).isoformat()
     events = [e for e in load_raw().get("events") or [] if e.get("date", "") >= floor]
+    tz = settings.tz()
     ended = []
     for e in events:
         if not e.get("work") or not any(r.search(e.get("title", "")) for r in rx):
             continue
-        try:
-            if datetime.fromisoformat(e["end"]) <= now:
-                ended.append(e)
-        except (KeyError, ValueError):
-            continue
+        end = io_util.parse_iso(e.get("end"), default_tz=tz)
+        if end is not None and end <= now:
+            ended.append(e)
     if not ended:
         return None
     last = max(ended, key=lambda e: e["start"])
@@ -579,10 +589,8 @@ def standup_notes(board: dict, days: int = 7) -> dict | None:
                 seen.add(n["url"])
                 docs.append({**n, "on": e["title"], "at": e["at"]})
     until = max((e["end"] for e in call), default=last["end"])
-    try:
-        ready = datetime.fromisoformat(until) <= now
-    except ValueError:
-        ready = True
+    until_dt = io_util.parse_iso(until, default_tz=tz)
+    ready = True if until_dt is None else (until_dt <= now)
     # `meeting_note` already dated that day. It still counts as caught up when
     # the call has no Gemini doc (yet), or when the board has read that doc. It
     # does not when the post run took a Notion note while the shared call was
@@ -831,12 +839,9 @@ def minutes(board: dict, events: list[dict] | None = None) -> dict[str, dict]:
 
 def ago(stamp: str) -> str:
     """"just now", "12m ago", "3h ago", or the day."""
-    try:
-        then = datetime.fromisoformat(stamp)
-    except ValueError:
+    then = io_util.parse_iso(stamp, default_tz=settings.tz())
+    if then is None:
         return stamp
-    if then.tzinfo is None:
-        then = then.replace(tzinfo=settings.tz())
     mins = int((settings.now() - then).total_seconds() // 60)
     if mins < 2:
         return "just now"

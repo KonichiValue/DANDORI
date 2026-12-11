@@ -35,6 +35,8 @@ import sys
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
+import io_util
+
 CORE = Path(__file__).resolve().parent
 REPO = CORE.parent
 ROOT = REPO
@@ -49,6 +51,8 @@ VERSION = "1.3.7"
 VERSION_NAME = "Shigure"
 
 _cache: dict = {"stamp": None, "data": {}}
+_prefs_cache: io_util.CachedJson | None = None
+_claude_settings_cache: io_util.CachedJson | None = None
 
 
 _CLIENT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -118,7 +122,7 @@ PLUGIN_FILE = CLIENT_DIR / "plugin.py"
 
 def activate_client(slug: str) -> Path:
     """Point `clients/active` at `clients/<slug>` and refresh module path globals."""
-    global CLIENT_DIR, CONFIG, PROFILE, STATE_DIR, OUTPUT_DIR, DOCS_DIR, LOGS_DIR, TMP_DIR, CLIENT_SCRIPTS_DIR, PLUGIN_FILE
+    global CLIENT_DIR, CONFIG, PROFILE, STATE_DIR, OUTPUT_DIR, DOCS_DIR, LOGS_DIR, TMP_DIR, CLIENT_SCRIPTS_DIR, PLUGIN_FILE, _prefs_cache
     prev_dir = CLIENT_DIR
     clean = "".join(c for c in slug.strip().lower() if c.isalnum() or c in "-_") or "default"
     target = CLIENTS / clean
@@ -148,6 +152,9 @@ def activate_client(slug: str) -> Path:
     CLIENT_SCRIPTS_DIR = CLIENT_DIR / "scripts"
     PLUGIN_FILE = CLIENT_DIR / "plugin.py"
     _cache.update(stamp=None, data={})
+    _prefs_cache = None
+    main_mod = sys.modules.get("__main__")
+    main_stem = Path(getattr(main_mod, "__file__", "") or "").stem if main_mod is not None else ""
     for mod_name, attrs in (
         ("board", {"BOARD": STATE_DIR / "board.json", "LOCKFILE": STATE_DIR / "board.lock"}),
         ("serve", {"BOARD": STATE_DIR / "board.json", "ASKS": STATE_DIR / "asks.json", "LOCK": STATE_DIR / "refresh.lock"}),
@@ -156,14 +163,20 @@ def activate_client(slug: str) -> Path:
         ("keep", {"BOARD": STATE_DIR / "board.json", "HISTORY": STATE_DIR / "history"}),
         ("calendar_sync", {"STORE": STATE_DIR / "calendar.json", "SEEN": STATE_DIR / "calendar-seen.json", "LOCK": STATE_DIR / "calendar.lock"}),
         ("scout", {"SEEN": STATE_DIR / "scout-seen.json", "DELTA": TMP_DIR / "delta.json", "LOCK": STATE_DIR / "scout.lock", "LOG": LOGS_DIR / "scout.log"}),
+        ("notify", {"SEEN_FILE": STATE_DIR / "notify-seen.json", "REFRESH_LOCK": STATE_DIR / "refresh.lock"}),
         ("render", {"PREFS": STATE_DIR / "prefs.json"}),
         ("make_doc", {"DOCS": DOCS_DIR}),
         ("compact", {"LOG": LOGS_DIR / "compact.log"}),
     ):
+        mods = []
         mod = sys.modules.get(mod_name)
         if mod is not None:
+            mods.append(mod)
+        if main_mod is not None and main_stem == mod_name and main_mod is not mod:
+            mods.append(main_mod)
+        for target_mod in mods:
             for attr, val in attrs.items():
-                setattr(mod, attr, val)
+                setattr(target_mod, attr, val)
     return target
 
 
@@ -312,9 +325,13 @@ def now() -> datetime:
     return datetime.now(tz())
 
 
+def today() -> date:
+    return now().date()
+
+
 def offset(day: date | None = None) -> str:
     """The UTC offset on a day as +09:00, for a time written into a query."""
-    day = day or now().date()
+    day = day or today()
     stamp = datetime(day.year, day.month, day.day, 12, tzinfo=tz()).strftime("%z")
     return f"{stamp[:3]}:{stamp[3:]}" if stamp else "+00:00"
 
@@ -356,6 +373,24 @@ def morning_sweep() -> str:
     return str(value or "")
 
 
+def _prefs() -> dict:
+    global _prefs_cache
+    target = STATE_DIR / "prefs.json"
+    if _prefs_cache is None or _prefs_cache.path != target:
+        _prefs_cache = io_util.CachedJson(target)
+    data = _prefs_cache.load({}, copy_value=False)
+    return data if isinstance(data, dict) else {}
+
+
+def _claude_settings() -> dict:
+    global _claude_settings_cache
+    target = Path.home() / ".claude" / "settings.json"
+    if _claude_settings_cache is None or _claude_settings_cache.path != target:
+        _claude_settings_cache = io_util.CachedJson(target)
+    data = _claude_settings_cache.load({}, copy_value=False)
+    return data if isinstance(data, dict) else {}
+
+
 def auto_sweep_mins() -> int:
     """Minutes between background delta scouts on working days, or 0 when off.
 
@@ -365,11 +400,7 @@ def auto_sweep_mins() -> int:
     """
     raw = env("AUTO_SWEEP")
     if not raw:
-        try:
-            prefs = json.loads((STATE_DIR / "prefs.json").read_text(encoding="utf-8"))
-            raw = str(prefs.get("desk-auto") or "").strip()
-        except (OSError, ValueError):
-            raw = ""
+        raw = str(_prefs().get("desk-auto") or "").strip()
     if not raw:
         val = section("desk").get("auto_sweep_minutes", 15)
         raw = str(val if val is not None else 15).strip()
@@ -470,11 +501,7 @@ def auto_asana_status() -> bool:
         return False
     raw = env("AUTO_ASANA_STATUS")
     if not raw:
-        try:
-            prefs = json.loads((STATE_DIR / "prefs.json").read_text(encoding="utf-8"))
-            raw = str(prefs.get("desk-auto-status") or "").strip()
-        except (OSError, ValueError):
-            raw = ""
+        raw = str(_prefs().get("desk-auto-status") or "").strip()
     if not raw:
         val = section("asana").get("auto_status")
         if val is not None:
@@ -500,16 +527,11 @@ def region() -> str:
     r = str(section("models").get("region") or "").lower()
     if r in REGIONS:
         return r
-    try:
-        claude_cfg = json.loads(
-            (Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8")
-        )
-        model = str((claude_cfg.get("env") or {}).get("ANTHROPIC_DEFAULT_OPUS_MODEL") or "")
-        for cand in REGIONS:
-            if f"-{cand}-" in model:
-                return cand
-    except (OSError, ValueError):
-        pass
+    claude_cfg = _claude_settings()
+    model = str((claude_cfg.get("env") or {}).get("ANTHROPIC_DEFAULT_OPUS_MODEL") or "")
+    for cand in REGIONS:
+        if f"-{cand}-" in model:
+            return cand
     zone = tz_name() or _mac_tz()
     if zone.startswith(("Asia/", "Australia/", "Pacific/")):
         return "apac"

@@ -59,11 +59,26 @@ def to_pdf(html: Path) -> bool:
         stderr=subprocess.DEVNULL,
     )
     try:
-        for _ in range(40):
-            time.sleep(0.5)
-            if pdf.exists() and pdf.stat().st_mtime > before and pdf.stat().st_size:
-                return True
-        return False
+        last_size = -1
+        stable = 0
+        for _ in range(80):
+            time.sleep(0.25)
+            exited = proc.poll() is not None
+            if pdf.exists():
+                st = pdf.stat()
+                if st.st_mtime > before and st.st_size > 0:
+                    if exited:
+                        return True
+                    if st.st_size == last_size:
+                        stable += 1
+                        if stable >= 2:
+                            return True
+                    else:
+                        last_size = st.st_size
+                        stable = 0
+            elif exited:
+                return False
+        return pdf.exists() and pdf.stat().st_mtime > before and pdf.stat().st_size > 0
     finally:
         # Stop Chrome and clear the throwaway profile, or each run leaves a
         # temp tree and a zombie behind.

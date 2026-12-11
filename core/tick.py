@@ -29,13 +29,11 @@ from __future__ import annotations
 
 import argparse
 import copy
-import os
-import subprocess
 import sys
-from datetime import date, datetime, timedelta
-from pathlib import Path
+from datetime import timedelta
 
 import board as B
+import io_util
 import keep
 import notify
 import people
@@ -56,13 +54,21 @@ MARK = {
 }
 
 
+def _item_sort_key(row: tuple[dict, dict]) -> tuple[int, int, str]:
+    raw = row[1].get("id", 99)
+    num = B._int_id(raw)
+    if num is not None:
+        return (0, num, "")
+    return (1, 0, str(raw))
+
+
 def show(data: dict) -> None:
     rows = B.items(data)
     if not rows:
         print("nothing on the board")
         return
     tally: dict[str, int] = {}
-    for ticket, item in sorted(rows, key=lambda r: int(r[1].get("id", 99))):
+    for ticket, item in sorted(rows, key=_item_sort_key):
         st = item_state(item)
         tally[st["state"]] = tally.get(st["state"], 0) + 1
         who = f" on {st['who']}" if st.get("who") else ""
@@ -82,25 +88,22 @@ def show(data: dict) -> None:
 def rebuild() -> None:
     if not B.BOARD.exists():
         return
-    data = B.load()
+    data = B.load(track_base=False)
     asks_path = settings.STATE_DIR / "asks.json"
     settings.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    glossed = render.apply_glossary(copy.deepcopy(data))
 
     render_desk.load_asks(asks_path)
     html_out = settings.OUTPUT_DIR / "desk.html"
-    tmp_h = html_out.with_name(f"{html_out.name}.{os.getpid()}.tmp")
-    tmp_h.write_text(render_desk.render(render.apply_glossary(copy.deepcopy(data))), encoding="utf-8")
-    os.replace(tmp_h, html_out)
+    io_util.atomic_write_text(html_out, render_desk.render(glossed), mode=0o600)
 
     render_desk_md.load_asks(asks_path)
     md_out = settings.OUTPUT_DIR / "desk.md"
-    tmp_m = md_out.with_name(f"{md_out.name}.{os.getpid()}.tmp")
-    tmp_m.write_text(render_desk_md.render(render.apply_glossary(copy.deepcopy(data))), encoding="utf-8")
-    os.replace(tmp_m, md_out)
+    io_util.atomic_write_text(md_out, render_desk_md.render(glossed), mode=0o600)
 
 
 def working_days_on(n: int) -> str:
-    day = date.today()
+    day = settings.today()
     while n:
         day += timedelta(days=1)
         n -= day.weekday() < 5

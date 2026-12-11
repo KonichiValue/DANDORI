@@ -34,9 +34,10 @@ from pathlib import Path
 
 import audit
 import board as B
+import calendar_sync
+import io_util
 import plugins
 import prioritize
-import calendar_sync
 import scout
 import settings
 import targets
@@ -57,29 +58,20 @@ def _project_gids() -> list[str]:
 
 def _asana_since(stamp: str) -> str:
     """A board watermark as a UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`), 2 minutes early."""
-    raw = str(stamp or "").strip()
-    if raw:
-        try:
-            when = datetime.fromisoformat(raw.replace(" ", "T"))
-            if len(raw) <= 10:
-                when = datetime(when.year, when.month, when.day, tzinfo=settings.tz())
-            elif when.tzinfo is None:
-                when = when.replace(tzinfo=settings.tz())
-            return (when.astimezone(timezone.utc) - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        except ValueError:
-            pass
-    return (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT00:00:00Z")
+    when = io_util.parse_iso(stamp, default_tz=settings.tz())
+    if when is not None:
+        return (when.astimezone(timezone.utc) - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (settings.now().astimezone(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT00:00:00Z")
 
 
 def _age(stamp: str) -> str:
     """How stale the board is, in the words the owner would use out loud."""
     if not stamp:
         return "never"
-    try:
-        then = datetime.fromisoformat(stamp)
-    except ValueError:
+    then = io_util.parse_iso(stamp, default_tz=settings.tz())
+    if then is None:
         return stamp
-    secs = (datetime.now().astimezone() - then).total_seconds()
+    secs = (settings.now() - then).total_seconds()
     if secs < 0:
         return "in the future"
     mins = int(secs // 60)
@@ -311,12 +303,9 @@ def _slack_ts(url: str) -> tuple[str, str] | None:
 def _slack_oldest(last_at: str, past_minute: bool = True) -> str:
     """A thread's recorded `last_at` (the owner's wall time) as a Slack ts, past the last seen message."""
     raw = str(last_at or "").strip()
-    try:
-        when = datetime.fromisoformat(raw.replace(" ", "T"))
-    except ValueError:
+    when = io_util.parse_iso(raw, default_tz=settings.tz())
+    if when is None:
         return ""
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=settings.tz())
     if not past_minute:
         return f"{when.timestamp() - 60:.6f}"
     # A `last_at` stored as "YYYY-MM-DD HH:MM" has minute precision, so any reply inside
@@ -326,7 +315,7 @@ def _slack_oldest(last_at: str, past_minute: bool = True) -> str:
     return f"{when.timestamp() + step:.6f}"
 
 
-def _slack_plan(b: dict, checked: str) -> None:
+def _slack_plan(b: dict, checked: str, active_canvases: dict[str, list[str]] | None = None) -> None:
     """Every live Slack thread, read every sweep, from its newest seen message on.
 
     Asana has a gate: a comment moves `modified_at`, so the census and the gate
@@ -338,13 +327,12 @@ def _slack_plan(b: dict, checked: str) -> None:
     `oldest` set past its recorded `last_at` so a quiet one costs almost nothing.
     """
     me = settings.section("owner").get("slack_user_id", "")
-    try:
-        day = datetime.fromisoformat(checked).date()
-    except ValueError:
-        day = None
+    checked_dt = io_util.parse_iso(checked, default_tz=settings.tz())
+    day = checked_dt.date() if checked_dt is not None else None
+    today = settings.today()
     _out("  S. Slack, in the same message as 0, 1 and M. No thread here is skippable: Slack has")
     _out("     no gate, so a reply moves nothing until a sweep reads it.")
-    after = ((day - timedelta(days=1)) if day else (datetime.now().date() - timedelta(days=14))).isoformat()
+    after = ((day - timedelta(days=1)) if day else (today - timedelta(days=14))).isoformat()
     if me:
         _out(f"     search from:<@{me}> after:{after}  = everything the owner sent, so their own sends land too.")
         _out(f"     search keywords=[\"<@{me}>\"] after:{after}  = everything that mentions the owner.")
@@ -354,7 +342,7 @@ def _slack_plan(b: dict, checked: str) -> None:
         _out(f"     read_channel channel_id={lead_dm}"
              + (f" oldest={dm_oldest}" if dm_oldest else "")
              + " limit=20  = prioritization lead DM follow-ups.")
-    cut = (day or datetime.now().date()) - timedelta(days=SLACK_LIVE_DAYS)
+    cut = (day or today) - timedelta(days=SLACK_LIVE_DAYS)
     # Key thread watermarks by (channel_id, parent_ts) across the whole board so
     # draft links and alternate Slack domains share the newest recorded `last_at`.
     lasts: dict[tuple[str, str], str] = {}
@@ -366,6 +354,7 @@ def _slack_plan(b: dict, checked: str) -> None:
                 lasts[k] = la
     seen: set = set()
     old: set[str] = set()
+    tz = settings.tz()
     for t in b.get("tickets", []):
         has_open = any(B.is_open(i) for i in t.get("items") or [])
         b_stage = str(((t.get("internal_ticket") or {}).get("build") or {}).get("stage") or "").strip().lower()
@@ -386,7 +375,7 @@ def _slack_plan(b: dict, checked: str) -> None:
                 continue
             seen.add(key)
             last_str = lasts.get(key, "")
-            last = audit.as_date(last_str) or datetime.fromtimestamp(float(key[1])).date()
+            last = audit.as_date(last_str) or datetime.fromtimestamp(float(key[1]), tz=tz).date()
             if last < cut:
                 old.add(key[0])
                 continue
@@ -425,7 +414,8 @@ def _slack_plan(b: dict, checked: str) -> None:
     else:
         for q_in in hint_qs:
             _out(f"     search {q_in} after:{after}  = unlinked client/ops channel mention check")
-    for cid, c_refs in sorted(targets.active_canvases(b).items()):
+    canvases = active_canvases if active_canvases is not None else targets.active_canvases(b)
+    for cid, c_refs in sorted(canvases.items()):
         _out(
             f"     read_canvas canvas_id={cid}  = check open canvas for {', '.join(c_refs)}"
             " (large doc: if persisted to file, grep once for date/ref)"
@@ -434,7 +424,7 @@ def _slack_plan(b: dict, checked: str) -> None:
     _out("     Put each read thread's newest message in the patch's \"threads\" (last_at, last_from).")
 
 
-def _sweep_plan(b: dict) -> None:
+def _sweep_plan(b: dict, pre: dict | None = None) -> None:
     """The worklist for a sweep, made from the watermarks rather than reasoned out.
 
     A sweep used to work out what to read by dumping the board through a dozen
@@ -465,8 +455,8 @@ def _sweep_plan(b: dict) -> None:
                  " opt_fields=name,assignee.name,modified_at,completed,custom_fields.name,custom_fields.display_value")
             _out("     = its child tickets that moved. Update the milestone's tickets/phases rows; a child assigned to")
             _out("     the owner becomes a ticket card too (new_tickets), anything else stays a row on the milestone.")
-    _slack_plan(b, checked)
-    mcps = targets.configured_mcps()
+    _slack_plan(b, checked, active_canvases=(pre.get("active_canvases") if pre else None))
+    mcps = pre["mcps"] if (pre and "mcps" in pre) else targets.configured_mcps()
     gmail_q, _ = targets.email_query(checked)
     if gmail_q and "google" in mcps:
         _out(f"  E. Client email (read-only): gmail_search_messages query=\"{gmail_q}\" max_results=10")
@@ -542,9 +532,10 @@ def _sweep_plan(b: dict) -> None:
     # Meetings that ended with Gemini notes attached and no note record on the
     # board yet, read from the calendar the desk keeps. This is how a room the
     # owner sat in reaches the board without them pasting anything.
-    _prioritization_plan(b)
-    taken = _standup_plan(b)
-    unread = [e for e in calendar_sync.unread_notes(b)
+    _prioritization_plan(b, pre=pre)
+    taken = _standup_plan(b, pre=pre)
+    all_unread = pre["unread_notes"] if (pre and "unread_notes" in pre) else calendar_sync.unread_notes(b)
+    unread = [e for e in all_unread
               if not {n["url"] for n in e.get("notes") or []} & taken]
     if unread:
         _out("  N. Meeting notes nobody has read: drive_read_file each doc, in the same message as 0/1/S,")
@@ -559,12 +550,12 @@ def _sweep_plan(b: dict) -> None:
         for e in unread[:8]:
             doc = next((n for n in e.get("notes") or [] if calendar_sync.GEMINI.search(n.get("title", ""))), {})
             _out(f"       - {e['date']} {e['at']} {e['title'][:60]}  {doc.get('url', '')}")
-    unfolded_rooms = calendar_sync.unfolded_room_notes(b)
+    unfolded_rooms = pre["unfolded_rooms"] if (pre and "unfolded_rooms" in pre) else calendar_sync.unfolded_room_notes(b)
     if unfolded_rooms:
         _out("  R. Today's ended rooms without Gemini docs yet: query Notion meeting notes in the same message as 0/1/S:")
         for rm in unfolded_rooms:
             _out(f"       - {rm['name']} (ended {rm['ended_at']}): notion-query-meeting-notes title contains \"{rm['notes_title']}\" created today -> set {rm['record']}")
-    pre_sync = scout.pre_room_sync(b)
+    pre_sync = pre["pre_sync"] if (pre and "pre_sync" in pre) else scout.pre_room_sync(b)
     if isinstance(pre_sync, dict) and pre_sync.get("active"):
         import render_desk  # noqa: E402
 
@@ -584,7 +575,7 @@ def _sweep_plan(b: dict) -> None:
                 " Write their `prep` blocks (with `order` respecting Top Priority -> Priority -> New -> Other,"
                 " `explainer`, and `{word|reading}` script) in this patch."
             )
-    huddle_stale = scout.huddle_stale_today(b)
+    huddle_stale = pre["huddle_stale"] if (pre and "huddle_stale" in pre) else scout.huddle_stale_today(b)
     if isinstance(huddle_stale, dict) and huddle_stale.get("active"):
         h_link = f" ({huddle_stale['link']})" if huddle_stale.get("link") else ""
         _out(
@@ -596,7 +587,7 @@ def _sweep_plan(b: dict) -> None:
     _out()
 
 
-def _standup_plan(b: dict) -> set[str]:
+def _standup_plan(b: dict, pre: dict | None = None) -> set[str]:
     """Step D: the main standup has run and `meeting_note` has not caught up.
 
     The post run is meant to fold it in, but it can fail or still be polling,
@@ -604,7 +595,7 @@ def _standup_plan(b: dict) -> set[str]:
     morning-old page. Returns the doc links this step covers, so step N does
     not offer the same doc again as a programme meeting.
     """
-    st = calendar_sync.standup_notes(b)
+    st = pre["standup_notes"] if (pre and "standup_notes" in pre) else calendar_sync.standup_notes(b)
     if not st:
         return set()
     note = b.get("meeting_note") or {}
@@ -639,7 +630,7 @@ def _standup_plan(b: dict) -> set[str]:
     return {d["url"] for d in st["docs"]}
 
 
-def _prioritization_plan(b: dict) -> None:
+def _prioritization_plan(b: dict, pre: dict | None = None) -> None:
     """Step P: the owner's CE builds, gated by `modified_at_after` from `prioritization.checked_at`.
 
     Only when `config.json` has a `prioritization` block; with none, step P is
@@ -652,11 +643,11 @@ def _prioritization_plan(b: dict) -> None:
     """
     if not settings.prioritization():
         return
-    cfg = prioritize.config()
+    cfg = pre["prio_cfg"] if (pre and "prio_cfg" in pre) else prioritize.config()
     if not cfg:
         return
     block = b.get("prioritization") or {}
-    nxt = prioritize.next_round(cfg)
+    nxt = pre["prio_next"] if (pre and "prio_next" in pre) else prioritize.next_round(cfg)
     p_since_utc = _asana_since(block.get("checked_at") or b.get("checked_at") or "")
     _out(f"  P. Prioritization: next thread {nxt.get('date', '?')} {nxt.get('at', '')},"
          f" raise by {nxt.get('ask_by', '?')}. In the same message as 0/1/S:")
@@ -784,7 +775,7 @@ def main() -> int:
     full = args.full or args.everything
 
     global _scale
-    b = B.load()
+    b = B.load(track_base=False)
     if args.item or args.ticket:
         code = _whole(b, args.item or [], args.ticket or [])
         print("\n".join(_lines))
@@ -800,10 +791,12 @@ def main() -> int:
                 delta_data = json.loads(dpath.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 delta_data = None
+    # Precompute scale-invariant summaries once before the budget-retry loop.
+    pre = _precompute_board(b, args.items_only, delta_data)
     # --full is meant to be long; only the default print is held to the budget.
     for _scale in SCALES if not full else (1.0,):
         _lines.clear()
-        code = _board(b, args, full, delta_data, expand_all=bool(args.scouted))
+        code = _board(b, args, full, delta_data, expand_all=bool(args.scouted), pre=pre)
         if sum(len(x.encode("utf-8")) + 1 for x in _lines) <= BUDGET:
             break
     print("\n".join(_lines))
@@ -1129,13 +1122,40 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
     return expand
 
 
+def _precompute_board(b: dict, items_only: bool, delta: dict | None) -> dict:
+    """Compute scale-invariant audit, calendar, scout, and prioritization state once."""
+    rep = audit.Report()
+    for check in audit.CHECKS + plugins.audit_checks():
+        check(b, rep)
+    pre: dict = {
+        "seen_info": scout.load_seen(),
+        "audit_report": rep,
+    }
+    if delta is None:
+        pre["pre_sync"] = scout.pre_room_sync(b)
+    if not items_only and delta is None:
+        pre["mcps"] = targets.configured_mcps()
+        pre["active_canvases"] = targets.active_canvases(b)
+        prio_cfg = prioritize.config() if settings.prioritization() else {}
+        pre["prio_cfg"] = prio_cfg
+        pre["prio_next"] = prioritize.next_round(prio_cfg) if prio_cfg else {}
+        pre["standup_notes"] = calendar_sync.standup_notes(b)
+        pre["unread_notes"] = calendar_sync.unread_notes(b)
+        pre["unfolded_rooms"] = calendar_sync.unfolded_room_notes(b)
+        pre["huddle_stale"] = scout.huddle_stale_today(b)
+    return pre
+
+
 def _board(
     b: dict,
     args: argparse.Namespace,
     full: bool,
     delta: dict | None = None,
     expand_all: bool = False,
+    pre: dict | None = None,
 ) -> int:
+    if pre is None:
+        pre = _precompute_board(b, args.items_only, delta)
     all_items = B.items(b)
     open_items = [(t, i) for t, i in all_items if B.is_open(i)]
     by_state: dict[str, int] = {}
@@ -1144,7 +1164,7 @@ def _board(
 
     _out("BOARD DIGEST  (state/board.json, read-only)")
     _out(f"checked_at: {b.get('checked_at', 'never')}  ({_age(b.get('checked_at', ''))})")
-    seen_info = scout.load_seen()
+    seen_info = pre["seen_info"]
     s_clean = str(seen_info.get("verified_clean_at") or "")
     if s_clean and s_clean > str(b.get("checked_at") or ""):
         _out(f"scout_verified_clean_at: {s_clean}  ({_age(s_clean)}, zero changes in Asana/Slack)")
@@ -1160,9 +1180,7 @@ def _board(
     _out()
 
     # What the last sweep left behind, printed before anything else it might read.
-    rep = audit.Report()
-    for check in audit.CHECKS + plugins.audit_checks():
-        check(b, rep)
+    rep = pre["audit_report"]
     audit_refs: set[str] = set()
     if rep.total:
         _out(f"OUT OF DATE ({rep.total}) -- fix these in this sweep, they are not warnings")
@@ -1182,7 +1200,7 @@ def _board(
         if delta is not None:
             delta_refs = _delta_plan(b, delta) | audit_refs
         else:
-            _sweep_plan(b)
+            _sweep_plan(b, pre=pre)
 
     if not args.items_only:
         sessions = b.get("sessions") or []
@@ -1320,7 +1338,7 @@ def _board(
 
     prep_sync_on = bool(
         (delta and isinstance(delta.get("pre_room_prep_sync"), dict) and delta["pre_room_prep_sync"].get("active"))
-        or (delta is None and bool((scout.pre_room_sync(b) or {}).get("active")))
+        or (delta is None and bool((pre.get("pre_sync") or {}).get("active")))
     )
     for t in b.get("tickets", []):
         ref = str(t.get("ref") or t.get("id") or "?")
