@@ -189,8 +189,9 @@ fi
 # Skip creating a duplicate in ~/Applications when /Applications/$NAME.app was
 # already installed from the .dmg or .pkg.
 if [[ "$(uname -s)" == Darwin ]]; then
-  if [[ -d "/Applications/$NAME.app" && ! -d "$APP" ]]; then
-    xattr -dr com.apple.quarantine "/Applications/$NAME.app" 2>/dev/null || true
+  if [[ -f "$DIR/core/.bundle-version" ]]; then
+    print -r -- "Keeping the packaged app ($VER)"
+  elif [[ -d "/Applications/$NAME.app" && ! -d "$APP" ]]; then
     print -r -- "using /Applications/$NAME.app ($VER)"
   elif command -v osacompile >/dev/null 2>&1; then
     rm -rf "$APP"
@@ -203,7 +204,6 @@ PY
 )"
     osacompile -o "$APP" -e "$APPLESCRIPT"
     [[ -f "$DIR/packaging/icon.icns" ]] && cp "$DIR/packaging/icon.icns" "$APP/Contents/Resources/applet.icns"
-    xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
     touch "$APP"
     print -r -- "built $APP ($VER)"
   fi
@@ -240,5 +240,5 @@ print -r -- "  $CMD            open the page and see where you are"
 print -r -- "  $CMD refresh    go and see what moved (the first one builds the board)"
 print -r -- "  $CMD 4          finish item 4"
 print -r -- "  $CMD scripts    list client workflow scripts"
-print -r -- "  $CMD package    build distributable macOS .dmg / .pkg / .zip"
+print -r -- "  $CMD package    build local test macOS .dmg / .pkg / .zip"
 print -r -- "  $CMD morning    sweep every weekday morning (optional, spends tokens)"

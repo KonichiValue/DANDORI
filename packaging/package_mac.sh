@@ -125,9 +125,13 @@ exec "$TARGET/bin/DANDORI" open
 LAUNCH
 chmod +x "$APP_BUNDLE/Contents/Resources/launch_dandori.sh"
 
-# Ad-hoc sign the bundle so macOS Gatekeeper / LaunchServices accepts it cleanly.
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
-touch "$APP_BUNDLE"
+# Local build only. Direct distribution requires a separate Developer ID export.
+codesign --force --sign - --options runtime "$APP_BUNDLE"
+codesign --verify --strict --deep "$APP_BUNDLE"
+if [[ "${1:-}" == "--app-only" ]]; then
+  print -r -- "Staged local app for signing."
+  exit 0
+fi
 
 # 4. Build the drag-and-drop Disk Image (.dmg)
 DMG_PATH="$DIST/$APP_NAME-$VER.dmg"
@@ -148,7 +152,6 @@ cp -R "$APP_BUNDLE" "$PKG_ROOT/Applications/$APP_NAME.app"
 cat >"$PKG_SCRIPTS/postinstall" <<'POST'
 #!/bin/zsh
 set -euo pipefail
-xattr -dr com.apple.quarantine "/Applications/DANDORI.app" 2>/dev/null || true
 USER_NAME="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
 if [[ -n "$USER_NAME" && "$USER_NAME" != "root" && "$USER_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
   USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
@@ -189,8 +192,8 @@ print -r -- "6. Building zip archive: ${ZIP_PATH#$REPO/}..."
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 
 print -r -- ""
-print -r -- "Done! Distributable packages in dist/:"
+print -r -- "Local test builds only. For distribution, follow packaging/RELEASE.md:"
 print -r -- "  • dist/$APP_NAME-$VER.dmg   (drag DANDORI.app to Applications)"
 print -r -- "  • dist/$APP_NAME-$VER.pkg   (double-click macOS Installer wizard)"
-print -r -- "  • dist/$APP_NAME-$VER.zip   (ready to drop in Slack or GitHub Releases)"
+print -r -- "  • dist/$APP_NAME-$VER.zip   (local testing only)"
 print -r -- "  • dist/$APP_NAME.app        (self-bootstrapping application bundle)"

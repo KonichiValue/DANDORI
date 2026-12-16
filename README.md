@@ -35,11 +35,14 @@ Check three things first:
 
 Grab a coffee (~15 minutes, mostly clicking "Approve" in browser tabs).
 
-### Option A: Drag-and-drop Mac App (zero Terminal)
+### Option A: Signed Mac app
 
-1. Download **`DANDORI.dmg`** (or **`DANDORI.pkg`**) from [Releases](https://github.com/KonichiValue/DANDORI/releases) or Slack.
-2. Drag **DANDORI** into **Applications** and open it (or double-click **`DANDORI.pkg`** for a guided macOS installer).
-3. It installs into `~/Projects/DANDORI`, wires up Cursor, Claude Code, and Claude Desktop automatically, starts the local background server, and opens the setup page in your browser.
+1. Open [Releases](https://github.com/KonichiValue/DANDORI/releases). Under **Assets**, look for `DANDORI-<version>-notarized.zip`.
+2. If no signed ZIP appears, ask the maintainer. Skip older disk images, installer packages and GitHub source archives.
+3. Unzip it, drag **DANDORI.app** to **Applications**, then open it. Keep macOS security settings unchanged.
+4. If macOS blocks the app, stop and share the warning and version with your IT team.
+
+DANDORI needs Python 3.9 or newer. Setup uses `~/Projects/DANDORI`. Back up existing work before switching from a source checkout.
 
 ### Option B: One line in Terminal
 
@@ -66,7 +69,7 @@ One page, seven green ticks, zero guesswork.
 3. **Connect Asana, Slack, Google & Notion.** Enable all four at [hub.ai.ktl.net](https://hub.ai.ktl.net) (**MCP gateway -> My servers**), then click **Connect them** and approve each browser tab.
 4. **Answer the setup questions.** Type your client's name (short code, terminal command, and standup title auto-fill), paste your Asana project link (both modern `/1/.../project/<gid>` and legacy `/0/<gid>` URLs work), and click **Save my answers**.
 5. **Teach it your house style.** Edit your playbook right on the page (and click **Auto-fill Asana & Slack IDs**).
-6. **Install the app.** Already green if you used the `.dmg`, `.pkg`, or `install.sh`.
+6. **Install the app.** The Mac app or `install.sh` completes this step.
 7. **Build your board.** Click **Run the first refresh** (5 to 10 minutes while it reads your open world).
 
 Your client settings (`0600` local permissions), house style, scripts, and board live in `clients/<client>/`, which git ignores completely.
@@ -104,7 +107,7 @@ See [core/setup/QUESTIONS.md](core/setup/QUESTIONS.md) for every field in `confi
 
 | You see | Do this |
 |---|---|
-| `Permission denied (publickey)` on `git clone` | Use `DANDORI.dmg` or `DANDORI.pkg` instead, or use the HTTPS `bootstrap.sh` command above. |
+| `Permission denied (publickey)` on `git clone` | Use the signed ZIP if available, or use the HTTPS `bootstrap.sh` command above. |
 | *Asana* or *Slack* needs sign-in | Click the sync pill in the header and press **Sign in** next to Asana & Slack (or run `DANDORI mcp`). |
 | Database replica expired | Click the sync pill and press **Log in** next to Database replica. |
 | 1Password / credential error | Unlock 1Password and try again. Still stuck? Check step 2 on `/setup` (**#litellm**). |
@@ -114,7 +117,7 @@ See [core/setup/QUESTIONS.md](core/setup/QUESTIONS.md) for every field in `confi
 ### Updating & Packaging
 
 - **Update to latest:** `~/Projects/DANDORI/bootstrap.sh` (updates `core/` for both git checkouts and `.dmg`/`.pkg` installs, never touches `clients/`).
-- **Build `.dmg` / `.pkg` / `.zip` for another CDL:** `DANDORI package` (verifies zero personal data before bundling).
+- **Local testing only:** `DANDORI package`. Maintainers can [sign and notarize a release](packaging/RELEASE.md).
 - **Deep dive:** Read [GUIDE.md](GUIDE.md) for the architecture and [AGENTS.md](AGENTS.md) for the AI rulebook.
 
 ---
