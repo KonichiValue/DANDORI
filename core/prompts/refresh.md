@@ -207,7 +207,7 @@ stayed invisible here because only the incremental gate was run.
    it stays invisible forever to a date-filtered query because it never moves
    again. The census is the only thing that catches that, so it runs first and it
    runs unfiltered. **Fetch it with
-   `opt_fields=completed,assignee.name,memberships.section.name,custom_fields.name,custom_fields.display_value`**
+   `opt_fields=completed,due_on,assignee.name,memberships.section.name,custom_fields.name,custom_fields.display_value`**
    so this one call also carries, for every ticket, the fields step 2 writes into
    `asana`: the current Status (the custom field named literally `Status`, read
    from its `display_value`, whatever values the client's project uses; not the
@@ -264,10 +264,20 @@ Against that combined set:
   has an open item**. A ticket open in Asana belongs on the board even when
   nothing needs the owner today, and the gate only tells you which of them to
   actually re-read this time: it never decides whether one belongs.
-- For **every** ticket on the board, refresh `asana` from the census every sweep,
+- For tickets kept because work remains after reassignment, use step 0b on
+  a full sweep. A section rename can leave `modified_at` unchanged. On a delta,
+  use the field changes supplied by the scout. Keep the existing ticket and
+  item numbers. Never use this check to add someone else's ticket.
+- When the next check or decision changes, rewrite `where_it_stands` and
+  the affected `progress_note`, `steps` and `closes_when`. State what remains
+  and who owns it. Keep check logs, previous chase dates and unrelated routine
+  work out of the short answer. The card reads the next check from `chase_on`.
+- For **every** ticket on the board, refresh `asana` from the census or 0b every sweep,
   not only the ones the gate flagged: `status` (the custom field named `Status`,
   read from its `display_value`), `section`, `priority`, `category`, `severity`,
-  `assignee`, `completed`. These are what Asana says, not your reading of it, and
+  `assignee`, `completed`, `due_on`. Record a new deadline even if the board
+  lacks the field. Clear it when Asana explicitly returns null. Do not treat
+  a requested date as a promised release. These are what Asana says, and
   the page prints them under Asana's own field names. The census already carries
   all of them in one call, so trueing up every ticket's Status costs nothing, and
   a status the page shows must match the ticket the moment the owner opens it, so
@@ -645,6 +655,23 @@ clean operational alternative exists and a fix is warranted, do not push back
 for its own sake, and phrase the proposal in measured terms ("check the fix
 approach and impact with engineering") rather than promising an unconditional
 build before refinement.
+
+**Before adding work, match the conversation, including closed items.**
+Check the build and client ticket IDs, earlier investigation, workflow bot posts,
+and replies in the same thread. A reply to a submitted request belongs on its
+original item. Reopen that number, retain sent drafts and append the new draft.
+Do not open another request. When a closed investigation informs a new estimate,
+state what the investigation settled, who closed it, and what remains for the
+usual review. Never imply a new escalation without evidence.
+
+**POSTED IT** is evidence of a send, even if the task timestamp did not move.
+Check the saved item again before applying your patch. Reconcile the ticket
+summary, internal build, gates, latest thread, brief, steps and any speaking line
+that still promises that send. Do not wait for the next meeting to correct it.
+Keep a `pending_reply` while other drafts remain; clear it once that person answers.
+Use the exact Slack reply or Asana comment permalink as `source_url`. If a timeline
+row already describes that message using a thread or task link, correct that row
+in place. Do not add another paraphrase. A thank-you without a request needs no reply.
 
 One exception: before clearing a draft, check whether it was already sent. A
 draft with `"sent": true` was marked by the owner's own press of Posted it, so

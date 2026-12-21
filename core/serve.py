@@ -41,6 +41,7 @@ import io_util
 import keep
 import mcp_server
 import notify
+import people
 import quick_edit
 import render
 import render_desk
@@ -250,7 +251,9 @@ def manifest() -> dict:
 
 
 render_lock = threading.Lock()
-_md_rendered_sig: tuple[int, int] | None = None
+_md_rendered_sig: tuple | None = None
+_pending_rebuild: threading.Timer | None = None
+_post_undo: dict[str, tuple] = {}
 _renderer_sig: tuple | None = None
 _html_cache: dict = {
     "key": None,
@@ -339,7 +342,7 @@ def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
     cache_key = _render_cache_key(renderer_sig)
     auth = (KEY, BOOT)
 
-    if not force and _html_cache["key"] == cache_key and html_path.exists():
+    if not force and _html_cache["key"] == cache_key and html_path.exists() and md_path.exists():
         if _html_cache["auth"] != auth:
             served = (
                 _html_cache["raw"]
@@ -356,16 +359,18 @@ def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
     data = board.load(BOARD, track_base=False)
     io_util.ensure_private_dir(settings.OUTPUT_DIR)
     render_desk.load_asks(ASKS)
-    glossed = render.apply_glossary(copy.deepcopy(data))
+    glossed = render.apply_glossary(data)
     html_text = render_desk.render(glossed)
     io_util.atomic_write_text(html_path, html_text, mode=0o600)
 
-    bsig = _file_sig(BOARD)
-    if force or bsig is None or not md_path.exists() or _md_rendered_sig != bsig:
+    # Use the inputs from before the read. A concurrent write must invalidate
+    # both pages, including an answer or calendar update without a board edit.
+    md_sig = (cache_key[0], cache_key[2], *cache_key[4:])
+    if force or not md_path.exists() or _md_rendered_sig != md_sig:
         render_desk_md.load_asks(ASKS)
-        md_text = render_desk_md.render(glossed)
+        md_text = render_desk_md.render(glossed, people_loaded=True)
         io_util.atomic_write_text(md_path, md_text, mode=0o600)
-        _md_rendered_sig = bsig
+        _md_rendered_sig = md_sig
 
     served = (
         html_text.replace("__DESK_KEY__", KEY)
@@ -458,6 +463,29 @@ TICK_FIELDS = (
 )
 
 
+def _queue_rebuild() -> None:
+    """Coalesce rapid clicks. A page load before the timer fires also fills the cache."""
+    global _pending_rebuild
+    if _pending_rebuild:
+        _pending_rebuild.cancel()
+    _pending_rebuild = threading.Timer(0.35, rebuild)
+    _pending_rebuild.daemon = True
+    _pending_rebuild.start()
+
+
+def _move_reply(data: dict, ticket: dict, offset: int, previous: str) -> dict:
+    reply = {"previous": previous, **drawn()}
+    _queue_rebuild()
+    try:
+        render_desk.load_asks(ASKS)
+        reply["views"] = render_desk.move_views(data, ticket, offset)
+    except Exception as exc:
+        # The save already succeeded. Never prompt the owner to post again.
+        print(f"Could not redraw move: {exc}", file=sys.stderr, flush=True)
+        reply["redraw"] = True
+    return reply
+
+
 def tick_from_page(body: dict) -> tuple[int, dict]:
     """Move one job from the page in-process under `render_lock`, matching `./core/tick.py`."""
     n = str(body.get("n", "")).strip()
@@ -479,15 +507,28 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
     step_str = str(body.get("step", "")).strip()
     if verb == "step" and not step_str.isdigit():
         return 400, {"error": "say which step"}
+    try:
+        offset = max(-52, min(52, int(body.get("week", 0))))
+    except (ValueError, TypeError):
+        return 400, {"error": "which week?"}
     if verb == "undo" and body.get("before"):
-        return undo_tick(n, body["before"])
+        return undo_tick(n, body["before"], offset)
 
     with render_lock:
-        current = board.load(BOARD, track_base=False)
-        _, item = board.by_id(current, n)
+        previous = render.stamp()
+        current = board.load(BOARD)
+        ticket, item = board.by_id(current, n)
         if item is None:
             return 404, {"error": f"there is no job {n}"}
         before = {fld: copy.deepcopy(item.get(fld)) for fld in TICK_FIELDS if fld in item}
+        if verb == "posted":
+            drafts = board.drafts(item)
+            if not 1 <= int(k) <= len(drafts) or not board.unsent(drafts[int(k) - 1]):
+                return 409, {"error": "that draft is no longer open. Reload to see the latest ticket."}
+            if body.get("board") and body["board"] != render.stamp(False):
+                return 409, {"error": "the board changed. Reload before marking this draft."}
+            asana = ticket.get("asana") or {}
+            prior_status = (asana.get("status_should"), asana.get("status_why"))
         ok, err, after_data = tick.apply_move(
             [n],
             note=note if verb in ("done", "sent", "dropped", "waiting") else "",
@@ -498,13 +539,14 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
             undo=(verb == "undo") or (verb == "step" and bool(body.get("off"))),
             draft=int(k) if verb == "posted" else None,
             step_num=int(step_str) if verb == "step" else None,
-            rebuild_fn=lambda: _rebuild_unlocked(force=True),
+            data=current,
+            rebuild_fn=lambda: None,
             remind=True,
         )
         if not ok:
             return 500, {"error": err[-300:] or "tick failed"}
 
-        _, after_item = board.by_id(after_data or {}, n)
+        ticket, after_item = board.by_id(after_data, n)
         said = {
             "done": f"{n} done",
             "sent": f"{n} sent",
@@ -514,7 +556,12 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
             "undo": f"{n} is back with you",
             "step": f"Step {step_str} on {n} {'back to do' if body.get('off') else 'done'}",
         }.get(verb) or posted_said(n, item=after_item)
-        reply: dict = {"said": said, "before": before, **drawn()}
+        reply: dict = {"said": said, "before": before}
+        if verb == "step" and before.get("state", "todo") == after_item.get("state", "todo"):
+            _queue_rebuild()
+            reply.update(previous=previous, **drawn())
+        else:
+            reply.update(_move_reply(after_data, ticket, offset, previous))
         if verb == "step":
             if (
                 render.item_state(after_item or {})["closed"]
@@ -524,21 +571,41 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
                 reply["said"] = f"All steps done. {n} closed"
         if verb == "posted":
             reply["steps"] = ticked_steps(n, before.get("steps_done"), item=after_item)
-    if verb == "posted" and settings.auto_asana_status():
-        threading.Thread(target=sync_owned_asana_bg, daemon=True).start()
+            reply["status"] = render.item_state(after_item)
+            asana = ticket.get("asana") or {}
+            posted_status = (asana.get("status_should"), asana.get("status_why"))
+            # Keep the actual undo snapshot on the server. A delayed undo must
+            # never discard another draft or change a newer status request.
+            token = secrets.token_hex(12)
+            _post_undo[n] = (token, before, prior_status, posted_status,
+                             {f: after_item.get(f) for f in TICK_FIELDS})
+            reply["before"] = {"post": token}
+            if (settings.auto_asana_status() and posted_status != prior_status
+                    and asana_status.desired_owned_status(ticket)):
+                # Let the six-second Undo expire before syncing this ticket.
+                sync = threading.Timer(7, sync_owned_asana_bg, args=(str(ticket["id"]), posted_status))
+                sync.daemon = True
+                sync.start()
     return 200, reply
 
 
-def sync_owned_asana_bg() -> None:
-    """Sync Asana Status on any owned ticket whose Status fell behind."""
+def sync_owned_asana_bg(gid: str, posted_status: tuple) -> None:
+    """A posted draft can only change its own ticket's status."""
     if not settings.auto_asana_status():
         return
     try:
-        moved = asana_status.sync_owned_statuses()
-        if moved:
-            rebuild(force=True)
-    except Exception:  # noqa: BLE001
-        pass
+        ticket = asana_status.find(board.load(BOARD, track_base=False), gid)
+        asana = (ticket or {}).get("asana") or {}
+        if posted_status != (asana.get("status_should"), asana.get("status_why")):
+            return  # Undo or another edit superseded the request.
+        if ticket and asana_status.desired_owned_status(ticket) == posted_status[0]:
+            result = asana_status.set_status(gid)
+            if result.get("error"):
+                print(f"Asana status sync: {result['error']}", file=sys.stderr, flush=True)
+            else:
+                rebuild()
+    except Exception as exc:
+        print(f"Asana status sync: {exc}", file=sys.stderr, flush=True)
 
 
 def ticked_steps(n: str, had, item: dict | None = None) -> list[int]:
@@ -571,15 +638,31 @@ def posted_said(n: str, item: dict | None = None) -> str:
     return f"Posted. {left} more to send on {n}"
 
 
-def undo_tick(n: str, before: dict) -> tuple[int, dict]:
+def undo_tick(n: str, before: dict, offset: int = 0) -> tuple[int, dict]:
     """Put a job back the way it was a moment ago in-process under `render_lock`."""
     if not isinstance(before, dict):
         return 400, {"error": "nothing to put back"}
     with render_lock:
+        previous = render.stamp()
         b = board.load(BOARD)
-        _, item = board.by_id(b, n)
+        ticket, item = board.by_id(b, n)
         if item is None:
             return 404, {"error": f"there is no job {n}"}
+        if "post" in before:
+            saved = _post_undo.get(n)
+            if not saved or before["post"] != saved[0] or any(
+                item.get(f) != value for f, value in saved[4].items()
+            ):
+                return 409, {"error": "the job changed since posting. Reload to check it."}
+            _, before, prior_status, posted_status, _ = saved
+            asana = ticket.get("asana") or {}
+            keys = ("status_should", "status_why")
+            if posted_status == tuple(asana.get(k) for k in keys):
+                for key, value in zip(keys, prior_status):
+                    if value is None:
+                        asana.pop(key, None)
+                    else:
+                        asana[key] = value
         for fld in TICK_FIELDS:
             if fld in before and before[fld] is not None:
                 item[fld] = copy.deepcopy(before[fld])
@@ -599,8 +682,9 @@ def undo_tick(n: str, before: dict) -> tuple[int, dict]:
             board.save(b, BOARD)
         except ValueError as exc:
             return 409, {"error": str(exc)[:300]}
-        _rebuild_unlocked(force=True)
-        reply = {"said": f"{n} put back", **drawn()}
+        _post_undo.pop(n, None)
+        people.load(b)
+        reply = {"said": f"{n} put back", **_move_reply(b, ticket, offset, previous)}
     notify.sync_reminders_bg()
     return 200, reply
 

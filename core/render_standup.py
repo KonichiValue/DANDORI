@@ -26,6 +26,7 @@ import render_milestone
 import settings
 from render import (
     SPARK,
+    post_update,
     ai_split_btn,
     ask_block,
     asset,
@@ -610,10 +611,13 @@ def needs(t: dict, spoken: bool) -> str:
     )
 
 
-def render_ticket(t: dict, ident: str, desk_id: str, since: str) -> str:
+def render_ticket(t: dict, ident: str, desk_id: str, since: str, checked_at: str = "") -> str:
     prep = t.get("prep") or {}
     no_ask = prep.get("client_ask_needed") is False and not prep.get("decisions")
     unknowns = prep.get("unknowns", [])
+    update = post_update(t, checked_at)
+    if update:
+        unknowns = [update + " Check the script before promising another message.", *(unknowns or [])]
     warn = ""
     if unknowns:
         rows = "".join(f"<li>{esc(u)}</li>" for u in unknowns)
@@ -1261,7 +1265,8 @@ def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool) -> st
     huddle = render_huddle(board)
     also = render_also(board, sess, ids)
     cards = "".join(
-        render_ticket(t, ids[t.get("ref", "")], desk_ids.get(t.get("ref", ""), ""), since)
+        render_ticket(t, ids[t.get("ref", "")], desk_ids.get(t.get("ref", ""), ""), since,
+                      board.get("checked_at"))
         for t in tickets
     )
     stale_note = (

@@ -122,6 +122,17 @@ def check_freshness(b: dict, rep: Report) -> None:
     because a thread looked at today clears even when nothing new was said in it.
     """
     for ticket in b.get("tickets", []):
+        active = [i for i in ticket.get("items", []) if B.is_open(i)]
+        if active:
+            summary = str(ticket.get("where_it_stands") or "")
+            dates = {(i.get("waits_on") or {}).get("chase_on") for i in active}
+            chases = re.findall(r"\bchase(?: on| by)?[: ]+\s*(\d{4}-\d\d-\d\d)", summary, re.I)
+            if any(day not in dates for day in chases):
+                rep.add("Outdated ticket summaries",
+                        f"  {ticket.get('ref')}: the summary quotes a different chase date from the open items.")
+            if re.match(r"^\s*(?:\[[^]]+\]\s*)?freshness check:", summary, re.I):
+                rep.add("Outdated ticket summaries",
+                        f"  {ticket.get('ref')}: replace the check log with the current decision and next step.")
         events = ticket.get("events") or []
         newest = max((as_date(e.get("on")) for e in events if as_date(e.get("on"))), default=None)
         if newest is None:

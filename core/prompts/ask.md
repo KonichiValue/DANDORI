@@ -142,6 +142,12 @@ means rewrite the whole list that way, not reword the one line. "I did step 1"
 is `./core/tick.py N --step 1`, which strikes it through on the page; a step they
 already ticked is in `steps_done`, so do not tell them to do it again.
 
+Before drafting an engineering request, check earlier investigations and
+workflow posts by topic as well as by ticket ID. A closed investigation is
+background: state what it resolved and what the usual review still needs to
+answer. Use the existing thread and item for follow-ups. Never revive a sent
+draft or ask a second team to repeat work without a new reason.
+
 **Make it in one step, because the owner is watching a spinner while you work.**
 The board is a large JSON file and the item you want is somewhere in the middle
 of it, so find it by its number and never by its line number:

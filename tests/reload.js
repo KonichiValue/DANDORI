@@ -358,6 +358,46 @@ async function run() {
       `badge read "${badge.textContent}", wanted "1"`);
   }
 
+  // A post can move a job to a different day. Redraw from the saved
+  // response, including the remaining draft buttons and the current week.
+  for (const editing of [false, true]) {
+    const page = makePage({ stamp: "AAA" });
+    await settle();
+    const doc = page.sandbox.document;
+    const swaps = [];
+    for (const id of ["week", "todo", "t-test"]) {
+      page.ids[id] = element({
+        id, dataset: { offset: "1" },
+        querySelector: () => id === "t-test" && editing ? element() : null,
+        replaceWith: (next) => swaps.push(next.id),
+      });
+    }
+    doc.createElement = () => {
+      const node = element();
+      Object.defineProperty(node, "innerHTML", {
+        set(value) { this.firstElementChild = element({ id: value }); },
+      });
+      return node;
+    };
+    const btn = element({ dataset: { posted: "59", draft: "2", after: "more" } });
+    btn.classList.contains = (s) => s === "posted";
+    page.sandbox.reply = {
+      said: "Posted", stamp: "CCC", board: "B2", previous: "AAA",
+      status: { state: "waiting", label: "Waiting", tone: "blue", closed: false },
+      views: { id: "t-test", ticket: "t-test", todo: "todo", week: "week", mine: 0 },
+    };
+    const ev = { target: { closest: (s) => s === "button.posted,button.posted-more" ? btn : null },
+      preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} };
+    doc.clicks.forEach((fn) => fn(ev));
+    await settle();
+    const sent = page.sandbox.fetchCalls.find((c) => c.url === "/api/tick");
+    check("Posted it sends the displayed week and board revision",
+      sent && JSON.parse(sent.opts.body).week === 1 && JSON.parse(sent.opts.body).board === "B1",
+      "lost the selected week or draft revision");
+    check(editing ? "a post keeps an active editor" : "a post refreshes the week, list and ticket together",
+      swaps.join(",") === (editing ? "week" : "week,todo,t-test"), swaps.join(","));
+  }
+
   // A sign-in walk is progress, not a fault: the run buttons wait for it, the
   // Log in button says it is working, and the page keeps watching for its end.
   {

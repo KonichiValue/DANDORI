@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -67,6 +68,7 @@ from render import (
     people_json,
     pill,
     plain,
+    post_update,
     script_json,
     script_meta,
     script_session,
@@ -496,18 +498,19 @@ def asana_chips(t: dict) -> str:
         ("assignee", "Assignee"),
         ("section", "Section"),
     )
-    # An assignee who is not the owner is worth flagging. With no name set up
-    # yet there is nothing to compare against, so nothing is flagged.
-    first = settings.first_name()
+    # Waiting on someone else's ticket is normal. Only flag a mismatch when
+    # there is work for the owner to do, and never apply the warning panel CSS.
+    mine = any(state_of(i)["state"] == "todo" for i in t.get("items", []))
     for key, label in labelled:
         if not a.get(key):
             continue
-        odd = key == "assignee" and bool(first) and first not in a[key]
+        odd = (key == "assignee" and mine and settings.owner_name()
+               and a[key].strip().lower() not in settings.owner_aliases())
         if key == "status":
             bits.append(status_chips(t))
             continue
         bits.append(
-            f'<span class="tk-chip{" warn" if odd else ""}">'
+            f'<span class="tk-chip{" tk-reassigned" if odd else ""}">'
             f"<b>{label}</b>{esc(a[key])}</span>"
         )
     return "".join(bits)
@@ -778,8 +781,10 @@ def render_ticket(
     raise_label: str = "Raise at standup",
     sess: dict | None = None,
     index: dict[str, dict] | None = None,
+    checked_at: str = "",
 ) -> str:
     internal = t.get("internal_ticket") or {}
+    update = post_update(t, checked_at)
     # The warning belongs beside the link it is about. With a build strip that
     # link has moved into Where it stands, and the warning goes with it.
     keep_in = (
@@ -794,7 +799,15 @@ def render_ticket(
     if mine:
         posture, tone = pill(f"{mine} with you", "red"), "mine"
     elif open_n:
-        posture, tone = pill("Nothing on you", "blue"), "theirs"
+        waiting = [i for i in t.get("items", []) if i.get("state") == "waiting"]
+        dates = [(i.get("waits_on") or {}).get("chase_on") for i in waiting]
+        first = min((d for d in dates if d), default="")
+        label = "On hold"
+        if waiting:
+            label = f"{len(waiting)} waiting"
+            if first:
+                label += f" · Check {day_words(first)}"
+        posture, tone = pill(label, "blue"), "theirs"
     else:
         posture, tone = pill("Clear", "green"), "clear"
 
@@ -850,7 +863,7 @@ def render_ticket(
        if isinstance((t.get("prep") or {}).get("issue"), list) and t["prep"]["issue"] else ""}
 
       {section("Where it stands",
-               f'<p class="status">{esc(t.get("where_it_stands"))}</p>'
+               f'<p class="status">{esc(update or t.get("where_it_stands"))}</p>'
                + build_strip(internal),
                role="key",
                hint="both sides" if internal.get("build") else "the short answer")}
@@ -1318,13 +1331,7 @@ def ticket_group(t: dict) -> str:
     return "clear"
 
 
-def render(data: dict) -> str:
-    today = settings.now().date()
-    pretty = today.strftime("%a %-d %b")
-    # Who the board's names are, first, so every holder below is said one way.
-    people.load(data)
-    item_index = index_items(data.get("tickets", []))
-
+def ordered_tickets(data: dict, item_index: dict) -> list[dict]:
     # Tickets you owe something on come first. Everything open stays on the page.
     def ticket_order(t: dict) -> tuple:
         """Cards in the order the owner should work them, not the order they arrived.
@@ -1348,11 +1355,39 @@ def render(data: dict) -> str:
             min((i.get("id", 99) for i in t.get("items", [])), default=99),
         )
 
-    tickets = sorted(data.get("tickets", []), key=ticket_order)
+    return sorted(data.get("tickets", []), key=ticket_order)
+
+
+def move_views(data: dict, ticket: dict, offset: int) -> dict:
+    """Draw the affected card, list and visible week from one saved snapshot."""
+    index = index_items(data["tickets"])
+    tickets = ordered_tickets(data, index)
+    refs = {t["ref"]: anchor(t["ref"]) for t in tickets if ticket_group(t) != "closed"}
+    soon = next_live(data)
+    ident = anchor(ticket["ref"])
+    # Gloss only the changed card. Never mutate the board held by the writer.
+    card = copy.deepcopy(ticket)
+    apply_glossary({"tickets": [card], "glossary": data.get("glossary")})
+    return {
+        "id": ident,
+        "ticket": render_ticket(card, ident, f'Raise at {soon.get("name", "standup").lower()}',
+                                soon, index, data.get("checked_at")),
+        "week": render_week.render(data, tickets, refs, offset),
+        "todo": render_track(tickets, refs, soon),
+        "mine": sum(state_of(i)["state"] == "todo" for _, i in B.items(data)),
+    }
+
+
+def render(data: dict) -> str:
+    today = settings.now().date()
+    pretty = today.strftime("%a %-d %b")
+    people.load(data)
+    item_index = index_items(data.get("tickets", []))
+    tickets = ordered_tickets(data, item_index)
     # "Raise at the onsite" and "Raise at standup" are different instructions,
     # so the pill says which room it means.
-    raise_label = f'Raise at {next_live(data).get("name", "standup").lower()}'
     soon = next_live(data)
+    raise_label = f'Raise at {soon.get("name", "standup").lower()}'
 
     groups: dict[str, list[dict]] = {"live": [], "clear": [], "closed": []}
     for t in tickets:
@@ -1366,7 +1401,7 @@ def render(data: dict) -> str:
 
     def cards_for(rows: list[dict]) -> str:
         return "".join(
-            render_ticket(t, refs[t.get("ref", "")], raise_label, soon, item_index)
+            render_ticket(t, refs[t.get("ref", "")], raise_label, soon, item_index, data.get("checked_at"))
             for t in rows
         )
 

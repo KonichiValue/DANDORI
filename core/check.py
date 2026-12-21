@@ -302,6 +302,18 @@ def scout_delta_holds() -> list[str]:
     ] or ["tests/scout_delta.py failed"]
 
 
+def board_updates_hold() -> list[str]:
+    bad = []
+    for name in ("board_duplicates.py", "posted_sync.py"):
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "tests" / name)],
+            capture_output=True, text=True, check=False, cwd=ROOT,
+        )
+        if done.returncode:
+            bad.append(f"{name}: {(done.stderr or done.stdout)[-600:]}")
+    return bad
+
+
 def installer_setup_holds() -> list[str]:
     """Installer scripts, setup validation, launchd safety, and `/setup` security hold."""
     done = subprocess.run(
@@ -825,6 +837,7 @@ CHECKS = (
     ("The page server stays on this Mac", local_server_stays_local),
     ("Installer and setup checks hold", installer_setup_holds),
     ("The background scout loses nothing and never loops", scout_delta_holds),
+    ("Board updates stay unique and posted drafts match the week", board_updates_hold),
     ("Security boundaries and safe I/O invariants hold", core_invariants_hold),
     ("Renderer XSS escaping and formatting invariants hold", render_security_holds),
     ("The local MCP bridge answers cleanly", mcp_server_holds),

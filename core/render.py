@@ -331,10 +331,8 @@ def jp_heavy(text: str) -> bool:
     line the owner reads out loud would put an English clause in the middle of a
     sentence they are speaking to the client.
     """
-    solid = [c for c in text if not c.isspace()]
-    if not solid:
-        return False
-    return sum(1 for c in solid if CJK.match(c)) / len(solid) > 0.4
+    solid = "".join(text.split())
+    return bool(solid) and len(CJK.findall(solid)) > len(solid) * 0.4
 
 
 class _GlossarySpec:
@@ -1379,6 +1377,27 @@ def draft_to(item: dict) -> str:
     return replier(live[0]) if live else ""
 
 
+def post_update(ticket: dict, checked_at: str) -> str:
+    """Show the owner's latest local move until a sweep reconciles the prose."""
+    if not checked_at:
+        return ""
+    updates = []
+    for item in ticket.get("items", []):
+        drafts = B.drafts(item)
+        sent = [n for n, d in enumerate(drafts, 1)
+                if not B.unsent(d) and str(d.get("sent_at") or "") > checked_at]
+        if not sent:
+            continue
+        state = item_state(item)
+        pending = list(dict.fromkeys(d["pending_reply"] for d in drafts if d.get("pending_reply")))
+        detail = state["label"]
+        if pending:
+            detail += ". Reply still due from " + ", ".join(pending)
+        label = "drafts" if len(sent) > 1 else "draft"
+        updates.append(f"Item {item['id']}: posted {label} {', '.join(map(str, sent))}. {detail}.")
+    return " ".join(updates)
+
+
 def after_posting(item: dict, k: int) -> tuple[str, str]:
     """What pressing Sent on draft `k` (1-based) does to the job, as (label, who).
 
@@ -1390,13 +1409,12 @@ def after_posting(item: dict, k: int) -> tuple[str, str]:
     rest = [d for i, d in enumerate(all_drafts, 1) if i != k and B.unsent(d)]
     if rest:
         return f"{len(rest)} more to send", ""
-    # Only the message going now decides who holds the job. Drafts sent days ago
-    # had their replies already, and joining every one of their names is how a
-    # long job came to wait on five people at once.
+    # Only carry replies from this batch. A final FYI must not close an
+    # outstanding request, or resurrect recipients from old sent history.
     going = [d for i, d in enumerate(all_drafts, 1) if i == k]
     owed = []
-    for d in going:
-        name = replier(d)
+    for i, d in enumerate(all_drafts, 1):
+        name = replier(d) if i == k else d.get("pending_reply")
         if name and name not in owed:
             owed.append(name)
     if owed:

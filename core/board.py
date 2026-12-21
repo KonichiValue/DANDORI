@@ -330,7 +330,10 @@ Every unsent draft carries a Sent bar on the page. Pressing it marks that draft
 `sent`, and once the last draft on the job has gone it moves the job: waiting on
 everyone a draft expects a reply from, or closed as `sent` when none does. So
 `reply_from` and `expects_reply` are how a writer says what happens after the
-message, and a step never says it. **Never write a `./tick.py` command, or any
+message, and a step never says it. While another draft remains unsent, `tick`
+keeps the first draft's outstanding recipient in `pending_reply`. The last
+post transfers those names into the job's wait and clears the temporary fields.
+**Never write a `./tick.py` command, or any
 other instruction for moving the job, into `steps`**: the owner would need a terminal
 for a thing the card does in one press, and audit.py flags it.
 
@@ -535,6 +538,7 @@ import json
 import os
 import re
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -587,9 +591,12 @@ def _remember(board: dict, text: str) -> None:
 def load(path: Path | None = None, track_base: bool = True) -> dict:
     path = path or BOARD
     if not path.exists():
-        return {"version": 1, "checked_at": "", "next_id": 1, "tickets": []}
-    text = path.read_text(encoding="utf-8")
-    board = json.loads(text)
+        # Two writers can both be the first to add a ticket.
+        board = {"version": 1, "checked_at": "", "next_id": 1, "tickets": []}
+        text = json.dumps(board)
+    else:
+        text = path.read_text(encoding="utf-8")
+        board = json.loads(text)
     if track_base and path == BOARD:
         _remember(board, text)
     return board
@@ -642,12 +649,14 @@ def save(board: dict, path: Path | None = None) -> None:
         # this one both land; see the module docstring.
         if disk is not None and base_text is not None and base_text != disk_text:
             base_obj = json.loads(base_text)
-            merged = merge(base_obj, board, disk)
+            mine = _without_replayed_jobs(base_obj, board, disk)
+            merged = merge(base_obj, mine, disk)
             _reconcile_moved_items(base_obj, board, disk, merged)
             _renumber_collisions(merged, disk)
         if disk is not None:
             vanished(disk, merged)
             keep_earlier(disk, merged)
+        _check_additions(disk or {}, merged)
         prune_ticked(merged)
         problems = check(merged)
         if problems:
@@ -680,7 +689,170 @@ def save(board: dict, path: Path | None = None) -> None:
 
 _MISSING = object()
 KEYED = {"tickets", "items", "milestones"}  # lists of records with an "id"
-LOGS = {"events", "history", "earlier"}  # append-mostly: keep both sides' additions
+LOGS = {"history", "earlier"}  # append-mostly: keep both sides' additions
+
+
+def active_match(rows: list, new: dict) -> dict | None:
+    """Only match identical active work on this ticket, never just a shared title.
+
+    Ignore allocated numbers and opening stamps, but keep real history and all
+    other fields, including waiting details, dependencies, steps and drafts.
+    """
+    def work(item):
+        body = dict(item)
+        body.pop("id", None)
+        body.pop("opened", None)
+        state = body.setdefault("state", "todo")
+        history = body.get("history")
+        if isinstance(history, list) and len(history) == 1 and isinstance(history[0], dict):
+            if history[0] == {"at": history[0].get("at"), "state": state, "note": "opened"}:
+                body.pop("history")
+        elif history == []:
+            body.pop("history", None)
+        return body
+
+    if not new.get("title") or not is_open(new):
+        return None
+    wanted = work(new)
+    return next((i for i in rows if i.get("title") == new["title"] and work(i) == wanted), None)
+
+
+def _without_replayed_jobs(base: dict, mine: dict, disk: dict) -> dict:
+    """Keep the already published number when two writers add the same job.
+
+    Only unpublished additions can disappear here. A move or edit to an old
+    number must still reach the normal merge, even if two jobs now look alike.
+    """
+    old = {str(i["id"]) for _, i in items(base)}
+    added = {str(t["id"]): [i for i in t.get("items", []) if str(i["id"]) not in old]
+             for t in disk.get("tickets", [])}
+    tickets = []
+    remap = {}
+    for ticket in mine.get("tickets", []):
+        candidates = added.get(str(ticket["id"]))
+        if candidates:
+            kept = []
+            for item in ticket.get("items", []):
+                ident = str(item["id"])
+                match = active_match(candidates, item) if ident not in old else None
+                if not match:
+                    kept.append(item)
+                elif ident != str(match["id"]):
+                    remap[ident] = match["id"]
+            if len(kept) != len(ticket.get("items", [])):
+                ticket = dict(ticket, items=kept)
+        tickets.append(ticket)
+    mine = dict(mine, tickets=tickets)
+    if remap:
+        # Different allocation order: only this writer's references point at
+        # the discarded number. Never redirect a reference already on disk.
+        mine = copy.deepcopy(mine)
+        for _, item in items(mine):
+            if str(item.get("after")) in remap:
+                item["after"] = remap[str(item["after"])]
+        links = list((mine.get("brief") or {}).get("lines") or [])
+        for milestone in mine.get("milestones") or []:
+            links.extend([milestone] + (milestone.get("phases") or []))
+        for link in links:
+            if isinstance(link, dict) and isinstance(link.get("items"), list):
+                link["items"] = [remap.get(str(n), n) for n in link["items"]]
+    return mine
+
+
+def event_time(ev: dict) -> tuple[str, str]:
+    """(day, HH:MM) of an event with either a time or a full ISO timestamp."""
+    at = str(ev.get("at") or "")
+    day = str(ev.get("on") or "")[:10] or (at[:10] if re.match(r"\d{4}-\d\d-\d\d", at) else "")
+    hm = re.search(r"\d\d:\d\d", at)
+    return day, hm.group(0) if hm else ""
+
+
+def source_url(u) -> str:
+    """Ignore navigation parameters but retain distinct document tabs."""
+    u, _, query = str(u or "").split("#", 1)[0].partition("?")
+    u = u.rstrip("/")
+    if u.startswith("https://docs.google.com/document/"):
+        tab = next((part for part in query.split("&") if part.startswith("tab=")), "")
+        return u + ("?" + tab if tab else "")
+    if re.fullmatch(r"[CDG][A-Z0-9]+/p\d{10,}", u):
+        return "https://kraken.enterprise.slack.com/archives/" + u
+    if u.startswith("https://app.asana.com/"):
+        return re.sub(r"/project/\d+/(?=task/\d+)", "/", u)
+    return u.replace("krakentech.slack.com", "kraken.enterprise.slack.com")
+
+
+_MESSAGE = re.compile(r"(?:/archives/\w+/p\d{10,}|/comment/\d+)$")
+
+
+def source_key(field: str, row: dict) -> tuple:
+    """A thread URL identifies a thread. Only a single message can identify an event.
+
+    Keep apply's minute and speaker checks. A whole ticket or meeting can supply
+    several different facts in one minute, so otherwise require an exact row.
+    """
+    if isinstance(row, dict):
+        if field == "threads":
+            url = source_url(row.get("url"))
+            if url:
+                return ("thread", url)
+        else:
+            url = source_url(row.get("source_url"))
+            if _MESSAGE.search(url):
+                day, hm = event_time(row)
+                who = str(row.get("who") or "").partition(",")[0].strip()
+                if day and hm and who:
+                    return ("message", url, day, hm, who)
+    return ("exact", json.dumps(row, sort_keys=True, ensure_ascii=False))
+
+
+def _source_rows(field: str, rows: list) -> dict:
+    # Number occurrences so a merge never removes pre-existing duplicate rows.
+    counts = Counter()
+    indexed = {}
+    for row in rows:
+        key = source_key(field, row)
+        counts[key] += 1
+        indexed[key, counts[key]] = row
+    return indexed
+
+
+def _check_additions(before: dict, after: dict) -> None:
+    """Protect direct writes too. Never remove a numbered job or clean up old rows."""
+    old = {str(t.get("id")): t for t in before.get("tickets", [])}
+    known = {str(i.get("id")) for _, i in items(before)}
+    for ticket in after.get("tickets", []):
+        rows = ticket.get("items", [])
+        existing = [i for i in rows if str(i["id"]) in known]
+        for item in rows:
+            if str(item["id"]) not in known:
+                match = active_match(existing, item)
+                if match:
+                    raise ValueError(f"item {item['id']} repeats active item {match['id']} on {ticket.get('ref')}")
+                existing.append(item)
+        previous = old.get(str(ticket.get("id")), {})
+        for field in ("events", "threads"):
+            current = ticket.get(field) or []
+            prior = previous.get(field) or []
+            if current == prior:
+                continue
+            indexed = _source_rows(field, current)
+            if not any(n > 1 for _, n in indexed):
+                continue
+            prior_rows = _source_rows(field, prior)
+            for key, n in list(indexed):
+                if n > 1 and (key, n) not in prior_rows:
+                    extra = indexed.pop((key, n))
+                    indexed[key, 1] = combine_source(field, indexed[key, 1], extra)
+            ticket[field] = list(indexed.values())
+
+
+def combine_source(field: str, existing: dict, incoming: dict) -> dict:
+    """Keep the fuller event description and fields supplied by only one writer."""
+    if existing == incoming:
+        return existing
+    if field == "events" and len(str(incoming.get("what") or "")) <= len(str(existing.get("what") or "")):
+        incoming, existing = existing, incoming
+    return {**existing, **{k: v for k, v in incoming.items() if v is not None}}
 
 
 def merge(base, mine, theirs, field: str = ""):
@@ -701,6 +873,11 @@ def merge(base, mine, theirs, field: str = ""):
         base = base if isinstance(base, list) else []
         if field in KEYED:
             return _merge_keyed(base, mine, theirs, field)
+        if field in ("events", "threads"):
+            b, m, t = (_source_rows(field, rows) for rows in (base, mine, theirs))
+            for key in (m.keys() & t.keys()) - b.keys():
+                m[key] = combine_source(field, t[key], m[key])
+            return list(merge(b, m, t).values())
         if field in LOGS:
             gone = [x for x in base if x not in theirs]
             kept = [x for x in mine if x not in gone]
@@ -718,10 +895,13 @@ def _merge_keyed(base: list, mine: list, theirs: list, field: str) -> list:
         key = str(row.get("id")) if isinstance(row, dict) else None
         if key is None:
             out.append(row)
+        elif key in t and key not in b and field == "tickets" and "id" in row:
+            # Gids identify tickets globally. Only item numbers are allocated
+            # locally, so only those collisions can represent two jobs.
+            if row.get("ref") != t[key].get("ref"):
+                raise ValueError(f"ticket id {key}: conflicting refs {t[key].get('ref')} and {row.get('ref')}")
+            out.append(merge({}, row, t[key]))
         elif key in t and key not in b and row != t[key]:
-            # Both writers added a record under the same id. They are two
-            # different things, so both stay, and the renumbering below gives
-            # this writer's the next free number.
             out += [t[key], row]
         elif key in t:
             out.append(merge(b.get(key, _MISSING), row, t[key], ""))
@@ -937,6 +1117,20 @@ def check(board: dict) -> list[str]:
     """
     bad: list[str] = []
     ids: dict[str, str] = {}
+    ticket_ids: dict[str, str] = {}
+    refs: set[str] = set()
+    for ticket in board.get("tickets", []):
+        ident = ticket.get("id")
+        ref = str(ticket.get("ref") or "")
+        if not isinstance(ident, (str, int)) or isinstance(ident, bool) or not str(ident).strip():
+            bad.append(f"ticket {ref}: needs a nonempty id")
+        elif str(ident) in ticket_ids:
+            bad.append(f"ticket id {ident}: used twice, on {ticket_ids[str(ident)]} and {ref}")
+        else:
+            ticket_ids[str(ident)] = ref
+        if ref and ref in refs:
+            bad.append(f"ticket ref {ref}: used twice")
+        refs.add(ref)
 
     for ticket, item in items(board):
         where = f"item {item.get('id')} on {ticket.get('ref', '?')}"

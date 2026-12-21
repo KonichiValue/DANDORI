@@ -295,7 +295,8 @@
   // board it was opened on. A reload for an answer or a restart keeps it open;
   // a board that moved draws it shut again.
   var board=document.body.dataset.board||'';
-  [].forEach.call(document.querySelectorAll('details[data-remember]'),function(d){
+  function rememberFolds(root) {
+  [].forEach.call(root.querySelectorAll('details[data-remember]'),function(d){
     var key='fold-'+d.dataset.remember;
     var skey='sfold-'+d.dataset.remember;
     var shut=!d.open;
@@ -314,7 +315,7 @@
   // survive the reload an answer or background sweep triggers: a section the owner
   // opened should still be open when the update lands, not snap back to its default.
   var FOLDS='details.sub:not([data-remember]),details.qa-earlier,details.act-draft,details.act-prep,details.job';
-  [].forEach.call(document.querySelectorAll(FOLDS),function(d){
+  [].forEach.call(root.querySelectorAll(FOLDS),function(d){
     var card=d.closest('[id]');
     if(!card)return;
     var key='open-'+card.id+'-'+(d.id||[].indexOf.call(card.querySelectorAll(FOLDS),d));
@@ -323,6 +324,9 @@
       try{sessionStorage.setItem(key,d.open?'1':'0')}catch(e){}
     });
   });
+  }
+  window.deskRememberFolds=rememberFolds;
+  rememberFolds(document);
 
   // Keep the owner's exact reading line across every reload and live update, with
   // zero visible glide. Browser auto scrollRestoration is disabled so it cannot

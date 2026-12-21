@@ -40,6 +40,7 @@ from render import (
     item_order,
     next_live,
     plain,
+    post_update,
     sessions,
     tracked,
     when_tag,
@@ -252,6 +253,7 @@ def render_ticket(
     t: dict,
     index: dict[str, dict] | None = None,
     asks: dict[str, list[dict]] | None = None,
+    checked_at: str = "",
 ) -> list[str]:
     index = index if index is not None else {
         str(i.get("id")): i for i in t.get("items", [])
@@ -286,7 +288,7 @@ def render_ticket(
     issue = (t.get("prep") or {}).get("issue")
     if isinstance(issue, list) and issue:
         out += ["", f"_{' '.join(issue)}_", ""]
-    out += ["", t.get("where_it_stands", ""), ""]
+    out += ["", post_update(t, checked_at) or t.get("where_it_stands", ""), ""]
     out += build_lines(internal)
     out += closes_lines(t.get("closes_when", []))
 
@@ -723,11 +725,12 @@ def render_meetings(data: dict) -> list[str]:
     return out
 
 
-def render(data: dict, asks: dict[str, list[dict]] | None = None) -> str:
+def render(data: dict, asks: dict[str, list[dict]] | None = None, *, people_loaded: bool = False) -> str:
     asks_snap = _snapshot_asks(asks)
     pretty = settings.now().date().strftime("%A %-d %B %Y")
     # Holders said the way the page says them, so the two files agree.
-    people.load(data)
+    if not people_loaded:
+        people.load(data)
     tickets = data.get("tickets", [])
     _index = index_items(tickets)
     total = sum(
@@ -889,10 +892,14 @@ def render(data: dict, asks: dict[str, list[dict]] | None = None) -> str:
                 "Questions about the day rather than one job, and what came back.",
                 ""] + asked + [""]
 
-    done = [t for t in tickets if (t.get("asana") or {}).get("completed") or t.get("closed")]
+    done = []
     for t in tickets:
-        if t not in done:
-            out += render_ticket(t, index, asks_snap)
+        if ((t.get("asana") or {}).get("completed") or t.get("closed")) and not any(
+            B.is_open(i) for i in t.get("items", [])
+        ):
+            done.append(t)
+        else:
+            out += render_ticket(t, index, asks_snap, data.get("checked_at"))
     if done:
         out += ["## Closed on both sides", "",
                 "Finished in Asana. `./digest.py --everything` has the record.", ""]

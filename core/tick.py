@@ -28,7 +28,6 @@ next week. State lives in `state/board.json` beside the item it describes.
 from __future__ import annotations
 
 import argparse
-import copy
 import sys
 from datetime import timedelta
 from typing import Callable
@@ -92,7 +91,7 @@ def rebuild() -> None:
     data = B.load(track_base=False)
     asks_path = settings.STATE_DIR / "asks.json"
     settings.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    glossed = render.apply_glossary(copy.deepcopy(data))
+    glossed = render.apply_glossary(data)
 
     render_desk.load_asks(asks_path)
     html_out = settings.OUTPUT_DIR / "desk.html"
@@ -100,7 +99,7 @@ def rebuild() -> None:
 
     render_desk_md.load_asks(asks_path)
     md_out = settings.OUTPUT_DIR / "desk.md"
-    io_util.atomic_write_text(md_out, render_desk_md.render(glossed), mode=0o600)
+    io_util.atomic_write_text(md_out, render_desk_md.render(glossed, people_loaded=True), mode=0o600)
 
 
 def working_days_on(n: int) -> str:
@@ -137,7 +136,8 @@ def posted(
     # The step that said to post it is done too, or the card goes on telling
     # the owner to send something they have just sent.
     sends = B.step_for_draft(item, d)
-    if sends:
+    if sends and not any(other is not d and B.unsent(other) and other.get("step") == sends
+                         for other in drafts):
         step(item, sends)
     d["sent"] = True
     d["sent_at"] = B.now()
@@ -151,10 +151,15 @@ def posted(
                 asana["status_why"] = f"posted {target[:60]}"
     said = note or f"posted: {target}"
     if label.endswith("more to send"):
+        reply = who or render.replier(d)
+        if reply and not close:
+            d["pending_reply"] = reply
         item.setdefault("history", []).append(
             {"at": B.now(), "state": item.get("state", "todo"), "note": said}
         )
         return ""
+    for sent in drafts:
+        sent.pop("pending_reply", None)
     who = "" if close else who or owed
     if who:
         item.pop("hold", None)
@@ -227,6 +232,7 @@ def apply_move(
     step_num: int | None = None,
     rebuild_fn: Callable[[], object] | None = None,
     remind: bool = True,
+    data: dict | None = None,
 ) -> tuple[bool, str, dict | None]:
     """Apply a tick transition in-process, save the board, and rebuild outputs.
 
@@ -235,7 +241,8 @@ def apply_move(
     """
     if not B.BOARD.exists():
         return False, f"no board yet. Run: {settings.command()} refresh", None
-    data = B.load()
+    if data is None:
+        data = B.load()
     missing = [i for i in ids if B.by_id(data, i)[1] is None]
     if missing:
         return False, f"no item numbered {', '.join(missing)}", None
@@ -258,6 +265,8 @@ def apply_move(
         if undo or mine:
             item.pop("hold", None)
             item.pop("waits_on", None)
+            for d in B.drafts(item):
+                d.pop("pending_reply", None)
             item["sent_by_you"] = False
             B.set_state(item, "todo", note)
             continue

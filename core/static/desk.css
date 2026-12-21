@@ -44,8 +44,8 @@ border:1px solid var(--amber-line);border-radius:8px;font-size:13px;
 line-height:1.5;color:var(--amber-ink)}
 .tk-noticket b{display:block;font-size:10.5px;text-transform:uppercase;
 letter-spacing:.07em;color:var(--amber);margin-bottom:2px}
-.tk-chip.warn{background:var(--red-bg);color:var(--red);border-color:var(--red-line)}
-.tk-chip.warn b{color:var(--red)}
+.tk-chip.tk-reassigned{background:var(--red-bg);color:var(--red);border-color:var(--red-line)}
+.tk-chip.tk-reassigned b{color:var(--red)}
 /* Asana's Status in Asana's own colour, so the chip and the column on the
    client's board read as the same thing. The hue is Asana's palette; the tint
    is mixed against the card and the ink, so every theme, yoru included, keeps

@@ -2224,6 +2224,7 @@
   // fetched and swapped in. Which week the owner flipped to survives the page
   // reloading itself under them for ten minutes, so a sweep landing does not throw them back
   // to now mid-look, and after that, or in a new tab, it is this week again.
+  var weekRequest = 0;
   function weekTo(offset, quiet) {
     var w = document.getElementById("week");
     if (!w || !w.classList) return;
@@ -2233,13 +2234,14 @@
       else sessionStorage.removeItem("desk-week");
     } catch (err) { /* private mode: it just will not remember */ }
     if (String(offset) === w.dataset.offset) return;
+    var request = ++weekRequest;
     w.classList.add("week-loading");
     fetch("/api/week?offset=" + offset).then(function (r) {
       if (!r.ok) throw new Error("the desk server would not draw that week");
       return r.text();
     }).then(function (html) {
       var cur = document.getElementById("week");
-      if (!cur) return;
+      if (!cur || request !== weekRequest) return;
       var t = document.createElement("div");
       t.innerHTML = html.trim();
       if (t.firstChild) cur.replaceWith(t.firstChild);
@@ -2486,6 +2488,37 @@
   // press look like it had broken the page. A move made anywhere else still
   // reloads it, because that stamp was never handed to this page.
   var inflight = 0;
+  function swapMoveView(node, html) {
+    var wrap = document.createElement("div");
+    wrap.innerHTML = html.trim();
+    var next = wrap.firstElementChild;
+    if (!next || next.id !== node.id) return false;
+    node.replaceWith(next);
+    if (window.deskRememberFolds) window.deskRememberFolds(next);
+    return true;
+  }
+  function syncMove(views, offset) {
+    var week = document.getElementById("week");
+    var ticket = document.getElementById(views.id);
+    var todo = document.getElementById("todo");
+    if (!week || !ticket || !todo || Number(week.dataset.offset) !== offset) return false;
+    if (week.classList.contains("week-loading")) return false;
+    if (!swapMoveView(week, views.week)) return false;
+    meetMark();
+    // Leave an active editor and its attachments intact. The normal poll
+    // will reconcile the rest once it is safe to replace this card.
+    if (ticket.querySelector(".ask-box:not([hidden]),.qe-slot:not([hidden]),.ask-imgs:not([hidden]),.qa[data-live]") ||
+        [].some.call(ticket.querySelectorAll("textarea"), function (t) { return t.value.trim(); })) return false;
+    if (!swapMoveView(todo, views.todo) || !swapMoveView(ticket, views.ticket)) return false;
+    var badge = document.querySelector('.views [data-view="desk"] .badge');
+    if (badge) {
+      badge.textContent = String(views.mine);
+      badge.classList.toggle("quiet", !views.mine);
+    }
+    showFeet();
+    showSends();
+    return true;
+  }
   function adopt(j) {
     if (!j || !j.stamp) return;
     drawnFrom = j.stamp;
@@ -2493,6 +2526,9 @@
   }
   function tick(n, verb, who, before, extra) {
     var body = { n: n, verb: verb, who: who || "", before: before || null };
+    var week = document.getElementById("week");
+    body.week = week ? Number(week.dataset.offset) || 0 : 0;
+    body.board = drawnBoard;
     for (var f in extra || {}) if (Object.hasOwn(extra, f)) body[f] = extra[f];
     inflight += 1;
     return fetch("/api/tick", {
@@ -2503,7 +2539,15 @@
       return r.json().catch(function () { return {}; }).then(function (j) {
         inflight -= 1;
         if (!r.ok) throw new Error(j.error || "the desk server said no");
-        adopt(j);
+        // Never hide a concurrent sweep by claiming its stamp for a partial redraw.
+        if (!j.redraw && (!j.previous || j.previous === drawnFrom)) {
+          try {
+            if (!j.views || syncMove(j.views, body.week)) adopt(j);
+          } catch (err) {
+            // The save succeeded. Leave the old stamp for the safe reload.
+            if (changed) changed.hidden = false;
+          }
+        }
         return j;
       });
     }, function (err) { inflight -= 1; throw err; });
@@ -2568,7 +2612,7 @@
     tick(n, "step", "", null, { step: k, off: !on }).then(function (j) {
       b.removeAttribute("aria-busy");
       if (j && j.closed) {
-        mark(n, true, AFTER.done);
+        if (!j.views) mark(n, true, AFTER.done);
         closed(n, true);
         if (offerUndo) last = { n: n, before: j.before, closing: true, look: AFTER.done, step: b, on: on };
       } else if (offerUndo) {
@@ -2962,6 +3006,11 @@
     b.disabled = true;
     tick(n, "posted", who, null, { draft: b.dataset.draft, close: !!close }).then(function (j) {
       busy(n, false);
+      if (j.status) {
+        closing = j.status.closed;
+        look = [j.status.label, j.status.tone];
+        if (!j.views) mark(n, closing, look);
+      }
       if (d) { d.classList.remove("posting"); d.classList.add("posted"); }
       if (closing) closed(n, true);
       else if (look && look[1] === "blue" && window.deskWave && window.deskWave.sent) {
@@ -2995,7 +3044,7 @@
     place(b);
   }
   document.addEventListener("click", function (e) {
-    var t = e.target.closest && e.target.closest(".posted,.posted-more");
+    var t = e.target.closest && e.target.closest("button.posted,button.posted-more");
     if (!t) return;
     e.preventDefault();
     cancelOutbound();

@@ -35,9 +35,9 @@ The patch, every key optional:
       "swept":    true
     }
 
-A key is a dotted path into the record. `key+` appends to a list rather than
-replacing it, and `null` removes the field. A milestone is addressed by its id
-inside `milestones`, the same way. Tickets are named by `ref` or gid.
+A key is a dotted path into the record. `key+` appends new entries to a list
+without repeating identical entries, and `null` removes the field. A milestone
+is addressed by its id inside `milestones`. Tickets are named by `ref` or gid.
 
 `state` on an item moves it the way `./tick.py` does, history and all: `todo`,
 `waiting` (with `who`), `hold`, `done`, `sent`, `dropped`. A sweep moves an item
@@ -52,6 +52,7 @@ and never rebuilds the pages: the page redraws itself, and a chat runs
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
 import sys
@@ -62,50 +63,27 @@ import keep
 import settings
 
 STATES = B.OPEN_STATES + B.CLOSED_STATES
-_GONE = object()
+_when = B.event_time
+_url = B.source_url
 
 
 class PatchError(ValueError):
     pass
 
 
-def _when(ev: dict) -> tuple[str, str]:
-    """(day, HH:MM) of an event, whether `at` came as "10:03" or a full ISO stamp."""
-    at = str(ev.get("at") or "")
-    day = str(ev.get("on") or "")[:10] or (at[:10] if re.match(r"\d{4}-\d\d-\d\d", at) else "")
-    hm = re.search(r"\d\d:\d\d", at)
-    return day, hm.group(0) if hm else ""
-
-
-def _url(u) -> str:
-    """A source link without its query, with both Slack hosts spelled the same."""
-    u = str(u or "").split("?", 1)[0].split("#", 1)[0].rstrip("/")
-    return u.replace("krakentech.slack.com", "kraken.enterprise.slack.com")
-
-
 def same_event(a: dict, b: dict) -> bool:
-    """Whether two event rows record one thing that happened.
-
-    A sweep that reads a message again words it differently, so comparing whole
-    rows let the same reply land on a ticket twice. The same minute, the same
-    person and a link to the same single message (a Slack permalink, an Asana
-    comment) is the same event. A meeting page or a whole ticket is not one
-    message: one meeting says several things at the same minute, by the same
-    people, so a row citing one only matches itself exactly.
-    """
-    if a == b:
-        return True
-    (da, ta), (db, tb) = _when(a), _when(b)
-    if not (ta and ta == tb and da == db):
-        return False
-    ua, ub = _url(a.get("source_url")), _url(b.get("source_url"))
-    if not (ua and ua == ub and _MESSAGE.search(ua)):
-        return False
-    wa = str(a.get("who") or "").replace(",", " ").split()[:1]
-    return bool(wa) and wa == str(b.get("who") or "").replace(",", " ").split()[:1]
+    return a == b or B.source_key("events", a) == B.source_key("events", b)
 
 
-_MESSAGE = re.compile(r"/archives/\w+/p\d{10,}|/comment/\d+$")
+def _ticket_replay(existing: dict, new: dict) -> bool:
+    """The gid already matched. Never silently discard conflicting ticket fields."""
+    for key, value in new.items():
+        if key in ("items", "events", "threads") and isinstance(value, list):
+            if any(row not in (existing.get(key) or []) for row in value):
+                return False
+        elif key != "id" and existing.get(key) != value:
+            return False
+    return True
 
 
 def find_ticket(b: dict, key: str) -> dict:
@@ -150,7 +128,9 @@ def set_path(record: dict, path: str, value) -> None:
             have = node[last] = []
         if not isinstance(have, list):
             raise PatchError(f"{path}: {last} is not a list, so it cannot be appended to")
-        have.extend(value if isinstance(value, list) else [value])
+        for entry in value if isinstance(value, list) else [value]:
+            if entry not in have:
+                have.append(entry)
     elif value is None:
         node.pop(last, None)
     else:
@@ -160,6 +140,8 @@ def set_path(record: dict, path: str, value) -> None:
 def apply(b: dict, patch: dict) -> list[str]:
     said: list[str] = []
     stamp = B.now()
+    # Do not let later edits to nested records change the caller's next replay.
+    patch = copy.deepcopy(patch)
 
     for t in patch.get("new_tickets") or []:
         if not t.get("id"):
@@ -168,7 +150,11 @@ def apply(b: dict, patch: dict) -> list[str]:
                 t["id"] = str(gid)
         if not t.get("id") or not t.get("ref"):
             raise PatchError("a new ticket needs an id (the Asana gid) and a ref")
-        if any(str(x.get("id")) == str(t["id"]) or x.get("ref") == t["ref"] for x in b["tickets"]):
+        existing = next((x for x in b["tickets"] if str(x.get("id")) == str(t["id"])), None)
+        if existing and _ticket_replay(existing, t):
+            said.append(f"ticket {t['ref']} already present")
+            continue
+        if existing or any(x.get("ref") == t["ref"] for x in b["tickets"]):
             raise PatchError(f"ticket {t['ref']} is already on the board; edit it under tickets")
         t.setdefault("items", [])
         t.setdefault("events", [])
@@ -188,6 +174,7 @@ def apply(b: dict, patch: dict) -> list[str]:
             set_path(t, path, value)
         said.append(f"{t['ref']}: {', '.join(k.rstrip('+') for k in fields)}")
 
+    event_indexes = {}
     for ev in patch.get("events") or []:
         ev = dict(ev)
         t = find_ticket(b, ev.pop("ticket", ""))
@@ -200,13 +187,17 @@ def apply(b: dict, patch: dict) -> list[str]:
         if "url" in ev and "source_url" not in ev:
             ev["source_url"] = ev.pop("url")
         rows = t.setdefault("events", [])
-        same = next((r for r in rows if same_event(r, ev)), None)
-        if same is None:
+        if id(t) not in event_indexes:
+            index = event_indexes[id(t)] = {}
+            for row in rows:
+                index.setdefault(B.source_key("events", row), row)
+        index = event_indexes[id(t)]
+        key = B.source_key("events", ev)
+        if key not in index:
+            index[key] = ev
             rows.append(ev)
-        elif len(str(ev.get("what") or "")) > len(str(same.get("what") or "")):
-            # A later sweep that read the same message more closely improves the
-            # row in place rather than adding a second one beside it.
-            same.update(ev)
+        else:
+            index[key].update(B.combine_source("events", index[key], ev))
     if patch.get("events"):
         said.append(f"{len(patch['events'])} event(s)")
 
@@ -289,7 +280,11 @@ def apply(b: dict, patch: dict) -> list[str]:
                 raise PatchError(f"item {ident}: state {state!r} is not one of {', '.join(STATES)}")
             if state == "todo":
                 item.pop("waits_on", None)
-            B.set_state(item, state, note, who=who)
+            # A retry of the same move must not add history or reset closed_at.
+            waits = item.get("waits_on") or {}
+            if (item.get("state") != state or item.get("state_note") != note
+                    or (who and waits.get("who") != who)):
+                B.set_state(item, state, note, who=who)
         if chase:
             if not isinstance(item.get("waits_on"), dict):
                 item["waits_on"] = {}
@@ -306,10 +301,14 @@ def apply(b: dict, patch: dict) -> list[str]:
         if not new.get("title"):
             raise PatchError(f"a new item on {t['ref']} has no title")
         new.pop("id", None)
-        new["id"] = B.next_id(b)
         new.setdefault("state", "todo")
         new.setdefault("opened", stamp[:10])
         new.setdefault("history", [{"at": stamp, "state": new["state"], "note": "opened"}])
+        match = B.active_match(t.get("items", []), new)
+        if match:
+            said.append(f"item {match['id']} already active on {t['ref']}")
+            continue
+        new["id"] = B.next_id(b)
         t.setdefault("items", []).append(new)
         said.append(f"new item {new['id']} on {t['ref']}: {new['title'][:60]}")
 

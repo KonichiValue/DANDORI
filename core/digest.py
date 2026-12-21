@@ -440,14 +440,19 @@ def _sweep_plan(b: dict, pre: dict | None = None) -> None:
     proj = f" projects_any={','.join(gids)}" if gids else ""
     _out("  Make calls 0, 1, M and every S together, in ONE message: they do not depend on each other.")
     _out(f"  0. Census, NO date filter: search_tasks assignee_any=me completed=false{proj}"
-         " opt_fields=name,completed,assignee.name,memberships.section.name,custom_fields.name,custom_fields.display_value")
+         " opt_fields=name,completed,due_on,assignee.name,memberships.section.name,custom_fields.name,custom_fields.display_value")
     _out("     = what BELONGS on the board. An assigned incomplete gid not below is MISSING: add it, deep-read it.")
+    retained = scout.retained_gids(b)
+    if retained:
+        _out(f"  0b. Existing open work outside the census: get_task for each of {', '.join(retained)}"
+             " with the same opt_fields, include_comments=false, include_subtasks=false."
+             " Update the existing cards even without a modified_at change.")
     _out(f"  1. Gate: search_tasks modified_at_after={since_utc}{proj}"
          " opt_fields=name,modified_at,assignee.name,completed")
     _out(f"     = tickets modified since {checked or 'last sweep'}. Deep-read ONLY its gids, census additions,")
     _out(f"     and tickets whose thread moved in S/2: batch stories in ONE call with")
     _out(f"     get_task_stories task_ids=[<moved gids>] created_after={since_utc}")
-    _out("     Nothing else; an unchanged known ticket costs zero get_task / get_task_stories calls.")
+    _out("     No other unchanged ticket needs get_task or get_task_stories.")
     for ms in b.get("milestones") or []:
         if ms.get("status") != "done":
             _out(f"  M. Milestone {ms.get('id')}: search_tasks text=\"{ms.get('name_ja') or ms.get('name')}\""
@@ -874,6 +879,17 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
 
     story_gids: list[str] = []
     full_task_gids: list[str] = []
+    if delta.get("posted"):
+        _out("  POSTED IT: the owner already sent these. Reconcile the card, gates, threads, "
+             "brief and any speaking lines still promising the post. Never request it twice.")
+        for post in delta["posted"]:
+            expand.add(post["ref"])
+            _out("    " + json.dumps(post, ensure_ascii=False))
+            if post["gid"].isdigit():
+                story_gids.append(post["gid"])
+            task = re.search(r"app\.asana\.com/[^ ]*?/task/(\d+)", post["link"])
+            if task:
+                story_gids.append(task[1])
     retries = delta.get("retry_reads") or []
     context = [r for r in delta.get("slack_replies") or [] if r.get("needs_context")]
     if delta.get("standup_notes") or delta.get("unread_notes") or delta.get("notion_meeting_notes"):
@@ -1405,6 +1421,16 @@ def _board(
         else:
             _out(f"=== {ref} ===")
         rows = [i for i in t.get("items", []) if args.everything or B.is_open(i)]
+        if delta is not None and not args.everything:
+            recent = sorted(
+                ((str(d.get("sent_at") or ""), i.get("id"), k, d)
+                 for i in t.get("items", []) if not B.is_open(i)
+                 for k, d in enumerate(B.drafts(i), 1) if d.get("sent_at")),
+                key=lambda row: row[0], reverse=True,
+            )
+            for at, ident, k, draft in recent[:5]:
+                _out(f"    Sent {at} on item {ident}, draft {k}: {draft.get('target', '')} "
+                     f"{draft.get('link', '')}. Reuse {ident} for a reply in this conversation.")
         closed = len(t.get("items", [])) - len(rows)
         _out(f"    items ({len(rows)} shown{'' if args.everything else f', {closed} closed hidden'}):")
         for i in rows:

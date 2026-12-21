@@ -245,6 +245,46 @@ def run_tests() -> list[str]:
         res_quiet = scout.analyze_results(b, seen, meta, quiet_paired, now=now_pre_room)
         expect("quiet run reports changed=False", res_quiet["changed"] is False, str(res_quiet))
 
+        # A renamed section can leave an unassigned task's timestamp unchanged.
+        kept = copy.deepcopy(b)
+        handover = copy.deepcopy(kept["tickets"][0])
+        handover.update(id="1200000000000204", ref="Handover", threads=[], internal_ticket={})
+        handover["asana"].update(assignee="Unassigned", section="Last Cycle")
+        handover["items"] = [{"id": n, "state": "waiting"} for n in (5, 6)]
+        kept["tickets"].append(handover)
+        reads, kept_meta = scout.build_queries(kept, seen)
+        extra = [q for q in reads if q["tag"].startswith("retained:")]
+        expect("one read per retained ticket, never per item", len(extra) == 1)
+        row = json.loads(quiet_paired[0][1])["data"][0]
+        row.update(gid=handover["id"], assignee=None, memberships=[{"section": {"name": "Current Cycle"}}])
+        raw = json.dumps({"data": row})
+        expect("incomplete handover read must retry", not scout._complete_read(extra[0], '{"data":{}}'))
+        expect("accept complete handover read", scout._complete_read(extra[0], raw))
+        paired = [*quiet_paired, (extra[0], raw)]
+        result = scout.analyze_results(kept, seen, kept_meta, paired, now=now_pre_room)
+        expect("rename triggers the existing ticket only",
+               result["changed"] and result["touched_tickets"] == ["Handover"]
+               and not result["census_added"] and not result["census_missing"]
+               and result["census_field_diffs"][0]["diffs"]["section"]["asana"] == "Current Cycle")
+        handover["asana"]["section"] = "Current Cycle"
+        expect("resolved handover stays quiet",
+               not scout.analyze_results(kept, seen, kept_meta, paired, now=now_pre_room)["changed"])
+        handover["items"] = []
+        expect("finished handover needs no extra read", not scout.retained_gids(kept))
+
+        dated = copy.deepcopy(b)
+        fields = dated["tickets"][0]["asana"]
+        fields.pop("due_on", None)
+        census = json.loads(quiet_paired[0][1])
+        for old, new in (("", "2027-01-05"), ("2027-01-05", None)):
+            if old:
+                fields["due_on"] = old
+            census["data"][0]["due_on"] = new
+            reads = [(q_by_tag["census"], json.dumps(census)), *quiet_paired[1:]]
+            result = scout.analyze_results(dated, seen, meta, reads, now=now_pre_room)
+            expect("new and cleared deadlines trigger a delta",
+                   result["census_field_diffs"][0]["diffs"]["due_on"]["asana"] == (new or ""))
+
         # 2. New mention + silent reassignment + pre-room sync active (45m before 10:30 standup).
         moved_paired = list(quiet_paired)
         # Empty census -> HOLD-REL vanished (reassigned or completed)!

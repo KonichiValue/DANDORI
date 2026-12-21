@@ -108,7 +108,8 @@ def last_checked_at(board: dict | None = None) -> str:
     b_at = str((board or {}).get("checked_at") or "")
     if not b_at and B.BOARD.exists():
         try:
-            head = B.BOARD.read_bytes()[:4096].decode("utf-8", "ignore")
+            with B.BOARD.open("rb") as fh:
+                head = fh.read(4096).decode("utf-8", "ignore")
             m = re.search(r'"checked_at"\s*:\s*"([^"]+)"', head)
             if m:
                 b_at = m.group(1)
@@ -297,6 +298,18 @@ def _board_known_slack_keys(b: dict) -> set[str]:
     return keys
 
 
+def retained_gids(b: dict) -> list[str]:
+    """Open work kept after a handover falls outside the owner's Asana search."""
+    aliases = settings.owner_aliases()
+    return [
+        str(t["id"]) for t in b.get("tickets", [])
+        if str(t.get("id") or "").isdigit() and not t.get("no_ticket_yet")
+        and any(B.is_open(i) for i in t.get("items") or [])
+        and (bool((t.get("asana") or {}).get("completed"))
+             or _task_assignee(t.get("asana") or {}).strip().lower() not in aliases)
+    ]
+
+
 def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
     """Construct the exact list of read-only MCP calls for Stage 1."""
     checked = str(b.get("checked_at") or "")
@@ -333,6 +346,15 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
     elif settings.section("asana").get("workspace_gid"):
         census_args["workspace"] = str(settings.section("asana")["workspace_gid"])
     queries.append({"tag": "census", "tool": "mcp__asana__search_tasks", "args": census_args})
+
+    # A section rename need not change modified_at. Read the current labels
+    # once per retained ticket, not once per job or for every project task.
+    for gid in retained_gids(b):
+        queries.append({
+            "tag": f"retained:{gid}", "tool": "mcp__asana__get_task",
+            "args": {"task_id": gid, "include_comments": False, "include_subtasks": False,
+                     "opt_fields": census_args["opt_fields"]},
+        })
 
     # 2. Asana incremental gate on shared projects.
     if proj_gids:
@@ -924,11 +946,27 @@ def _complete_read(query: dict, text: str) -> bool:
     if query["tool"].endswith("__search_tasks"):
         return (isinstance(obj, dict) and isinstance(obj.get("data"), list)
                 and not obj.get("next_page") and not obj.get("has_more"))
+    if query["tag"].startswith("retained:"):
+        row = obj.get("data", obj) if isinstance(obj, dict) else None
+        return (isinstance(row, dict) and str(row.get("gid")) == query["tag"].split(":")[1]
+                and all(k in row for k in ("assignee", "completed", "memberships", "custom_fields")))
     if query["tag"].startswith("notion_notes:"):
         return isinstance(obj, dict) and isinstance(obj.get("results"), list)
     if query["tag"].startswith("thread:") and isinstance(obj, dict):
         return "messages" in obj
     return True
+
+
+def posted_since_sweep(b: dict) -> list[dict]:
+    """A local post needs reconciliation even if the remote task did not move."""
+    since = str(b.get("checked_at") or "")
+    return [
+        {"ref": t["ref"], "gid": str(t["id"]), "item": i["id"], "draft": k,
+         "at": d["sent_at"], "target": d.get("target", ""), "link": d.get("link", ""),
+         "state": i.get("state", "todo")}
+        for t, i in B.items(b) for k, d in enumerate(B.drafts(i), 1)
+        if since and not B.unsent(d) and str(d.get("sent_at") or "") > since
+    ]
 
 
 def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, str]],
@@ -1035,19 +1073,29 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
             return False
         return True
 
+    compared = set()
     for q_meta, raw_text in paired:
         tag = q_meta["tag"]
         obj = _unwrap_json(raw_text)
 
-        if tag == "census" and isinstance(obj, dict):
-            census_ran = True
-            rows = [r for r in (obj.get("data") or []) if isinstance(r, dict)]
+        if (tag == "census" or tag.startswith("retained:")) and isinstance(obj, dict):
+            if tag == "census":
+                census_ran = True
+                rows = [r for r in (obj.get("data") or []) if isinstance(r, dict)]
+            else:
+                row = obj.get("data", obj)
+                if not isinstance(row, dict) or str(row.get("gid")) not in tickets_by_gid:
+                    continue
+                rows = [row]
             seen_census_gids: set[str] = set()
             for r in rows:
                 gid = str(r.get("gid") or "")
                 if not gid or (_task_proj_gids(r) & excl_gids):
                     continue
                 seen_census_gids.add(gid)
+                if gid in compared:
+                    continue
+                compared.add(gid)
                 cf = _task_cf_map(r)
                 secs = _task_sections(r)
                 status = cf.get("Status", "").strip()
@@ -1085,10 +1133,18 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                     diffs["section"] = {"board": b_sec, "asana": secs[0]}
                 if prio_val and prio_val != str(ba.get("priority") or "").strip():
                     diffs["priority"] = {"board": ba.get("priority"), "asana": prio_val}
-                if "due_on" in ba and due_on != str(ba.get("due_on") or "").strip():
+                if "due_on" in r and due_on != str(ba.get("due_on") or "").strip():
                     diffs["due_on"] = {"board": ba.get("due_on"), "asana": due_on}
-                if ba.get("completed") is True:
-                    diffs["completed"] = {"board": True, "asana": False}
+                if "completed" in r and bool(ba.get("completed")) != bool(r["completed"]):
+                    diffs["completed"] = {"board": bool(ba.get("completed")), "asana": r["completed"]}
+                if "assignee" in r:
+                    old = _task_assignee(ba).strip() or "Unassigned"
+                    new = assignee or "Unassigned"
+                    if old != new and not (old.lower() in aliases and new.lower() in aliases):
+                        diffs["assignee"] = {"board": old, "asana": new}
+                for key, value in (("category", cat_val), ("severity", sev_val)):
+                    if value and value != str(ba.get(key) or "").strip():
+                        diffs[key] = {"board": ba.get(key), "asana": value}
                 if diffs:
                     census_field_diffs.append({
                         "ref": bt.get("ref"),
@@ -1110,6 +1166,8 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
 
             # Check board tickets that claim to be incomplete and assigned to the owner,
             # but vanished from the unfiltered census (completed or silently reassigned).
+            if tag != "census":
+                continue
             for gid, bt in tickets_by_gid.items():
                 if bt.get("no_ticket_yet"):
                     continue
@@ -1420,7 +1478,8 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
         and seen.get("brief_triggered_for") != today
     )
 
-    touched_refs: set[str] = set()
+    posted = posted_since_sweep(b)
+    touched_refs: set[str] = {p["ref"] for p in posted}
     for x in census_field_diffs + census_missing:
         if x.get("ref"):
             touched_refs.add(str(x["ref"]))
@@ -1441,7 +1500,8 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
     huddle_stale = huddle_stale_today(b, now)
 
     changed = bool(
-        census_added
+        posted
+        or census_added
         or census_missing
         or census_field_diffs
         or moved_asana
@@ -1460,6 +1520,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
     return {
         "changed": changed,
         "census_ran": census_ran,
+        "posted": posted,
         "checked_at": now.isoformat(timespec="seconds"),
         "stories_since_utc": meta["stories_since"],
         "touched_tickets": sorted(touched_refs),
@@ -1692,6 +1753,7 @@ def check(
         pending = analysis.pop("_pending")
         took = round(time.monotonic() - began, 1)
         seen["checked_at"] = analysis["checked_at"]
+        seen["started_at"] = started_iso
         seen["calendar_at"] = calendar_at
         seen["swept_slack_keys"] = pending["swept_slack"]
         seen["swept_canvas_hash"] = pending["swept_canvas"]
@@ -1738,6 +1800,8 @@ def check(
         )
 
         reasons: list[str] = []
+        if analysis.get("posted"):
+            reasons.append(f"{len(analysis['posted'])} posted draft(s)")
         if retries:
             reasons.append(f"{len(retries)} incomplete read(s)")
         if analysis["census_added"]:
@@ -1877,12 +1941,20 @@ def due(now: datetime | None = None) -> bool:
         return True
     # The independent calendar poll can land a doc just after a quiet scout.
     # Wake once for that snapshot, then leave retries to the normal interval.
+    seen = load_seen()
     fetched = calendar_sync.load_raw().get("fetched_at")
-    if fetched and fetched != load_seen().get("calendar_at"):
-        b = B.load(track_base=False)
+    started = _parse_iso(seen.get("started_at") or "") or last_dt
+    calendar_changed = fetched and fetched != seen.get("calendar_at")
+    if not calendar_changed and B.BOARD.stat().st_mtime <= started.timestamp():
+        return False
+    b = B.load(track_base=False)
+    if calendar_changed:
         st = calendar_sync.standup_notes(b)
-        return bool((st and st.get("ready") and st.get("docs")) or calendar_sync.unread_notes(b))
-    return False
+        if (st and st.get("ready") and st.get("docs")) or calendar_sync.unread_notes(b):
+            return True
+    # Group consecutive posts and give Undo time to remove the write.
+    return any(started < at <= now - timedelta(seconds=10)
+               for p in posted_since_sweep(b) if (at := _parse_iso(p["at"])))
 
 
 def main(argv: list[str] | None = None) -> int:
