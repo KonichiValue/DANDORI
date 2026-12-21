@@ -516,10 +516,20 @@ def check_step_shape(b: dict, rep: Report) -> None:
         if not B.is_open(item) or item.get("state") == "waiting":
             continue
         where = f"  {item.get('id')} ({ticket.get('ref')})"
+        live = {k: d for k, d in enumerate(B.drafts(item), 1) if B.unsent(d)}
         for n, step in enumerate(item.get("steps") or [], 1):
             text = str(step)
             if B.step_done(item, text):
                 continue
+            # The UI numbers drafts including sent history. A live step must
+            # never direct the owner to post a missing or already sent draft.
+            for match in re.finditer(r"\b(?:post|send|submit|use|with)\s+draft\s+(\d+)\b", text, re.I):
+                number = int(match.group(1))
+                if number not in live or live[number].get("step") not in (None, n):
+                    linked = [k for k, d in live.items() if d.get("step") == n]
+                    rep.add("Steps pointing to unavailable drafts",
+                            f"{where} step {n} names draft {number}. Unsent drafts for this step: "
+                            f"{linked or sorted(live)}. Correct the step or remove the obsolete instruction.")
             if len(text) > 260:
                 rep.add("Steps that are not steps",
                         f"{where} step {n} is {len(text)} characters. One action per "

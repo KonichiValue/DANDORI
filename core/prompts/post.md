@@ -922,7 +922,8 @@ meaning.
 
 Write one JSON patch to `tmp/patch.json` with the Write tool and apply it with
 `./core/apply.py tmp/patch.json` (the WRITE section at the end of
-`./core/digest.py` shows every patch key). Include `"swept": true` and set
+`./core/digest.py` shows every patch key). Omit `swept`: this meeting-only run
+must not advance the next delta's Asana and Slack starting time. Set
 `"board": {"meeting_note": {"date": "<YYYY-MM-DD>", "found": true, "url": "<url>", "gist": "..."}}`
 (and `"migration_note"` to the same url and date when the standup shares its
 Meet call and Gemini doc with a programme-wide room).

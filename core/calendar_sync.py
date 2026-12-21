@@ -186,7 +186,8 @@ def tidy(raw: dict, me: str, work: re.Pattern | None = None) -> dict | None:
         "link": str(raw.get("html_link") or ""),
         "notes": notes,
         "client": client,
-        "work": bool(client or (work and work.search(title))),
+        "work": bool(client or (work and work.search(title))
+                     or any(rx.search(title) for rx, _ in records())),
         "people": len(people),
     }
 
@@ -524,14 +525,23 @@ def unread_notes(board: dict, days: int = 14) -> list[dict]:
         end = io_util.parse_iso(e.get("end"), default_tz=tz)
         if end is None or end > now:
             continue
+        rec = next((k for rx, k in rooms if rx.search(e["title"])), "")
+        if rec:
+            # A citation on a ticket or the other half of a shared call
+            # cannot stand in for this room's own note record.
+            note = board.get(rec) or {}
+            if str(note.get("date") or "") > e["date"]:
+                continue
+            if (note.get("found") and note.get("date") == e["date"]
+                    and doc_id(note.get("url")) in {doc_id(n["url"]) for n in gem} - {""}):
+                continue
+            out.append(e)
+            continue
         if {n["url"] for n in gem} & urls or {doc_id(n["url"]) for n in gem} & seen:
             continue
         mine = e["title"].strip().lower()
         if any(d == e["date"] and t and (t.startswith(mine) or mine.startswith(t))
                for d, t in named):
-            continue
-        rec = next((k for rx, k in rooms if rx.search(e["title"])), "")
-        if rec and str((board.get(rec) or {}).get("date") or "") > e["date"]:
             continue
         out.append(e)
     return sorted(out, key=lambda e: e["start"], reverse=True)
@@ -602,7 +612,7 @@ def standup_notes(board: dict, days: int = 7) -> dict | None:
     if done == last["date"]:
         if not (ready and docs):
             return None
-        if {doc_id(d["url"]) for d in docs} & read_docs(board):
+        if doc_id(note.get("url")) in {doc_id(d["url"]) for d in docs} - {""}:
             return None
         superseded = str(note.get("url") or "an earlier source")
     return {**last, "docs": docs, "ready": ready, "superseded": superseded,

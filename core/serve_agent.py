@@ -791,8 +791,6 @@ def run_scout(force: bool = False, interactive: bool = False) -> None:
     kind = agent.pick()
     if not _credential_ready_quiet(kind, allow_fetch=interactive, force=force):
         return
-    if calendar_sync.due():
-        threading.Thread(target=read_calendar, daemon=True).start()
     if scout.daily_full_refresh_due():
         scout.record_full_attempt()
         set_job("running", "Running daily full refresh…", background=True)
@@ -808,9 +806,10 @@ def run_scout(force: bool = False, interactive: bool = False) -> None:
             return
         scout_state.update(
             state="running",
-            said="Checking Asana and Slack…",
+            said="Checking tickets, Slack and meeting notes…",
             at=datetime.now().strftime("%H:%M"),
         )
+    started = time.monotonic()
     try:
         got = scout.check(on_proc=_set_scout_proc)
     except Exception as exc:  # noqa: BLE001
@@ -821,6 +820,8 @@ def run_scout(force: bool = False, interactive: bool = False) -> None:
         if scout_state["state"] == "idle":
             return
         if got.get("error"):
+            scout._log_run("failed: " + str(got["error"]).partition("\n")[0][:160],
+                           time.monotonic() - started, {})
             scout_state.update(
                 state="failed",
                 said=str(got["error"])[:160],
@@ -1279,12 +1280,14 @@ JOBS = {
 DELTA_PROMPT_TAIL = (
     "\n\n---\n\n"
     "## Delta refresh\n\n"
-    "Stage 1 (`./core/scout.py`) has just checked every Asana and Slack source and "
-    "saved only what moved to `{delta_rel}`. Follow **Delta mode** in the prompt above:\n"
+    "Stage 1 (`./core/scout.py`) saved changes and incomplete reads to `{delta_rel}`. "
+    "Follow **Delta mode** in the prompt above:\n"
     "1. Turn 1: Run `./core/digest.py --delta` once (never plain `./core/digest.py` or `--full`).\n"
-    "2. Turn 2: Fetch ONLY what `TO FETCH IN ONE PARALLEL TURN` lists. Do NOT re-run the "
-    "Asana census, Slack thread reads, or Slack searches already printed in `DELTA FINDINGS`.\n"
-    "3. Write `tmp/patch.json` with `\"swept\": true`, apply with `./core/apply.py tmp/patch.json`, "
+    "2. Fetch every source under `TO FETCH IN ONE PARALLEL TURN`, including RETRY entries "
+    "and their follow-ups. Do not repeat successful reads. On MEETING REVIEW reconcile "
+    "every open ticket, step and unsent draft against the notes and latest comments.\n"
+    "3. Write `tmp/patch.json` with `\"swept\": true` only on complete coverage. "
+    "Apply with `./core/apply.py tmp/patch.json`, "
     "run `./core/check.py`, fix anything it flags, and report concisely what moved.\n"
 )
 
@@ -1298,11 +1301,12 @@ REFRESH_SCOUTED_TAIL = (
     "It shows `DELTA FINDINGS` plus EVERY open ticket expanded for full board hygiene.\n"
     "2. Turn 2: Fetch ONLY what `TO FETCH IN ONE PARALLEL TURN` lists (plus any unread meeting "
     "notes listed in `DELTA FINDINGS`). Do NOT re-run the Asana census, gate, Slack thread reads, "
-    "or Slack searches already checked by Stage 1.\n"
+    "or Slack searches already checked by Stage 1. Complete all RETRY reads and follow-ups. "
+    "If a required read fails, report the gap and omit swept.\n"
     "3. Perform full board-wide hygiene across all open tickets (fix every `OUT OF DATE` audit "
     "finding, clean stale `where_it_stands` / `build.waiting_on` prose, retire resolved `news`, "
     "sync milestone phases/tickets, write today's `brief` if missing), write `tmp/patch.json` "
-    "with `\"swept\": true`, apply with `./core/apply.py tmp/patch.json`, and run `./core/check.py`.\n"
+    "with `\"swept\": true` only on complete coverage, apply with `./core/apply.py tmp/patch.json`, and run `./core/check.py`.\n"
 )
 
 PREP_FRESH_MINS = 30
@@ -1328,8 +1332,8 @@ PREP_DELTA_TAIL = (
     "2. Turn 2: fetch only what `TO FETCH IN ONE PARALLEL TURN` lists, plus the meeting "
     "notes the full digest's steps D, N and R name. The census, the gate and the Slack "
     "reads are done: their results are in `DELTA FINDINGS`, so do not run them again.\n"
-    "3. Fold what moved into the patch the way half one says, end it with "
-    "`\"swept\": true`, then write the script in the same patch.\n"
+    "3. Complete all RETRY reads and follow-ups. Fold what moved into the patch the way half one says, "
+    "include `\"swept\": true` only on complete coverage, then write the script in the same patch.\n"
 )
 
 
@@ -1638,6 +1642,11 @@ def run_agent(kind: str, background: bool = False) -> None:
                             f"the {kind} finished without writing {settings.client_rel(_board_path())}. "
                             f"Check {settings.client_rel(log)} or press it again.",
                         )
+                        return
+                    # apply.py removes the scout handoff only after a swept
+                    # patch has been saved. A partial run must not say Updated.
+                    if kind in ("refresh", "delta") and scout.DELTA.exists():
+                        set_job("failed", "Incomplete source checks. The next check will retry them.")
                         return
                     if kind == "refresh":
                         scout.record_full_refresh()

@@ -459,7 +459,7 @@ def _sweep_plan(b: dict, pre: dict | None = None) -> None:
     mcps = pre["mcps"] if (pre and "mcps" in pre) else targets.configured_mcps()
     gmail_q, _ = targets.email_query(checked)
     if gmail_q and "google" in mcps:
-        _out(f"  E. Client email (read-only): gmail_search_messages query=\"{gmail_q}\" max_results=10")
+        _out(f"  E. Client email (read-only): gmail_search_messages query=\"{gmail_q}\" page_size=10")
         _out("     = if any relevant email returned, call gmail_get_message and fold into the ticket.")
     _out("  2. Other threads & linked Notion/Miro/Docs (not looked at since the ticket last moved); mark them in \"checked\".")
     quiet_refs: list[str] = []
@@ -865,15 +865,36 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
     expand: set[str] = set(str(r) for r in (delta.get("touched_tickets") or []) if r)
     since_utc = delta.get("stories_since_utc") or _asana_since(b.get("checked_at", ""))
 
-    _out("DELTA FINDINGS  (pre-fetched by scout.py across all Asana & Slack sources)")
-    _out("  Do NOT re-run the Asana census, Slack thread reads, or Slack searches already shown below.")
+    _out("DELTA FINDINGS  (pre-fetched by scout.py)")
+    _out("  Do not repeat completed reads. Retry every incomplete read under TO FETCH.")
     if not delta.get("changed"):
         _out(f"  Zero external changes detected at {delta.get('checked_at', '?')}. No Asana/Slack reads needed; focus on board hygiene, audit items, and stale prose.")
     else:
-        _out("  Only call get_task_stories / get_task / drive_read_file for the items listed under TO FETCH.")
+        _out("  Fetch the sources under TO FETCH, including any follow-ups they require.")
 
     story_gids: list[str] = []
     full_task_gids: list[str] = []
+    retries = delta.get("retry_reads") or []
+    context = [r for r in delta.get("slack_replies") or [] if r.get("needs_context")]
+    if delta.get("standup_notes") or delta.get("unread_notes") or delta.get("notion_meeting_notes"):
+        # A decision in the room need not touch a single Asana timestamp.
+        # Reconcile it with comments even if an earlier post ran mid-call.
+        _out("  MEETING REVIEW: compare the notes with every open ticket, step and unsent draft.")
+        for key in ("meeting_note", "migration_note", "gaps"):
+            if b.get(key):
+                _out(f"    Current {key}: {json.dumps(b[key], ensure_ascii=False)}")
+        _out("    Clear resolved gaps in board.gaps. Keep unrelated gaps and later meeting records.")
+        for ticket in b.get("tickets") or []:
+            if (ticket.get("asana") or {}).get("completed") and not any(
+                B.is_open(i) for i in ticket.get("items") or []
+            ):
+                continue
+            gid = str(ticket.get("id") or "")
+            expand.add(str(ticket.get("ref") or gid))
+            if gid.isdigit() and not ticket.get("no_ticket_yet"):
+                story_gids.append(gid)
+        midnight = settings.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        since_utc = min(since_utc, _asana_since(midnight.isoformat()))
 
     if delta.get("census_added"):
         _out(f"  + NEW ASSIGNED TICKETS ({len(delta['census_added'])}):")
@@ -920,7 +941,7 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
             ref = str(row.get("ref") or "")
             if ref and not ref.startswith("milestone:") and ref != "news/assigned":
                 expand.add(ref)
-            if len(full_task_gids) < 10 and ref != "news/assigned":
+            if ref != "news/assigned":
                 full_task_gids.append(gid)
             story_gids.append(gid)
             _out(f"    - {ref or gid} (gid={gid}, modified_at={row.get('modified_at')}): {row.get('name', '')[:80]}")
@@ -951,6 +972,8 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
                 same_day_notes.append((nkey, str(nrec["url"])))
     has_fetch = bool(
         dedup_stories
+        or retries
+        or context
         or dedup_tasks
         or same_day_notes
         or delta.get("standup_notes")
@@ -960,13 +983,17 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
     )
     if has_fetch:
         _out("  TO FETCH IN ONE PARALLEL TURN:")
+        for q in retries:
+            _out(f"    - RETRY {q['tag']}: {q['tool']} {json.dumps(q['args'], ensure_ascii=False)}")
+        for r in context:
+            _out(f"    - slack_read_thread (partial result, read all new replies): {r['url']}")
         if dedup_tasks:
             _out(
                 "    - get_task (check description `notes`, `due_on`, subtasks & custom fields) for gids: "
                 + ", ".join(dedup_tasks)
             )
-        if dedup_stories:
-            _out(f"    - get_task_stories task_ids={json.dumps(dedup_stories)} created_after={since_utc}")
+        for start in range(0, len(dedup_stories), 50):
+            _out(f"    - get_task_stories task_ids={json.dumps(dedup_stories[start:start+50])} created_after={since_utc}")
         for nkey, nurl in same_day_notes:
             _out(
                 f"    - Re-read today's {nkey} ({nurl}) + Notion meeting notes for instructions on"
@@ -977,17 +1004,14 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
             for d in st["docs"]:
                 _out(f"    - drive_read_file (standup notes {st.get('date')}, summary + transcript tabs): {d.get('url', '')}")
             if st.get("superseded"):
-                _out(f"      meeting_note was folded from {str(st['superseded'])[:80]} before this doc existed:")
-                _out("      add what that fold-in missed, then set meeting_note.url (and migration_note.url")
-                _out("      when the call was shared) to this doc. refresh.md \"The standup\".")
-            elif st.get("shared"):
-                _out("      One Meet call with the shared room: set meeting_note AND migration_note to this doc.")
+                _out(f"      Compare with the provisional meeting_note ({st['superseded']}) and correct omissions.")
+            if st.get("shared"):
+                _out(f"      Shared call with {', '.join(st['shared'])}: set meeting_note AND migration_note to this doc.")
         for e in delta.get("unread_notes") or []:
             for n in e.get("notes") or []:
                 if calendar_sync.GEMINI.search(n.get("title", "")):
                     _out(f"    - drive_read_file (meeting {e.get('date')} {e.get('title', '')[:45]},"
                          f" summary + transcript tabs): {n.get('url', '')}")
-                    break
         if delta.get("unread_notes"):
             _out("      Each gets its record (migration_note or an other_notes row) with url = that doc,")
             _out("      even when a record is already dated today from a Notion fallback.")
@@ -1040,7 +1064,7 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
                 expand.add(t_ref)
 
     if delta.get("slack_replies"):
-        _out(f"  * NEW SLACK THREAD REPLIES ({len(delta['slack_replies'])}; already fetched, no need to re-read):")
+        _out(f"  * NEW SLACK THREAD REPLIES ({len(delta['slack_replies'])}; see TO FETCH for partial reads):")
         for r in delta["slack_replies"]:
             if r.get("ticket"):
                 expand.add(str(r["ticket"]))
@@ -1385,6 +1409,12 @@ def _board(
         _out(f"    items ({len(rows)} shown{'' if args.everything else f', {closed} closed hidden'}):")
         for i in rows:
             _item_line(i, show_full_ticket)
+            if delta is not None and B.is_open(i):
+                for index, draft in enumerate(B.drafts(i), 1):
+                    if B.unsent(draft):
+                        for key in ("body_ruby", "body_ja", "body_en", "body"):
+                            if draft.get(key):
+                                _out(f"            unsent draft {index} (step {draft.get('step', '?')}) {key}: {draft[key]}")
         _out()
 
     if unchanged_open:

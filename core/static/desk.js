@@ -369,9 +369,14 @@
       if (boardMoved(s)) return;
       if (s.scout && s.scout.state === "running") {
         bootChecked = true;
-        chip("Checking", s.scout.said || "Checking Asana and Slack\u2026",
-          [["rn-doing", "Asana & Slack\u2026"]]);
+        chip("Checking", s.scout.said || "Checking tickets, Slack and meeting notes\u2026",
+          [["rn-doing", "Tickets, Slack & notes\u2026"]]);
         later(1800);
+        return;
+      }
+      if (s.scout && s.scout.state === "failed" && autoMins > 0) {
+        say("Delta check failed at " + s.scout.at + ": " + s.scout.said, "warn");
+        later(2500);
         return;
       }
       if (!bootChecked) {

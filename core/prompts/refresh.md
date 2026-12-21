@@ -68,17 +68,32 @@ post-call Gemini/Notion meeting notes, and wrote only what moved to
 1. **Turn 1: `./core/digest.py --delta`, once.** Never run plain `./core/digest.py`
    or `--full` on top of it; `--delta` already prints `DELTA FINDINGS`, `BRIEF`,
    `SCRIPT`, every touched or out-of-date ticket in full, and one-line summaries
-   of every unchanged ticket.
+   of every unchanged ticket. A MEETING REVIEW expands every open ticket. If
+   the terminal saves a large digest to a file, read the remaining sections
+   from that result before writing the patch.
 2. **Turn 2: fetch only `TO FETCH IN ONE PARALLEL TURN`.** Do **not** re-run the
    Asana census, the Slack thread reads, or the Slack searches already printed
    verbatim in `DELTA FINDINGS`. Only call `get_task_stories`, `get_task`,
    `drive_read_file`, `notion-fetch`, or `gmail_get_message` on the specific
    items listed under `TO FETCH` (plus a `slack_read_thread` only if a new Slack
-   search hit links to a thread whose surrounding replies you need). If `TO FETCH`
+   search hit links to a thread whose surrounding replies you need). Complete
+   every RETRY and partial read, including pagination and follow-up reads it
+   earns. Only mark a thread checked after reading it. If a required read still
+   fails, record the gap and omit `swept` so the next check covers the same
+   interval. If `TO FETCH`
    is absent because every change was a Slack message already printed in full,
    make zero source calls and write the patch straight away.
-3. **Apply every board rule below identically**, write `tmp/patch.json` with
-   `"swept": true` (`apply.py` stamps every quiet thread verified by the scout
+3. **On MEETING REVIEW**, read the full notes and transcript, including both
+   rooms of a shared call. Compare decisions, promises, and dates against every
+   open ticket, even when Asana did not move. Check the latest ticket comments
+   and follow-ups before acting on an earlier statement. On every delta, update
+   affected steps and unsent drafts in place, including translations, links,
+   deadlines and waits. Remove obsolete asks, preserve holds, sent history and
+   item numbers, and clear gaps the sources resolve. Never send anything.
+   Record each room only after reading its notes. Leave an unavailable note
+   pending. Report ticket coverage, changed item numbers and remaining gaps.
+   **Apply every board rule below identically**, write `tmp/patch.json` with
+   `"swept": true` only after complete coverage (`apply.py` stamps every quiet thread verified by the scout
    automatically), and run `./core/check.py`.
 4. **Pre-room speaking sync (when `DELTA FINDINGS` or `SWEEP PLAN` shows `PRE-ROOM SCRIPT SYNC ACTIVE`).**
    When a speaking session is within 90 minutes and today's `script` is already

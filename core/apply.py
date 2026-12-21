@@ -240,10 +240,16 @@ def apply(b: dict, patch: dict) -> list[str]:
 
     checked_urls = list(patch.get("checked_urls") or [])
     delta_file = settings.TMP_DIR / "delta.json"
+    swept_at = stamp
     if patch.get("swept") and delta_file.exists():
         try:
             d_obj = json.loads(delta_file.read_text(encoding="utf-8"))
             checked_urls.extend(d_obj.get("checked_urls") or [])
+            # A long meeting review can outlast the query overlap. The next
+            # delta must still see replies posted while this one was writing.
+            start = d_obj.get("started_at")
+            if isinstance(start, str) and str(b.get("checked_at") or "") < start <= stamp:
+                swept_at = start
         except (OSError, ValueError):
             pass
     if checked_urls:
@@ -312,8 +318,8 @@ def apply(b: dict, patch: dict) -> list[str]:
         said.append(f"{len(patch['glossary'])} glossary term(s)")
 
     if patch.get("swept"):
-        b["checked_at"] = stamp
-        said.append("checked_at = now")
+        b["checked_at"] = swept_at
+        said.append(f"checked_at = {swept_at}")
 
     unknown = set(patch) - {"events", "threads", "checked", "checked_urls", "tickets", "items",
                             "new_items", "new_tickets", "board", "glossary", "swept"}

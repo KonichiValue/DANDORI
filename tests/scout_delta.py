@@ -8,6 +8,7 @@ import copy
 import json
 import sys
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -21,6 +22,7 @@ import digest as D  # noqa: E402
 import prioritize as P  # noqa: E402
 import scout  # noqa: E402
 import serve as SV  # noqa: E402
+import serve_agent  # noqa: E402
 import settings  # noqa: E402
 import targets  # noqa: E402
 
@@ -175,6 +177,12 @@ def run_tests() -> list[str]:
         expect("old thread channel search built", "slack_chan:C00000022" in q_by_tag)
         expect("canvas read built", "canvas:F00000099" in q_by_tag)
         expect("gmail client delta query built", "gmail_client" in q_by_tag)
+        expect("email uses the Google connector's page size", q_by_tag["gmail_client"]["args"]["page_size"] == 10)
+        expect("numeric task ids match strings without relaxing filters",
+               scout._query_sig("task", {"task_id": 123}) == scout._query_sig("task", {"task_id": "123"}))
+        old = {f"Z:{1000000000 + i}.000000" for i in range(600)}
+        expect("new messages survive cache eviction regardless of channel",
+               "A:1797819281.000000" in scout._recent_slack(old | {"A:1797819281.000000"}))
 
         quiet_paired = [
             (
@@ -320,11 +328,14 @@ def run_tests() -> list[str]:
             tmp_path = Path(tmpd)
             delta_file = tmp_path / "delta.json"
             delta_file.write_text(
-                json.dumps({"checked_urls": [b_stamp["tickets"][0]["threads"][0]["url"]]}),
+                json.dumps({"checked_urls": [b_stamp["tickets"][0]["threads"][0]["url"]],
+                            "started_at": "2026-11-11T09:39:00+09:00"}),
                 encoding="utf-8",
             )
-            with mock.patch.object(settings, "TMP_DIR", tmp_path):
+            with mock.patch.object(settings, "TMP_DIR", tmp_path), mock.patch.object(settings, "now", return_value=now_pre_room):
                 A.apply(b_stamp, {"swept": True})
+            expect("updates arriving during a long sweep remain eligible",
+                   b_stamp["checked_at"] == "2026-11-11T09:39:00+09:00")
             expect("apply.py stamps scout-checked thread watermark",
                    b_stamp["tickets"][0]["threads"][0]["checked"] != "2026-11-01T00:00:00+09:00")
 
@@ -434,6 +445,12 @@ def run_tests() -> list[str]:
             res_room = scout.analyze_results(b, copy.deepcopy(seen), m_room, room_paired, now=now_afternoon)
             expect("new Notion meeting note triggers delta",
                    res_room["changed"] is True and len(res_room["notion_meeting_notes"]) == 1)
+            unrelated = {"results": [{"Title": "Client training", "url": "https://app.notion.com/p/other"}]}
+            result = scout.analyze_results(b, seen, m_room, [(room_paired[-1][0], json.dumps(unrelated))], now_afternoon)
+            expect("first-word match alone does not trigger a meeting review", not result["notion_meeting_notes"])
+            expect("a different sweep cannot hide a still-unrecorded room",
+                   scout.analyze_results(b, {"swept_notion_note_ids": ["https://app.notion.com/p/abcd1234567890"]},
+                                         m_room, room_paired, now_afternoon)["notion_meeting_notes"])
 
         # 10. digest --delta expands tickets matched by build GID / KT id in prioritization Slack posts
         #     and prints last_round, raised, and build name/why inline (zero follow-up digest calls).
@@ -719,6 +736,107 @@ def run_tests() -> list[str]:
         expect("compact._allowed_saved_path allows Claude tool-results and tmp paths",
                C_mod._allowed_saved_path(str(Path.home() / ".claude" / "projects" / "demo" / "tool-results" / "out.txt")) is not None
                and C_mod._allowed_saved_path(str(settings.TMP_DIR / "out.json")) is not None)
+
+    # Exercise the actual timer -> scout lock -> delta path. Testing only
+    # analyze_results missed a startup failure before the first MCP read.
+    cfg = copy.deepcopy(SAMPLE_CFG)
+    cfg["meeting"]["also"].append({
+        "kind": "programme", "name": "Programme Daily", "record": "migration_note",
+        "time_local": "11:00", "days": ["Wed"],
+    })
+    doc = "https://docs.google.com/document/d/1234567890abcdefghijkl/edit"
+    call = {"work": True, "date": "2026-11-11", "join": "same-call"}
+    morning = dict(call, title="Client Standup", at="10:30", start="2026-11-11T10:30:00+09:00",
+                   end="2026-11-11T11:00:00+09:00", until="11:00", notes=[])
+    daily = dict(call, title="Programme Daily", at="11:00", start=morning["end"],
+                 end="2026-11-11T11:30:00+09:00", until="11:30",
+                 notes=[{"title": "Notes by Gemini", "url": doc + "?usp=calendar"}])
+    snapshot = {"events": [morning, daily], "fetched_at": "2026-11-11T11:51+09:00"}
+    b = sample_board()
+    b["meeting_note"] = {"date": call["date"], "found": True, "url": "https://app.notion.com/p/first"}
+    b["tickets"][0]["items"][0]["drafts"] = [{"body_en": "Review this"}, {"body_en": "Sent already", "sent": True}]
+    b["tickets"].append({"id": "1200000000000202", "ref": "QUIET", "asana": {"completed": False}, "items": []})
+    b["tickets"].append({"id": "1200000000000203", "ref": "CLOSED", "asana": {"completed": True}, "items": []})
+    now = datetime(2026, 11, 11, 11, 52, tzinfo=tz)
+    kind = mock.Mock(binary="claude")
+    kind.name = "claude"
+    proc = mock.Mock(returncode=0)
+    proc.communicate.return_value = ("", "")
+    with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+        root = Path(td)
+        board_path = root / "board.json"
+        board_path.write_text(json.dumps(b))
+        for patch in (
+            mock.patch.multiple(settings, conf=lambda: cfg, now=lambda: now, auto_sweep_mins=lambda: 15),
+            mock.patch.object(calendar_sync, "load_raw", return_value=snapshot),
+            mock.patch.object(calendar_sync, "seen_at", return_value=snapshot["fetched_at"]),
+            mock.patch.object(scout, "daily_full_refresh_due", return_value=False),
+            mock.patch.object(scout.B, "BOARD", board_path),
+            mock.patch.object(SV, "BOARD", board_path),
+            mock.patch.multiple(scout, LOCK=root / "lock", SEEN=root / "seen", DELTA=root / "delta", LOG=root / "log"),
+            mock.patch.object(calendar_sync, "fetch", side_effect=AssertionError("unexpected calendar read")),
+            mock.patch.object(targets, "configured_mcps", return_value={"asana", "slack", "notion"}),
+            mock.patch.object(AG, "pick", return_value=kind),
+            mock.patch.object(AG, "strict_mcp_flags", return_value=[]),
+            mock.patch.object(scout.subprocess, "Popen", return_value=proc),
+            mock.patch.object(serve_agent, "lock_held", return_value=False),
+            mock.patch.object(serve_agent, "scout_state", {"state": "idle"}),
+            mock.patch.object(serve_agent, "job", {"state": "idle"}),
+            mock.patch.object(serve_agent.threading, "Thread", side_effect=lambda target, **kw: mock.Mock(start=target)),
+        ):
+            stack.enter_context(patch)
+        with mock.patch.object(serve_agent, "run_agent") as run:
+            scout.save_seen({"checked_at": "2026-11-11T11:48:00+09:00"})
+            expect("new calendar notes wake scout before the next interval", scout.due(now))
+            census = q_by_tag["census"]
+            thread = q_by_tag["thread:C00000011:1794350000.000000"]
+            plan = ([census, thread], meta)
+            reads = [quiet_paired[0], (thread, '{"messages":"no new replies"}')]
+            with (
+                mock.patch.object(scout, "build_queries", return_value=plan),
+                mock.patch.object(scout, "_parse_stream", return_value=(reads, {"calls": 2, "usage": {}})),
+            ):
+                serve_agent.run_scout()
+                expect("automatic delta started", run.call_args == mock.call("delta", background=True),
+                       str(serve_agent.scout_state))
+                delta = json.loads(scout.DELTA.read_text())
+                expect("meeting alone wakes the delta", delta["changed"] and not delta.get("retry_reads")
+                       and not delta["moved_asana"] and not delta["slack_replies"])
+                expect("no immediate repeat on same calendar snapshot", not scout.due(now))
+                expect("shared doc replaces provisional Notion record exactly once",
+                       delta["standup_notes"]["superseded"] == b["meeting_note"]["url"] and not delta["unread_notes"])
+                D._lines.clear()
+                D._board(b, ns, False, delta)
+                text = "\n".join(D._lines)
+                expect("meeting review covers quiet tickets and unsent drafts",
+                       "=== QUIET " in text and "=== CLOSED " not in text and "Review this" in text
+                       and "Sent already" not in text and text.count(doc) == 1
+                       and '"1200000000000202"' in text and '"1200000000000203"' not in text)
+                b["meeting_note"]["url"] = doc + "?tab=summary"
+                expect("one room's citation does not hide the other", calendar_sync.unread_notes(b) == [daily])
+                b["migration_note"] = dict(b["meeting_note"])
+                board_path.write_text(json.dumps(b))
+                quiet = scout.check()
+                expect("both rooms recorded and all reads complete stays quiet",
+                       not quiet.get("changed") and scout.load_seen().get("verified_clean_at") and not scout.DELTA.exists(),
+                       str(quiet))
+                reads.pop()
+                expect("missing read alone prevents a clean check", scout.check().get("changed") is True)
+                reads.append((thread, '{"error":"unavailable"}'))
+                scout.check()
+                incomplete = json.loads(scout.DELTA.read_text())
+                D._lines.clear()
+                D._delta_plan(b, incomplete)
+                expect("failed reads require retry and never mark a thread checked",
+                       incomplete["retry_reads"] == [thread] and not incomplete["checked_urls"]
+                       and "RETRY thread:" in "\n".join(D._lines))
+
+        item = b["tickets"][0]["items"][0]
+        item["steps"] = ["Post draft 2.", "Send draft 3.", "Submit the request with draft 1's fields."]
+        item["drafts"][0]["step"] = 1
+        report = D.audit.Report()
+        D.audit.check_step_shape(b, report)
+        expect("steps cannot send a posted, missing or incorrectly numbered draft", report.total == 3)
 
     return failures
 

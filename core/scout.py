@@ -246,6 +246,11 @@ def huddle_stale_today(b: dict, now: datetime | None = None) -> dict | None:
     return None
 
 
+def _recent_slack(keys: set[str]) -> list[str]:
+    """Bound the cache by message time, not the alphabetical channel ID."""
+    return sorted(keys, key=lambda key: (key.rsplit(":", 1)[-1], key))[-600:]
+
+
 def _sync_seen_with_board(b: dict, seen: dict) -> dict:
     """Promote pending watermarks to `swept` once `board.checked_at` has advanced."""
     b_checked = str(b.get("checked_at") or "")
@@ -254,31 +259,26 @@ def _sync_seen_with_board(b: dict, seen: dict) -> dict:
     swept_slack = set(seen.get("swept_slack_keys") or [])
     swept_canvas = dict(seen.get("swept_canvas_hash") or {})
     swept_email = set(seen.get("swept_email_ids") or [])
-    swept_notion_notes = set(seen.get("swept_notion_note_ids") or [])
 
     if b_checked and b_checked != prev_b:
         swept_mod.update(seen.get("pending_asana_mod") or {})
         swept_slack.update(seen.get("pending_slack_keys") or [])
         swept_canvas.update(seen.get("pending_canvas_hash") or {})
         swept_email.update(seen.get("pending_email_ids") or [])
-        swept_notion_notes.update(seen.get("pending_notion_note_ids") or [])
         seen["pending_asana_mod"] = {}
         seen["pending_slack_keys"] = []
         seen["pending_canvas_hash"] = {}
         seen["pending_email_ids"] = []
-        seen["pending_notion_note_ids"] = []
         seen["board_checked_at"] = b_checked
 
     # Bound state size over months of running.
     if len(swept_mod) > 400:
         for k in list(swept_mod.keys())[:-400]:
             swept_mod.pop(k, None)
-    swept_slack_list = sorted(swept_slack)[-600:]
     seen["swept_asana_mod"] = swept_mod
-    seen["swept_slack_keys"] = swept_slack_list
+    seen["swept_slack_keys"] = _recent_slack(swept_slack)
     seen["swept_canvas_hash"] = swept_canvas
     seen["swept_email_ids"] = sorted(swept_email)[-200:]
-    seen["swept_notion_note_ids"] = sorted(swept_notion_notes)[-200:]
     return seen
 
 
@@ -388,7 +388,7 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
         # When no CE build projects are configured, check open tickets' internal_ticket GIDs directly.
         seen_int: set[str] = set()
         for t in b.get("tickets") or []:
-            if (t.get("asana") or {}).get("completed") or not any(B.is_open(i) for i in t.get("items") or []):
+            if (t.get("asana") or {}).get("completed") and not any(B.is_open(i) for i in t.get("items") or []):
                 continue
             u = str((t.get("internal_ticket") or {}).get("url") or "")
             m_gid = ASANA_GID_RE.search(u) or re.search(r"/(\d{10,})(?:[/?#]|$)", u)
@@ -474,25 +474,13 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
     for t in b.get("tickets") or []:
         open_items = [i for i in t.get("items") or [] if B.is_open(i)]
         asana = t.get("asana") or {}
-        b_stage = str(((t.get("internal_ticket") or {}).get("build") or {}).get("stage") or "").strip().lower()
-        in_refinement = b_stage == "refining" and not asana.get("completed")
-        in_active_cycle = (
-            not asana.get("completed")
-            and ("this cycle" in str(asana.get("section") or "").lower() or "current cycle" in str(asana.get("section") or "").lower())
-            and str(asana.get("status") or "").strip().lower() not in {"実装完了", "対応完了", "実装しない", "完了", "done", "closed"}
-        )
-        if not open_items and not in_refinement and not in_active_cycle:
+        if not open_items and asana.get("completed"):
             continue
         ref = str(t.get("ref") or "")
-        links = [
-            str(th.get("url") or "")
-            for th in (t.get("threads") or [])
-            if open_items
-            or in_active_cycle
-            or "refinement" in str(th.get("where") or "").lower()
-            or "refinement" in str(th.get("label") or "").lower()
-        ]
+        links = [str(th.get("url") or "") for th in t.get("threads") or []]
         for i in open_items:
+            if i.get("link"):
+                links.append(str(i["link"]))
             for d in B.drafts(i):
                 if d.get("link"):
                     links.append(str(d["link"]))
@@ -510,6 +498,8 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
 
         for url in links:
             key = _slack_ts(url)
+            if key:
+                all_board_threads.setdefault(key, ref)
             if not key or key in seen_threads:
                 continue
             seen_threads.add(key)
@@ -591,7 +581,7 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
         queries.append({
             "tag": "gmail_client",
             "tool": "mcp__google__gmail_search_messages",
-            "args": {"query": gmail_q, "max_results": 10},
+            "args": {"query": gmail_q, "page_size": 10},
         })
 
     # 7. Notion meeting notes: only when a scheduled room ended today without its
@@ -658,14 +648,10 @@ def _run_hook() -> int:
         saved = SAVED_FILE_RE.search(raw)
         if saved:
             disk_raw = compact.read_saved_file(saved.group(1))
-            if disk_raw is not None:
-                raw = disk_raw
-            else:
-                raw = compact.compact_text(raw, tool=tool, tool_input=tool_input)
-        else:
+            raw = disk_raw or ""
+        # Keep empty data/results arrays distinct from a malformed response.
+        if not tool.endswith(("__search_tasks", "__notion-query-meeting-notes")):
             raw = compact.compact_text(raw, tool=tool, tool_input=tool_input)
-        import io_util  # noqa: E402
-
         io_util.ensure_private_dir(out_dir)
         fname = f"{time.time_ns()}-{os.getpid()}.json"
         io_util.atomic_write_text(
@@ -684,12 +670,20 @@ def _run_hook() -> int:
     return 0
 
 
+def _query_sig(tool: str, args: dict) -> tuple[str, str]:
+    # Claude sometimes passes numeric IDs as integers and limits as strings.
+    # Keep every filter in the signature, especially the room and date.
+    normalized = {k: str(v) if isinstance(v, int) and not isinstance(v, bool) else v
+                  for k, v in args.items() if v is not None}
+    return tool, json.dumps(normalized, sort_keys=True)
+
+
 def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None) -> tuple[list[tuple[dict, str]], dict]:
     """Match every `tool_use` with its raw MCP response (from `hook_dir` or stream)
     and sum deduplicated API turn token usage."""
     by_sig: dict[tuple[str, str], list[dict]] = {}
     for q in queries:
-        sig = (q["tool"], json.dumps(q["args"], sort_keys=True))
+        sig = _query_sig(q["tool"], q["args"])
         by_sig.setdefault(sig, []).append(q)
 
     call_map: dict[str, dict] = {}
@@ -724,7 +718,7 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
                 if not tname.startswith("mcp__"):
                     continue
                 inp = part.get("input") or {}
-                sig = (tname, json.dumps(inp, sort_keys=True))
+                sig = _query_sig(tname, inp)
                 q_list = by_sig.get(sig)
                 q_meta = q_list.pop(0) if q_list else {"tag": tname, "tool": tname, "args": inp}
                 call_map[str(part.get("id") or "")] = q_meta
@@ -756,7 +750,7 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
         # receives 100% unclipped data while the model only saw "ok".
         by_sig_hook: dict[tuple[str, str], list[dict]] = {}
         for q in queries:
-            sig = (q["tool"], json.dumps(q["args"], sort_keys=True))
+            sig = _query_sig(q["tool"], q["args"])
             by_sig_hook.setdefault(sig, []).append(q)
         for fpath in sorted(hook_dir.glob("*.json")):
             try:
@@ -765,7 +759,7 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
                 continue
             tname = str(rec.get("tool") or "")
             inp = rec.get("input") or {}
-            sig = (tname, json.dumps(inp, sort_keys=True))
+            sig = _query_sig(tname, inp)
             q_list = by_sig_hook.get(sig)
             q_meta = q_list.pop(0) if q_list else {"tag": tname, "tool": tname, "args": inp}
             paired.append((q_meta, str(rec.get("raw") or "")))
@@ -919,6 +913,24 @@ def _parse_channel_messages(messages_text: str, channel_id: str) -> list[dict]:
     return out
 
 
+def _complete_read(query: dict, text: str) -> bool:
+    """A missing hook, error or partial search cannot verify a source."""
+    raw = text.strip()
+    if not raw or re.match(r"(?i)^(error[: ]|failed to |unauthorized|forbidden|permission denied)", raw):
+        return False
+    obj = _unwrap_json(raw)
+    if isinstance(obj, dict) and (obj.get("error") or obj.get("isError") or obj.get("is_error")):
+        return False
+    if query["tool"].endswith("__search_tasks"):
+        return (isinstance(obj, dict) and isinstance(obj.get("data"), list)
+                and not obj.get("next_page") and not obj.get("has_more"))
+    if query["tag"].startswith("notion_notes:"):
+        return isinstance(obj, dict) and isinstance(obj.get("results"), list)
+    if query["tag"].startswith("thread:") and isinstance(obj, dict):
+        return "messages" in obj
+    return True
+
+
 def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, str]],
                     now: datetime | None = None) -> dict:
     """Compare all MCP results against `board.json` and `seen` deterministically."""
@@ -930,7 +942,6 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
     swept_slack: set[str] = set(seen.get("swept_slack_keys") or []) | _board_known_slack_keys(b)
     swept_canvas: dict[str, str] = seen.get("swept_canvas_hash") or {}
     swept_email: set[str] = set(seen.get("swept_email_ids") or [])
-    swept_notion_notes: set[str] = set(seen.get("swept_notion_note_ids") or [])
 
     checked_dt = _parse_iso(str(b.get("checked_at") or ""))
     floor_epoch = (checked_dt.timestamp() - 240.0) if checked_dt else 0.0
@@ -948,7 +959,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
         ref = str(t.get("ref") or "")
         if tid.isdigit():
             tickets_by_gid[tid] = t
-        if not (t.get("asana") or {}).get("completed"):
+        if not (t.get("asana") or {}).get("completed") or any(B.is_open(i) for i in t.get("items") or []):
             if ref:
                 board_needles.add(ref.lower())
             if tid.isdigit():
@@ -986,6 +997,9 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
         if m_gid:
             news_gids.add(m_gid.group(1))
 
+    for build in (b.get("prioritization") or {}).get("builds") or []:
+        if build.get("gid") and build.get("ticket"):
+            internal_gid_to_ref.setdefault(str(build["gid"]), build["ticket"])
     prio_gids = {
         str(x.get("gid")): str(x.get("kt") or "")
         for x in ((b.get("prioritization") or {}).get("builds") or [])
@@ -1010,7 +1024,6 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
     new_pending_slack: set[str] = set()
     new_pending_canvas: dict[str, str] = {}
     new_pending_email: set[str] = set()
-    new_pending_notion_notes: set[str] = set()
     census_ran = False
 
     def is_new_mod(gid: str, mod_str: str) -> bool:
@@ -1219,7 +1232,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                 new_pending_mod[gid] = mod
 
         elif tag.startswith("thread:"):
-            msg_text = str(obj.get("messages") if isinstance(obj, dict) else raw_text).strip()
+            msg_text = str((obj.get("messages") or "") if isinstance(obj, dict) else raw_text).strip()
             if (
                 msg_text
                 and not msg_text.startswith("no new replies")
@@ -1235,7 +1248,8 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                     new_pending_slack.add(k)
                 slack_replies.append({
                     **tmeta,
-                    "messages": msg_text[:3000],
+                    "messages": msg_text[-3000:],
+                    "needs_context": len(msg_text) > 3000 or bool(isinstance(obj, dict) and obj.get("pagination_info")),
                 })
 
         elif tag in ("slack_from_me", "slack_mentions", "slack_from_lead") or tag.startswith(("slack_chan:", "slack_hint:")):
@@ -1250,7 +1264,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
             workstream_kw = str(settings.section("owner").get("workstream") or "").strip().lower()
 
             for h in hits:
-                if h["key"] in swept_slack:
+                if h["key"] in swept_slack or h["key"] in new_pending_slack:
                     continue
                 try:
                     ts_f = float(h["ts"])
@@ -1371,22 +1385,24 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
 
         elif tag.startswith("notion_notes:"):
             rmeta = (meta.get("notion_room_meta") or {}).get(tag) or {}
-            txt = json.dumps(obj, ensure_ascii=False) if obj is not None else str(raw_text or "")
-            # Look for a Notion page URL or 32-hex ID in the query-meeting-notes response.
-            urls = re.findall(r"https?://(?:www\.notion\.so|app\.notion\.com)/[^\s\"')<>]+", txt)
-            if not urls and ("results\":[]" in txt.replace(" ", "") or "no meeting notes" in txt.lower() or len(txt.strip()) < 25):
-                continue
-            page_key = urls[0] if urls else hashlib.sha1(txt[:500].encode("utf-8")).hexdigest()[:16]
-            if page_key in swept_notion_notes:
-                continue
-            new_pending_notion_notes.add(page_key)
-            notion_meeting_notes.append({
-                "room": rmeta.get("name", ""),
-                "notes_title": rmeta.get("notes_title", ""),
-                "record": rmeta.get("record", "migration_note"),
-                "date": rmeta.get("date", today),
-                "url": urls[0] if urls else "",
-            })
+            # Only unfolded rooms are queried. A different sweep advancing
+            # checked_at is not evidence that we read this room's notes.
+            rows = obj.get("results") if isinstance(obj, dict) else []
+            for row in rows or []:
+                if not isinstance(row, dict) or not row.get("url"):
+                    continue
+                title = row.get("Title") or row.get("title")
+                rx = calendar_sync._title_rx(rmeta.get("notes_title"))
+                if title and rx and not rx.search(str(title)):
+                    continue
+                notion_meeting_notes.append({
+                    "room": rmeta.get("name", ""),
+                    "notes_title": rmeta.get("notes_title", ""),
+                    "record": rmeta.get("record", "migration_note"),
+                    "date": rmeta.get("date", today),
+                    "url": row["url"],
+                })
+                break
 
     # Local checks: unread Gemini meeting notes and missing morning brief on a new weekday.
     standup_st = calendar_sync.standup_notes(b)
@@ -1459,7 +1475,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
         "notion_meeting_notes": notion_meeting_notes,
         "standup_ready": standup_ready,
         "standup_notes": standup_ready,
-        "unread_notes": unread_docs[:6],
+        "unread_notes": unread_docs,
         "brief_missing": brief_missing,
         "huddle_stale": huddle_stale,
         "checked_urls": meta["checked_urls"],
@@ -1469,11 +1485,9 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
             "slack_keys": sorted(new_pending_slack),
             "canvas_hash": new_pending_canvas,
             "email_ids": sorted(new_pending_email),
-            "notion_note_ids": sorted(new_pending_notion_notes),
-            "swept_slack": sorted(swept_slack)[-600:],
+            "swept_slack": _recent_slack(swept_slack),
             "swept_canvas": swept_canvas,
             "swept_email": sorted(swept_email)[-200:],
-            "swept_notion_notes": sorted(swept_notion_notes)[-200:],
             "brief_date": today if brief_missing else seen.get("brief_triggered_for", ""),
         },
     }
@@ -1526,9 +1540,10 @@ def check(
         if kind is None or kind.name != "claude":
             return {"error": "Claude Code is not available"}
 
-        if calendar_sync.stale_for_sweep():
+        if calendar_sync.due() or calendar_sync.stale_for_sweep():
             calendar_sync.fetch()
 
+        calendar_at = calendar_sync.load_raw().get("fetched_at", "")
         b = B.load(track_base=False)
         seen = _sync_seen_with_board(b, load_seen())
         queries, meta = build_queries(b, seen)
@@ -1660,26 +1675,33 @@ def check(
             tail = (stderr or stdout)[-240:].strip()
             return {"error": f"scout received no MCP results ({tail})"}
 
-        analysis = analyze_results(b, seen, meta, paired)
-        if not analysis["census_ran"] and any(q["tag"] == "census" for q in queries):
-            _log_run("incomplete", time.monotonic() - began, stats)
-            return {"error": "scout did not complete the Asana census"}
+        complete = [(q, text) for q, text in paired if _complete_read(q, text)]
+        covered = {q["tag"] for q, _ in complete}
+        retries = [q for q in queries if q["tag"] not in covered]
+        analysis = analyze_results(b, seen, meta, complete)
+        analysis["started_at"] = started_iso
+        if retries:
+            # Let the delta fetch missing sources alongside new notes. Never infer
+            # reassignments from a failed census or mark an unread thread checked.
+            analysis["changed"] = True
+            analysis["retry_reads"] = retries
+            analysis["checked_urls"] = [row["url"] for tag, row in meta["thread_meta"].items()
+                                        if tag in covered]
+            analysis["pre_room_prep_sync"] = pre_room_sync(b, settings.now())
 
         pending = analysis.pop("_pending")
         took = round(time.monotonic() - began, 1)
         seen["checked_at"] = analysis["checked_at"]
+        seen["calendar_at"] = calendar_at
         seen["swept_slack_keys"] = pending["swept_slack"]
         seen["swept_canvas_hash"] = pending["swept_canvas"]
         seen["swept_email_ids"] = pending["swept_email"]
-        seen["swept_notion_note_ids"] = pending["swept_notion_notes"]
         seen["last_stats"] = {"took_secs": took, **stats["usage"], "calls": stats["calls"]}
 
         if not analysis["changed"]:
             seen["verified_clean_at"] = started_iso
             save_seen(seen)
             if always_write_delta:
-                import io_util  # noqa: E402
-
                 io_util.ensure_private_dir(DELTA.parent)
                 io_util.atomic_write_text(
                     DELTA,
@@ -1704,12 +1726,9 @@ def check(
         seen["pending_slack_keys"] = sorted(set(seen.get("pending_slack_keys") or []) | set(pending["slack_keys"]))
         seen["pending_canvas_hash"] = {**(seen.get("pending_canvas_hash") or {}), **pending["canvas_hash"]}
         seen["pending_email_ids"] = sorted(set(seen.get("pending_email_ids") or []) | set(pending["email_ids"]))
-        seen["pending_notion_note_ids"] = sorted(set(seen.get("pending_notion_note_ids") or []) | set(pending["notion_note_ids"]))
         if pending["brief_date"]:
             seen["brief_triggered_for"] = pending["brief_date"]
         save_seen(seen)
-
-        import io_util  # noqa: E402
 
         io_util.ensure_private_dir(DELTA.parent)
         io_util.atomic_write_text(
@@ -1719,6 +1738,8 @@ def check(
         )
 
         reasons: list[str] = []
+        if retries:
+            reasons.append(f"{len(retries)} incomplete read(s)")
         if analysis["census_added"]:
             reasons.append(f"{len(analysis['census_added'])} new ticket(s)")
         if analysis["census_missing"]:
@@ -1852,7 +1873,16 @@ def due(now: datetime | None = None) -> bool:
     last_dt = _parse_iso(last_checked_at())
     if last_dt is None:
         return True
-    return (now - last_dt) >= timedelta(minutes=mins)
+    if now - last_dt >= timedelta(minutes=mins):
+        return True
+    # The independent calendar poll can land a doc just after a quiet scout.
+    # Wake once for that snapshot, then leave retries to the normal interval.
+    fetched = calendar_sync.load_raw().get("fetched_at")
+    if fetched and fetched != load_seen().get("calendar_at"):
+        b = B.load(track_base=False)
+        st = calendar_sync.standup_notes(b)
+        return bool((st and st.get("ready") and st.get("docs")) or calendar_sync.unread_notes(b))
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
