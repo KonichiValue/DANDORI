@@ -776,7 +776,7 @@ def _named(where: str) -> str:
     """The meeting a timeline event's `where` names, squashed, or "".
 
     `where` is free text a sweep wrote ("Billing standup (Gemini notes)",
-    "Migration Daily Stand Up, 13 Oct"), so what comes before a bracket or
+    "Programme Daily Stand Up, 13 Oct"), so what comes before a bracket or
     comma is the room."""
     return _squash(re.split(r"[(,（、]", str(where or ""), maxsplit=1)[0])
 
