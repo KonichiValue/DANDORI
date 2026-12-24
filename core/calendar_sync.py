@@ -29,8 +29,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -192,47 +194,105 @@ def tidy(raw: dict, me: str, work: re.Pattern | None = None) -> dict | None:
     }
 
 
-def results(stream: str) -> list[dict]:
-    """Every raw event in the run's tool results, read from wherever they went.
+def _page(body) -> dict | None:
+    """Read inline and trusted saved responses without treating event text as a path."""
+    import compact
 
-    A short answer comes back inline. A long one, which is every real week, is
-    written to a file and the result only names it.
-    """
-    out: list[dict] = []
+    if isinstance(body, dict) and (body.get("isError") or body.get("is_error")):
+        return None
+    text = compact.response_text(body)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        saved = compact.SAVED_FILE_RE.search(text)
+        if not saved:
+            return None
+        try:
+            data = json.loads(compact.read_saved_file(saved.group(1)) or "")
+        except ValueError:
+            return None
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        try:
+            data = json.loads(data[0].get("text") or "")
+        except (TypeError, ValueError):
+            return None
+    if (not isinstance(data, dict) or data.get("error") or data.get("isError")
+            or not isinstance(data.get("items"), list)
+            or any(not isinstance(e, dict) or not e.get("id") for e in data["items"])):
+        return None
+    token = data.get("next_page_token") or data.get("nextPageToken")
+    if (data.get("has_more") and not token) or (token and not isinstance(token, str)):
+        return None
+    return {"items": data["items"], "next_page_token": token}
+
+
+def _calendar_hook(folder: Path) -> int:
+    """Keep the event data local. Only the pagination token goes back to the model."""
+    event = json.load(sys.stdin)
+    if event.get("tool_name") != TOOL:
+        return 0
+    page = _page(event.get("tool_response"))
+    if page is None:
+        return 0  # Older or unknown envelopes still go through the stream parser.
+    path = folder / f"{time.time_ns()}-{os.getpid()}.json"
+    io_util.atomic_write_text(path, json.dumps([event.get("tool_input"), page]), mode=0o600)
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "updatedMCPToolOutput": json.dumps({"next_page_token": page["next_page_token"]}),
+    }}))
+    return 0
+
+
+def _stream_pages(stream: str):
+    calls = {}
     for line in stream.splitlines():
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if row.get("type") != "user":
+        if not isinstance(row, dict) or row.get("type") not in ("assistant", "user"):
             continue
         for part in (row.get("message") or {}).get("content") or []:
-            if not isinstance(part, dict) or part.get("type") != "tool_result":
+            if not isinstance(part, dict):
                 continue
-            body = part.get("content")
-            if isinstance(body, list):
-                body = "".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
-            body = str(body or "")
-            saved = re.search(r"saved to (\S+?\.(?:txt|json))", body)
-            if saved:
-                import compact  # noqa: E402
+            if part.get("type") == "tool_use" and part.get("name") == TOOL:
+                calls[part.get("id")] = part.get("input")
+            if part.get("type") == "tool_result" and not part.get("is_error"):
+                page = _page(part.get("content"))
+                if page is not None:
+                    yield calls.get(part.get("tool_use_id")), page
 
-                disk_raw = compact.read_saved_file(saved.group(1))
-                if disk_raw is None:
-                    continue
-                body = disk_raw
-            try:
-                got = json.loads(body)
-            except ValueError:
+
+def _complete_window(pages, expected: dict | None = None) -> list[dict] | None:
+    """Take the first complete traversal. Never mix a retry into an earlier page."""
+    out = []
+    token = None
+    used = set()
+    for args, page in pages:
+        if expected is not None:
+            if not isinstance(args, dict) or any(args.get(k) != v for k, v in expected.items()):
                 continue
-            if isinstance(got, list) and got and isinstance(got[0], dict) and "text" in got[0]:
-                try:
-                    got = json.loads(got[0]["text"])
-                except ValueError:
-                    continue
-            if isinstance(got, dict):
-                out += [e for e in got.get("items") or [] if isinstance(e, dict)]
-    return out
+            if any(v is not None for k, v in args.items() if k not in (*expected, "page_size", "page_token")):
+                continue
+        if isinstance(args, dict):
+            requested = args.get("page_token")
+            if not requested:
+                out = []
+                used.clear()
+            elif requested != token or requested in used:
+                continue
+            else:
+                used.add(requested)
+        out.extend(page["items"])
+        token = page["next_page_token"]
+        if not token:
+            return out
+    return None
+
+
+def results(stream: str) -> list[dict]:
+    """Read a complete calendar response from a legacy stream."""
+    return _complete_window(_stream_pages(stream)) or []
 
 
 def fetch(timeout: int = 240) -> dict:
@@ -250,47 +310,59 @@ def fetch(timeout: int = 240) -> dict:
         if kind is None or kind.name != "claude":
             return {"error": "Claude Code is not available to read the calendar"}
         first, last = window()
-        cmd = [
-            kind.binary, "--print", "--model", model(),
-            "--tools", "ToolSearch", "--allowedTools", TOOL,
-            "--setting-sources", "user",
-            *agent.strict_mcp_flags(("google",)),
-            "--settings", json.dumps({
-                "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
-                "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
-            }),
-            "--output-format", "stream-json", "--verbose",
-        ]
-        # Everything but the one search is taken away, so the run cannot write
-        # to the calendar or reach anything else even if it wanted to.
-        db = settings.database_mcp()
-        for gone in ("mcp__dandori__*", "mcp__incident_io__*", "mcp__miro__*",
-                     "mcp__asana__*", "mcp__slack__*", "mcp__notion__*",
-                     *((f"mcp__{db}__*",) if db else ()), "mcp__glean*", "mcp__google__gmail_*",
-                     "mcp__google__drive_*", "mcp__google__sheets_*", "mcp__google__slides_*",
-                     "mcp__google__calendar_create*", "mcp__google__calendar_update*",
-                     "mcp__google__calendar_delete*", "mcp__google__calendar_respond*",
-                     "mcp__google__calendar_suggest*", "mcp__google__search*"):
-            cmd += ["--disallowedTools", gone]
         after = last + timedelta(days=1)
-        prompt = (
-            f"Call {TOOL} with calendar_id 'primary', "
-            f"time_min '{first.isoformat()}T00:00:00{settings.offset(first)}', "
-            f"time_max '{after.isoformat()}T00:00:00{settings.offset(after)}', page_size 250. "
-            "If the result has a non-null next_page_token, call it again with that page_token, "
-            "until there is none. Do not read any saved file. Then reply with only the word DONE."
-        )
-        try:
-            ran = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                                 cwd="/tmp", env=kind.env(), timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return {"error": f"the calendar read ran past {timeout}s"}
-        raw = results(ran.stdout)
-        if not raw:
+        expected = {"calendar_id": "primary",
+                    "time_min": f"{first.isoformat()}T00:00:00{settings.offset(first)}",
+                    "time_max": f"{after.isoformat()}T00:00:00{settings.offset(after)}"}
+        with tempfile.TemporaryDirectory(prefix="dandori-calendar-") as td:
+            folder = Path(td)
+            hook = shlex.join([sys.executable, str(Path(__file__).resolve()), "--hook", td])
+            cmd = [
+                kind.binary, "--print", "--model", model(),
+                "--tools", "ToolSearch", "--allowedTools", TOOL,
+                "--setting-sources", "user",
+                *agent.strict_mcp_flags(("google",)),
+                "--settings", json.dumps({
+                    "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
+                    "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
+                    "hooks": {"PostToolUse": [{"matcher": TOOL,
+                        "hooks": [{"type": "command", "command": hook, "timeout": 20}]}]},
+                }),
+                "--output-format", "stream-json", "--verbose",
+            ]
+            # Everything but the one search is taken away, so the run cannot write
+            # to the calendar or reach anything else even if it wanted to.
+            db = settings.database_mcp()
+            for gone in ("mcp__dandori__*", "mcp__incident_io__*", "mcp__miro__*",
+                         "mcp__asana__*", "mcp__slack__*", "mcp__notion__*",
+                         *((f"mcp__{db}__*",) if db else ()), "mcp__glean*", "mcp__google__gmail_*",
+                         "mcp__google__drive_*", "mcp__google__sheets_*", "mcp__google__slides_*",
+                         "mcp__google__calendar_create*", "mcp__google__calendar_update*",
+                         "mcp__google__calendar_delete*", "mcp__google__calendar_respond*",
+                         "mcp__google__calendar_suggest*", "mcp__google__search*"):
+                cmd += ["--disallowedTools", gone]
+            prompt = (
+                f"Call {TOOL} once with {json.dumps(dict(expected, page_size=250))}. "
+                "Python stores each page. Repeat with the same arguments and page_token ONLY "
+                "for an explicit non-empty next_page_token. If the tool reports a saved file, "
+                "do not open it or repeat the search. Reply only DONE."
+            )
+            try:
+                ran = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                                     cwd="/tmp", env=kind.env(), timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return {"error": f"the calendar read ran past {timeout}s"}
+            raw = None
+            if ran.returncode == 0:
+                pages = (json.loads(path.read_text(encoding="utf-8")) for path in sorted(folder.glob("*.json")))
+                raw = _complete_window(pages, expected)
+                if raw is None:
+                    raw = _complete_window(_stream_pages(ran.stdout), expected)
+        if raw is None:
             if agent.KEY_REFUSED_RE.search(f"{ran.stdout}\n{ran.stderr}"):
                 kind.forget_credential()
-            tail = (ran.stderr or ran.stdout)[-300:].strip()
-            return {"error": "the calendar answered nothing" + (f": {tail}" if tail else "")}
+                return {"error": "The calendar could not use the model credential. Check Connections."}
+            return {"error": "Calendar read incomplete. Keeping the last verified snapshot and retrying."}
         me = settings.owner_email()
         work = work_rx()
         seen: dict[str, dict] = {}
@@ -302,11 +374,11 @@ def fetch(timeout: int = 240) -> dict:
                 seen[e["id"]] = e
         events = sorted(seen.values(), key=lambda e: (e["start"], e["title"]))
         off = sorted(off_set)
-        now = settings.now().isoformat(timespec="minutes")
+        now = settings.now().isoformat(timespec="seconds")
         data = {"from": first.isoformat(), "to": last.isoformat(), "events": events, "off_days": off}
         prev = load_raw()
         io_util.ensure_private_dir(STORE.parent)
-        if prev.get("events") != events or prev.get("off_days") != off or prev.get("from") != data["from"]:
+        if any(prev.get(k) != v for k, v in data.items()):
             data["fetched_at"] = now
             io_util.atomic_write_text(
                 STORE,
@@ -346,12 +418,16 @@ def load_raw() -> dict:
 def seen_at() -> str:
     """When the calendar was last read, whether or not it had changed."""
     global _seen_cache
+    snapshot = load_raw()
+    if not isinstance(snapshot.get("events"), list):
+        # An isolated heartbeat cannot make a missing or corrupt snapshot fresh.
+        return ""
     if _seen_cache is None or _seen_cache.path != SEEN:
         _seen_cache = io_util.CachedJson(SEEN)
     data = _seen_cache.load(None, copy_value=False)
     if isinstance(data, dict) and data.get("at"):
         return str(data.get("at") or "")
-    return str(load_raw().get("fetched_at") or "")
+    return str(snapshot.get("fetched_at") or "")
 
 
 def events_on(day: str) -> list[dict]:
@@ -364,27 +440,24 @@ def owner_off_days() -> set[str]:
 
 
 def due(now: datetime | None = None) -> bool:
-    """Whether the server should read the calendar again now.
-
-    Hourly through the working day, and again shortly after a meeting about
-    this work ends, because that is when Meet attaches the Gemini notes and the
-    page can offer them. Nothing at night or at the weekend: the strip does not
-    change while the owner is not looking at it.
-    """
+    """Check hourly, with a short burst while a work call's notes are expected."""
     now = _norm_now(now)
     if now.weekday() >= 5 or not (7 <= now.hour < 20):
         return False
-    last = seen_at()
-    then = io_util.parse_iso(last, default_tz=settings.tz()) if last else None
-    if then is None or now - then > timedelta(minutes=60):
+    then = io_util.parse_iso(seen_at(), default_tz=settings.tz())
+    if then is None or now - then >= timedelta(hours=1):
         return True
-    # From ten minutes to an hour and a half after a work meeting ended, every
-    # quarter of an hour until its notes are attached. Gemini takes anything from
-    # a few minutes to half an hour to write them, so one look at ten minutes
-    # used to find nothing and not look again until the hourly read.
-    return any(timedelta(minutes=10) <= now - end <= timedelta(minutes=90)
-               and now - then >= timedelta(minutes=15)
-               for end in _awaiting_notes(now))
+    for end in _awaiting_notes(now):
+        age = now - end
+        if timedelta(minutes=2) <= age <= timedelta(hours=2):
+            interval = 5 if age < timedelta(minutes=30) else 15
+            if then < end or now - then >= timedelta(minutes=interval):
+                return True
+    return False
+
+
+def watching_notes(now: datetime) -> bool:
+    return any(now - end <= timedelta(hours=2) for end in _awaiting_notes(now))
 
 
 def _awaiting_notes(now: datetime) -> list[datetime]:
@@ -395,40 +468,24 @@ def _awaiting_notes(now: datetime) -> list[datetime]:
     tz = settings.tz()
     out = []
     for day in ((now - timedelta(days=1)).date().isoformat(), now.date().isoformat()):
-        events = events_on(day)
-        # One Meet call is one Gemini doc, put on the last event in it, so a
-        # standup that runs into the next room on the same link never gets a
-        # doc of its own. Once the call's doc is in, that standup is not waiting.
-        done_calls = {e.get("join") for e in events if e.get("join") and any(
-            GEMINI.search(n.get("title", "")) for n in e.get("notes") or [])}
-        for e in events:
-            if not e.get("work") or any(GEMINI.search(n.get("title", ""))
-                                        for n in e.get("notes") or []):
+        for call in _calls(events_on(day)):
+            if any(GEMINI.search(n.get("title", "")) for e in call for n in e.get("notes") or []):
                 continue
-            if e.get("join") and e["join"] in done_calls:
-                continue
-            end = io_util.parse_iso(e.get("end"), default_tz=tz)
+            end = max((at for e in call if (at := io_util.parse_iso(e.get("end"), default_tz=tz))),
+                      default=None)
             if end is not None and end <= now:
                 out.append(end)
     return out
 
 
 def stale_for_sweep(now: datetime | None = None) -> bool:
-    """Whether a refresh or prep should read the calendar before it starts.
-
-    The sweep learns which meetings have notes to fold in from calendar.json
-    (unread_notes, step N of the digest), so a press made after a meeting ended
-    but before the calendar was read again would sweep without that meeting's
-    notes and not look for them until the next press. True when a work meeting
-    ended without Gemini's notes and the calendar has not been read since half
-    an hour after it ended, which is about when Gemini has finished writing.
-    """
+    """One preflight read if a meeting ended since the last successful read."""
     now = _norm_now(now)
     last = seen_at()
     then = io_util.parse_iso(last, default_tz=settings.tz()) if last else None
     if then is None:
         return True
-    return any(then < end + timedelta(minutes=30) for end in _awaiting_notes(now))
+    return any(then < end for end in _awaiting_notes(now))
 
 
 def _title_rx(name: str) -> re.Pattern | None:
@@ -558,10 +615,8 @@ def standup_notes(board: dict, days: int = 7) -> dict | None:
     standup that shares its Meet link with the programme room after it, so the
     two are one call, gets no Gemini doc of its own: it lands on the later
     event, and only once the whole call has ended.
-    So a doc on any work event that day with the same `join` link, starting no
-    earlier, counts as the standup's, and `ready` waits for the last such event
-    to end. This is what lets a refresh after the standup fold it in rather
-    than recording that doc as programme news.
+    Follow the contiguous events on that link. A later meeting reusing the
+    same room after a break has its own notes and must never delay this one.
     """
     rx = [r for r, k in records() if k == "meeting_note"]
     if not rx:
@@ -584,12 +639,8 @@ def standup_notes(board: dict, days: int = 7) -> dict | None:
     last = max(ended, key=lambda e: e["start"])
     if done > last["date"]:
         return None
-    call = [last] + [
-        e for e in events
-        if e is not last and e.get("work") and e.get("join")
-        and e["join"] == last.get("join") and e["date"] == last["date"]
-        and e["start"] >= last["start"]
-    ]
+    shared = next(group for group in _calls(events) if last in group)
+    call = [e for e in shared if e["start"] >= last["start"]]
     docs, seen = [], set()
     for e in sorted(call, key=lambda e: e["start"]):
         for n in e.get("notes") or []:
@@ -758,13 +809,24 @@ def _calls(events: list[dict]) -> list[list[dict]]:
     a standup that runs straight into the programme room on the same link has
     its notes on the other event. Events with no Meet link are a call each.
     """
-    calls: dict[tuple[str, str], list[dict]] = {}
-    for e in events:
+    calls = []
+    active = {}
+    tz = settings.tz()
+    for e in sorted(events, key=lambda row: row.get("start") or ""):
         if not e.get("work"):
             continue
-        key = (e.get("date", ""), e.get("join") or e.get("id", ""))
-        calls.setdefault(key, []).append(e)
-    return list(calls.values())
+        key = (e.get("date"), e.get("join"))
+        start = io_util.parse_iso(e.get("start"), default_tz=tz)
+        end = io_util.parse_iso(e.get("end"), default_tz=tz)
+        previous, group = active.get(key, (None, None))
+        if not e.get("join") or not start or not previous or start > previous:
+            group = [e]
+            calls.append(group)
+        else:
+            group.append(e)
+            end = max(previous, end or previous)
+        active[key] = (end, group)
+    return calls
 
 
 def _squash(text: str) -> str:
@@ -863,6 +925,8 @@ def ago(stamp: str) -> str:
 
 
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--hook":
+        return _calendar_hook(Path(sys.argv[2]))
     if "--standup" in sys.argv:
         import board as B
         st = standup_notes(B.load())

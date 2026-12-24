@@ -679,7 +679,8 @@ def render_ticket(t: dict, ident: str, desk_id: str, since: str, checked_at: str
               f'ticket:{t.get("ref")}',
               tpl="Edit in {app}",
               cls="sc-ai",
-              title="Open this speaking script & ticket in {ide}, Claude Code, or Claude Desktop",
+              mode="script",
+              title="Use this speaking script and its ticket in the selected workspace.",
           )}</h3>
         <div class="qe-slot script-qe-slot" data-qe-slot hidden></div>
         {f'<p class="st-none">Status only. Nothing needed from {esc(settings.client_short())}.</p>' if no_ask else ""}
@@ -1016,6 +1017,7 @@ def render_xws(board: dict, ids: dict[str, str]) -> str:
     if not xws.get("for_date") and not xws.get("headline") and not xws.get("raised"):
         return ""
     when = when_words(xws.get("for_date", ""), xws.get("at", ""))
+    past = bool(xws.get("for_date") and str(xws["for_date"]) < settings.now().date().isoformat())
     tags = ticket_tags(board.get("tickets", []))
     raised = xws.get("raised", [])
     rows = []
@@ -1070,6 +1072,7 @@ def render_xws(board: dict, ids: dict[str, str]) -> str:
   <details class="xws" id="prep-xws" data-remember="prep-xws">
     <summary>
       <span class="xws-tag">{esc(rollup_name())}{f" &middot; {esc(when)}" if when else ""}</span>
+      {'<span class="xws-stale">Past session</span>' if past else ""}
       <span class="xws-sum">{esc(sum_line)}</span>
       <span class="fold-hint"></span>
     </summary>
@@ -1135,6 +1138,9 @@ def render_huddle(board: dict) -> str:
     ms_rows = ""
     for ms in mss:
         st = ms.get("status", "")
+        label, _ = render_milestone.display_status(ms)
+        if label == "Review target":
+            st = "review"
         conf = ms.get("confidence", "")
         target = ms.get("target", "")
         update = ms.get("update", "")
@@ -1142,8 +1148,8 @@ def render_huddle(board: dict) -> str:
         <li class="hd-ms {esc(st)}">
           <div class="hd-top">
             <b>{esc(ms.get("name") or ms.get("name_ja") or ms.get("id", ""))}</b>
-            <span class="hd-st">{esc(MS_WORDS.get(st, st))}</span>
-            {f'<span class="hd-due">{esc(day_words(target))} &middot; {esc(render_milestone.days_left(target))}</span>' if target else ""}
+            <span class="hd-st">{esc(MS_WORDS.get(st, label))}</span>
+            {f'<span class="hd-due">{esc(day_words(target))}{(" &middot; " + esc(render_milestone.countdown(ms))) if st != "done" else ""}</span>' if target else ""}
             {f'<span class="hd-conf">{esc(conf)}</span>' if conf else ""}
           </div>
           {f'<p class="hd-up">{esc(update)} {copy(update)}</p>' if update else '<p class="hd-none">No update written for this week yet.</p>'}
@@ -1222,6 +1228,31 @@ def last_session(board: dict, sess: dict) -> str:
         return ""
 
 
+def newer_activity(ticket: dict, built: str) -> bool:
+    """Use one cutoff for the speaking tab warning and its affected ticket links."""
+    if (ticket.get("asana") or {}).get("completed"):
+        return False
+    cutoff = str((ticket.get("prep") or {}).get("built_at") or built)[:16].replace(" ", "T")
+    if not cutoff:
+        return False
+    for event in ticket.get("events") or []:
+        day = str(event.get("on") or "")
+        at = str(event.get("at") or "00:00")[:5]
+        if len(day) == 10 and re.fullmatch(r"\d\d:\d\d", at) and f"{day}T{at}" > cutoff:
+            return True
+    return False
+
+
+def prep_warning(board: dict, tickets: list, ids: dict) -> str:
+    built = str(script_meta(board).get("built_at") or "")
+    changed = [t.get("ref", "") for t in tickets if newer_activity(t, built)]
+    links = "".join(f'<a href="#{esc(ids[ref])}">{esc(ref)}</a>' for ref in changed if ids.get(ref))
+    reason = "New activity since this script was written." if links else "Check the session and ticket coverage."
+    return (f'<aside class="st-stale" aria-label="Speaking prep needs review">'
+            f'<div><strong>Review speaking prep</strong> {reason} '
+            f'Use <b>Update prep</b> before the meeting.</div>{links}</aside>')
+
+
 def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool) -> str:
     """The speaking half of the page."""
     sess = script_session(board)
@@ -1269,12 +1300,7 @@ def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool) -> st
                       board.get("checked_at"))
         for t in tickets
     )
-    stale_note = (
-        '<div class="st-stale">Written before the last refresh, so it may not know '
-        "the newest replies. Press Update prep if that matters.</div>"
-        if stale
-        else ""
-    )
+    stale_note = prep_warning(board, tickets, ids) if stale else ""
     settle = sum(len((t.get("prep") or {}).get("decisions", [])) for t in tickets)
     asks = sum(
         1

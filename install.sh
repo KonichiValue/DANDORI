@@ -11,6 +11,7 @@
 # skips opening it, which is how the setup page itself runs this.
 
 set -euo pipefail
+umask 077
 
 DIR="${0:A:h}"
 cd "$DIR"
@@ -19,8 +20,8 @@ USER_PATH=":$PATH:"
 export PATH="$BIN:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PYTHONPATH="$DIR/core${PYTHONPATH:+:$PYTHONPATH}"
 
-command -v python3 >/dev/null 2>&1 || {
-  print -r -- "python3 is missing. Run: xcode-select --install, then this again."
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1 || {
+  print -r -- "Python 3.9 or newer is needed. Run: xcode-select --install, then this again."
   exit 1
 }
 
@@ -44,6 +45,7 @@ python3 - "$DIR" <<'PY'
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 repo_dir = Path(sys.argv[1])
@@ -69,25 +71,28 @@ for claude_dir in sorted([support / "Claude", *support.glob("Claude-*")]):
         targets.append(claude_dir / "claude_desktop_config.json")
 
 
-def atomic_write_json(path: Path, payload: dict, private: bool = False) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    if private:
+def atomic_write_json(path: Path, payload: dict) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as fh:
+        tmp = Path(fh.name)
         try:
-            tmp.chmod(0o600)
-        except OSError:
-            pass
-    tmp.replace(path)
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 for mcp_file in targets:
     mcp_file.parent.mkdir(parents=True, exist_ok=True)
     try:
         cur = json.loads(mcp_file.read_text(encoding="utf-8")) if mcp_file.exists() else {}
-    except Exception:
-        cur = {}
-    if not isinstance(cur, dict):
-        cur = {}
+    except (OSError, ValueError):
+        print(f"Skipped unreadable configuration {mcp_file}", file=sys.stderr)
+        continue
+    if not isinstance(cur, dict) or ("mcpServers" in cur and not isinstance(cur["mcpServers"], dict)):
+        print(f"Skipped unexpected configuration {mcp_file}", file=sys.stderr)
+        continue
     servers = cur.get("mcpServers")
     if not isinstance(servers, dict):
         servers = {}
@@ -96,7 +101,7 @@ for mcp_file in targets:
     if mcp_file.name == ".claude.json":
         mcp_entry["type"] = "stdio"
     servers["dandori"] = mcp_entry
-    atomic_write_json(mcp_file, cur, private=(mcp_file == Path.home() / ".claude.json"))
+    atomic_write_json(mcp_file, cur)
 
 cmd_src = repo_dir / ".claude/commands/dandori.md"
 if cmd_src.exists():
@@ -108,30 +113,7 @@ if cmd_src.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(cmd_src, dest)
 
-for claude_cfg in (
-    repo_dir / ".claude/settings.local.json",
-    Path.home() / ".claude/settings.json",
-):
-    if claude_cfg.name == "settings.json" and not claude_cfg.exists():
-        continue
-    claude_cfg.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        lc = json.loads(claude_cfg.read_text(encoding="utf-8")) if claude_cfg.exists() else {}
-    except Exception:
-        lc = {}
-    if not isinstance(lc, dict):
-        continue
-    perms = lc.get("permissions")
-    if not isinstance(perms, dict):
-        perms = {}
-        lc["permissions"] = perms
-    allow = perms.get("allow")
-    if not isinstance(allow, list):
-        allow = []
-        perms["allow"] = allow
-    if "mcp__dandori__*" not in allow:
-        allow.append("mcp__dandori__*")
-        atomic_write_json(claude_cfg, lc, private=(claude_cfg == Path.home() / ".claude/settings.json"))
+# Register the server without granting blanket tool permissions across projects.
 PY
 
 # `DANDORI` always, and the owner's own word for it as well when they chose one.
@@ -211,8 +193,6 @@ fi
 
 # Keep the page server up from login on macOS, so an installed web app always finds it.
 if [[ "$(uname -s)" == Darwin ]]; then
-  pkill -f "serve.py --port $PORT" 2>/dev/null || true
-  sleep 1
   if python3 "$DIR/core/launchd.py" on serve; then
     print -r -- "page server running on http://127.0.0.1:$PORT/"
   else

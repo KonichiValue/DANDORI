@@ -804,43 +804,54 @@ body[data-motion="off"] .btn:hover,body[data-motion="off"] .tk:hover,
 body[data-motion="off"] .st-tk:hover{transform:none}
 body[data-motion="off"] .nami{display:none}
 
-/* The theme picker. Each swatch paints itself with the wash it is offering, so
-   the choice is the thing rather than a description of the thing. */
-/* `align-items:start` and a wider column, because a row whose children are
-   centred and whose basis is 196px let the "Using this" badge take the width
-   off the label: "Ukiyo-e 浮世絵" came out as one character per line beside a
-   badge with room to spare. The badge is now a row of its own under the text,
-   which also means it never changes the height of the card it is on. */
-.thms{display:grid;grid-template-columns:repeat(auto-fit,minmax(232px,1fr));
-gap:8px;margin:10px 0 4px;align-items:start}
-.thm{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;
-align-items:start;text-align:left;font:inherit;
-cursor:pointer;padding:10px 12px;border:1px solid var(--line);border-radius:10px;
-background:var(--card);color:var(--ink);
-transition:border-color var(--t-off) var(--ease-in),
-box-shadow var(--t-off) var(--ease-in),transform var(--t-off) var(--ease-in)}
-.thm:hover{transition-duration:var(--t-on)}
-.thm:hover{border-color:var(--accent-line);transform:translateY(-1px);
-box-shadow:0 2px 8px rgba(20,26,40,.07)}
-.thm:active{transform:scale(.985);transition-duration:60ms}
-.thm[aria-pressed="true"]{border-color:var(--accent);
-box-shadow:0 0 0 3px var(--accent-bg)}
-.thm-sw{grid-row:1/span 2;width:34px;height:34px;border-radius:8px;
-border:1px solid rgba(20,26,40,.12);background:#f3f5fa;align-self:start}
-.thm-t{min-width:0;font-size:12px;color:var(--soft);line-height:1.4}
-/* The name stays on one line. A wrapped "Ukiyo-e 浮世絵" was the whole bug. */
-.thm-t b{display:block;font-size:13px;font-weight:700;color:var(--ink);
-margin-bottom:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-/* Its own row under the text rather than a third column competing for width,
-   and hidden rather than absent when not selected so nothing shifts. */
-.thm-on{grid-column:2;justify-self:start;visibility:hidden;
-font:700 9.5px/1 var(--font);text-transform:uppercase;
-letter-spacing:.06em;color:var(--accent);background:var(--accent-bg);
-border:1px solid var(--accent-line);border-radius:4px;padding:3px 6px}
-.thm[aria-pressed="true"] .thm-on{visibility:visible}
-/* The rows with no swatch (motion, opening view) have only the one column. */
-.thm.wide{grid-template-columns:1fr;padding:11px 13px}
-.thm.wide .thm-on{grid-column:1}
+/* Settings keeps navigation in view while the active panel scrolls. */
+dialog.set{width:min(710px,94vw);max-height:min(820px,90dvh);overflow:auto;
+overscroll-behavior:contain;border-radius:19px;box-shadow:0 22px 75px rgba(9,14,26,.26)}
+dialog.set::backdrop{background:rgba(10,18,33,.42);backdrop-filter:blur(3px)}
+.set .help-in{padding:0}
+.set-header{display:flex;align-items:center;justify-content:space-between;padding:19px 24px 12px}
+.set-header h2{margin:0;font-size:21px;letter-spacing:-.025em}
+.set .help-close{position:static;display:grid;place-items:center;padding:0;
+width:34px;height:34px;border:1px solid transparent;border-radius:50%;background:var(--hair);color:var(--mut)}
+.set .help-close:hover{border-color:var(--line);color:var(--ink)}
+.set-nav{position:sticky;top:0;z-index:1;display:flex;gap:24px;padding:0 24px;
+background:var(--card);border-bottom:1px solid var(--line);overflow-x:auto}
+.set-nav button{position:relative;flex:none;cursor:pointer;background:none;border:none;padding:10px 0 14px;
+color:var(--mut);font:600 14px/1.3 var(--font)}
+.set-nav button:hover,.set-nav button[aria-selected=true]{color:var(--accent)}
+.set-nav button[aria-selected=true]:after{content:"";position:absolute;inset:auto 0 0;height:3px;
+border-radius:3px 3px 0 0;background:currentColor}
+.set-nav button:focus-visible{outline-offset:-2px}
+.set [role=tabpanel]{padding:20px 24px 24px;min-height:min(490px,60dvh)}
+.set [role=tabpanel] h3{font-size:15px;margin:22px 0 6px;letter-spacing:-.01em}
+.set [role=tabpanel] h3:first-child{margin-top:0}
+.set [role=tabpanel] h3:before{display:none}
+.set [role=tabpanel] p{font-size:13.5px;line-height:1.55}
+.thms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin:12px 0 4px}
+.choices-theme,.choices-auto,.choices-open,.choices-ai{grid-template-columns:repeat(3,minmax(0,1fr))}
+.thm{position:relative;display:grid;grid-template-columns:auto 1fr;gap:10px;align-items:center;
+text-align:left;cursor:pointer;padding:12px 29px 12px 12px;border:1px solid var(--line);border-radius:12px;
+background:var(--card);color:var(--ink);transition:border-color var(--t-off),background var(--t-off)}
+.thm:hover{border-color:var(--accent-line);background:var(--hair)}
+.thm[aria-pressed=true]{border-color:var(--accent);background:var(--accent-bg)}
+.thm[aria-pressed=true]:after{content:"✓";position:absolute;top:9px;right:9px;width:16px;height:16px;
+display:grid;place-items:center;font:750 11px/1 var(--font);background:var(--accent);color:var(--card);border-radius:50%}
+.thm-sw{width:38px;height:38px;border-radius:10px;border:1px solid rgba(20,26,40,.12);background:#f3f5fa}
+.thm-t{min-width:0;font-size:12px;color:var(--mut);line-height:1.45;overflow-wrap:anywhere}
+.thm-t b{display:block;font-size:13px;font-weight:650;color:var(--ink);margin-bottom:2px}
+.thm.wide{grid-template-columns:1fr;align-items:start}
+.choices-alerts{max-width:220px}
+.choices-alerts .thm{padding-block:8px}
+.choices-alerts b{margin-bottom:0}
+@media(max-width:680px){
+  .set-header,.set-nav,.set [role=tabpanel]{padding-inline:16px}
+  .set-nav{gap:15px}.set-nav button{font-size:13px}
+  .choices-theme,.choices-ai{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:510px){
+  .thms:not(.choices-alerts){grid-template-columns:1fr}
+  .set-nav{gap:12px}.set-nav button{font-size:12px}
+}
 /* The swatches, each the wash of the theme it names. */
 .thm-plain{background:#f3f5fa}
 .thm-ukiyoe{background:var(--u-print) no-repeat 52% 40%/auto 44px,#e8e0d2}
@@ -856,23 +867,39 @@ radial-gradient(18px 14px at 76% 22%,rgba(106,165,240,.7),transparent 70%)}
    servers were all fine and the credential was not, and a single verdict would
    have said "broken" without saying which half. */
 .chk-bar{display:flex;gap:11px;align-items:center;margin:10px 0 0;flex-wrap:wrap}
-.chk-go{font-weight:650}
-.chk-when{font-size:11.5px;color:var(--soft);font-variant-numeric:tabular-nums}
+.chk-summary{font:650 13px/1.4 var(--font);color:var(--ink)}
+.chk-go{font-weight:650;margin-left:auto}
+.set .btn{min-height:32px;padding:7px 12px;border-radius:8px}
+.set [data-connect]{background:var(--accent);border-color:var(--accent);color:var(--card)}
+.set [data-connect]:hover{background:var(--accent-ink)}
+.chk-upgrade{border:1px solid var(--amber-line);background:var(--amber-bg);border-radius:10px;
+padding:12px 14px;color:var(--ink)}
+.chk-upgrade p{margin:4px 0 10px}
+.chk-when{font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums}
 .chk-rows{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:1px;
 background:var(--line);border:1px solid var(--line);border-radius:10px;
 overflow:hidden}
 .chk-rows:empty{display:none}
-.chk{background:var(--card);display:flex;gap:10px;align-items:baseline;padding:9px 12px;
-animation:fold-in var(--t-mid) var(--ease) both}
-.chk-m{flex:none;width:17px;height:17px;border-radius:50%;display:grid;
-place-items:center;font:800 9.5px/1 var(--font);color:#fff;align-self:center}
-.chk.ok .chk-m{background:var(--green)}
-.chk.bad .chk-m{background:var(--red)}
-.chk.unsure .chk-m{background:var(--amber)}
-.chk-b{flex:1;min-width:0;font-size:12.5px;color:var(--mut);line-height:1.45}
-.chk-b b{display:block;font-size:13px;font-weight:700;color:var(--ink)}
-.chk-b i{display:block;font-style:normal;font-size:12px;color:var(--amber-ink);
-margin-top:2px}
+.chk-progress{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;
+color:var(--ink);margin-top:8px}
+.chk-progress:has(span:empty):has(a[hidden]){display:none}
+.chk-progress a{color:var(--blue);font-weight:650}
+.chk .btn{flex:none;align-self:center}
+.chk{background:var(--card);display:flex;gap:12px;align-items:center;padding:10px 14px;min-height:47px}
+.chk.bad{background:var(--amber-bg)}
+.chk-m{flex:none;width:20px;height:20px;border-radius:50%;display:grid;place-items:center;
+font:750 12px/1 var(--font);background:var(--hair);color:var(--mut)}
+.chk.ok .chk-m{background:var(--green-bg);color:var(--green)}
+.chk.bad .chk-m{background:var(--amber-line);color:var(--amber-ink)}
+.chk-b{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:1;min-width:0;
+overflow-wrap:anywhere;font-size:12.5px;color:var(--mut);line-height:1.45}
+.chk-b b{font-size:13.5px;font-weight:620;color:var(--ink)}
+.chk-b span{text-align:right}
+.chk.bad .chk-b span{color:var(--amber-ink)}
+@media(max-width:510px){
+  .chk-b{display:block}.chk-b b{display:block}.chk{padding:10px;gap:9px}
+  .chk-when{order:3;width:100%}.chk-bar{gap:6px}
+}
 .chk-note{margin:9px 0 0;font-size:12.5px;font-weight:600;color:var(--mut)}
 .chk-note:empty{display:none}
 @media print{header.top,.btn,.copy,.toggle,.views,.jump,.howto{display:none}

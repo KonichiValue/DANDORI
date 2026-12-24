@@ -37,7 +37,7 @@ import render_week
 import scout
 import settings
 from render import (
-    stamp,
+    revisions,
     asset,
     prefs,
     status_button,
@@ -259,9 +259,11 @@ def render_track(
     return f"""
   <div class="track" id="todo">
     <div class="track-head"><h2>To do</h2>
+    <button type="button" class="today-filter" data-today-only aria-pressed="false"
+            aria-controls="open-jobs">Today only · {open_now}</button>
     <span>{esc(summary)}</span></div>
     {progress}
-    <ul class="track-list" style="list-style:none;margin:0;padding:0">
+    <ul id="open-jobs" class="track-list" style="list-style:none;margin:0;padding:0">
       {group("Today", today_rows, "due now, or chase due", "Nothing due today. Pick from this week, or chase.")}
       {group("This week", week_rows)}
       {group("With others, or held", later_rows, "each has a chase date or a room to raise it in")}
@@ -849,9 +851,9 @@ def render_ticket(
               mode="work" if mine else "catchup",
               cls="tk-ai",
               title=(
-                  "Open this ticket in your chosen AI app with full context (done vs remaining steps, drafts, evidence & rules) to execute remaining work together (Option-click copies context)"
+                  "Work through this ticket’s remaining steps with the drafts and evidence. Option-click to copy context."
                   if mine
-                  else "Open this ticket in your chosen AI app and check only new Asana/Slack replies since the last sweep (Option-click copies context)"
+                  else "Check for new replies since the last sweep. Option-click to copy context."
               ),
           )}
           {keep_in}
@@ -890,6 +892,7 @@ def shell(
     meeting_label: str = "",
     closed: str = "",
 ) -> str:
+    full_stamp, board_stamp, shell_stamp = revisions()
     # The manifest and icon are what let Chrome install this as its own app, with
     # its own Dock tile. They 404 harmlessly when the page is opened from disk.
     return f"""<!doctype html>
@@ -900,9 +903,9 @@ def shell(
 <link rel="apple-touch-icon" href="/icon-512.png">
 <meta name="theme-color" content="#0d1524">
 <title>{esc(title)}</title>
-<style>{asset("base.css")}{asset("desk.css")}{asset("standup.css")}{asset("kraken.css")}{asset("ukiyoe.css")}{asset("sakura.css")}</style></head>
+<style>{asset("base.css")}{asset("desk.css")}{asset("standup.css")}{asset("kraken.css")}{asset("ukiyoe.css")}{asset("sakura.css")}{asset("christmas.css")}</style></head>
 <body data-view="{esc(view)}" data-meeting="{esc(meeting_iso)}"
-      data-meeting-label="{esc(meeting_label)}" data-stamp="{stamp()}" data-board="{stamp(False)}"
+      data-meeting-label="{esc(meeting_label)}" data-stamp="{full_stamp}" data-board="{board_stamp}" data-shell="{shell_stamp}"
       data-closed="{esc(closed)}" data-ide-name="{esc(ide.label())}">
 <script id="prefs" type="application/json">{prefs_json()}</script>
 <script>
@@ -925,7 +928,11 @@ if((p['desk-motion']||localStorage.getItem('desk-motion'))==='off')document.body
 
 def prefs_json() -> str:
     """The prefs as a script body: `</` escaped, so no value can close the tag."""
-    return script_json(prefs())
+    effective = dict(prefs())
+    effective["desk-auto"] = str(settings.auto_sweep_mins() or "off")
+    effective["desk-auto-status"] = "on" if settings.auto_asana_status() else "off"
+    effective["desk-sync-alerts"] = "on" if settings.sync_alerts() else "off"
+    return script_json(effective)
 
 
 # The buttons only appear when serve.py is behind the page, because a file://
@@ -949,7 +956,8 @@ def controls(prep_label: str, needs_prep: bool = False, initial_sync: str = "", 
       <div class="sp-head">
         <div class="sp-stat">
           <b id="sp-title">Auto-sync active</b>
-          <span id="sp-sub">Checks Asana &amp; Slack every 15m on weekdays</span>
+          <span id="sp-sub">Checking schedule…</span>
+          <span id="sp-coverage"></span>
         </div>
         <div class="sp-acts">
           <button type="button" id="scout-now" class="sp-btn primary">Check now</button>
@@ -959,6 +967,7 @@ def controls(prep_label: str, needs_prep: bool = False, initial_sync: str = "", 
       </div>
       <div class="sp-sec">
         <div class="sp-h"><span>Recent updates</span><span id="sp-last" class="sp-meta"></span></div>
+        <p id="sp-change" class="sp-rtxt" hidden></p>
         <ul id="sp-runs" class="sp-runs"><li class="sp-empty">No recent runs logged yet.</li></ul>
       </div>
       <div class="sp-sec sp-conn">
@@ -972,9 +981,9 @@ def controls(prep_label: str, needs_prep: bool = False, initial_sync: str = "", 
         </div>
         <div class="sp-crows">
           <div class="sp-crow">
-            <span class="sp-cdot is-ok" id="sp-mcp-dot"></span>
+            <span class="sp-cdot" id="sp-mcp-dot"></span>
             <span class="sp-cname">Asana &amp; Slack</span>
-            <span class="sp-csaid" id="sp-mcp-said">Connected</span>
+            <span class="sp-csaid" id="sp-mcp-said">Checking…</span>
             <a class="sp-mini" id="sp-mcp-url" hidden target="_blank" rel="noopener">Open login</a>
             <button type="button" class="sp-mini" id="sp-mcp-btn" hidden>Sign in</button>
           </div>
@@ -985,9 +994,9 @@ def controls(prep_label: str, needs_prep: bool = False, initial_sync: str = "", 
             <button type="button" class="sp-mini" id="sp-db-btn" hidden>Log in</button>
           </div>
           <div class="sp-crow">
-            <span class="sp-cdot is-ok" id="sp-cal-dot"></span>
+            <span class="sp-cdot" id="sp-cal-dot"></span>
             <span class="sp-cname">Google Calendar</span>
-            <span class="sp-csaid" id="sp-cal-said">Synced</span>
+            <span class="sp-csaid" id="sp-cal-said">Checking…</span>
             <button type="button" class="sp-mini" id="sp-cal-btn">Sync</button>
           </div>
         </div>
@@ -1016,6 +1025,8 @@ def meets_today() -> str:
 
 def checked_status(data: dict) -> tuple[str, str]:
     """Initial `(label, tone)` drawn on `#sync-btn` before the first `/api/status` poll."""
+    if scout.DELTA.exists():
+        return "Changes pending", "warn"
     stamp = scout.last_checked_at(data)
     if not stamp:
         return "Never checked", "warn"
@@ -1028,7 +1039,7 @@ def checked_status(data: dict) -> tuple[str, str]:
     when = then.strftime("%H:%M") if same_day else then.strftime("%-d %b %H:%M")
     if mins >= 240 or (not same_day and mins >= 60):
         return f"Stale · checked {when}", "warn"
-    if mins >= 45:
+    if mins >= (settings.auto_sweep_mins() or 40) + 5:
         return (f"Checked {int(mins)}m ago · {when}" if same_day and mins < 90 else f"Checked {when}"), "warn"
     return f"Up to date · checked {when}", "ok"
 
@@ -1130,21 +1141,8 @@ def script_state(data: dict, tickets: list[dict], soon: dict) -> tuple[bool, boo
         if needs_room_script(t) and not (t.get("prep") or {}).get("script"):
             return True, True
 
-    # Check whether any ticket has an event newer than its `prep.built_at`.
-    if not built:
-        return False, rollup_needs_prep
-    for t in tickets:
-        if (t.get("asana") or {}).get("completed"):
-            continue
-        t_built = str((t.get("prep") or {}).get("built_at") or built)[:16].replace(" ", "T")
-        if not t_built:
-            continue
-        for ev in t.get("events") or []:
-            ev_on = str(ev.get("on") or "")
-            ev_at = str(ev.get("at") or "00:00")[:5]
-            if len(ev_on) == 10 and re.fullmatch(r"\d\d:\d\d", ev_at):
-                if f"{ev_on}T{ev_at}" > t_built:
-                    return True, True
+    if any(render_standup.newer_activity(t, built) for t in tickets):
+        return True, True
     return False, rollup_needs_prep
 
 
@@ -1252,11 +1250,13 @@ def jump_bar(tickets: list[dict], refs: dict[str, str], has_news: bool) -> str:
     {lead}
     <div class="jump-track">{"".join(chips)}</div>
     {rest}
+    <button class="find focus-toggle" data-focus-board type="button" aria-pressed="false"
+            title="Keep the to-do list and tickets in view">Focus</button>
     <button class="find" data-find type="button">Find <kbd>/</kbd></button>
   </nav>"""
 
 
-def finder(tickets: list[dict], refs: dict[str, str]) -> str:
+def finder_index(tickets: list[dict], refs: dict[str, str]) -> str:
     """The index behind the finder, and the box it draws into.
 
     Tickets and items both go in, because "3", a client term and a colleague's
@@ -1293,6 +1293,7 @@ def finder(tickets: list[dict], refs: dict[str, str]) -> str:
             rows.append(
                 {
                     "id": refs[ref],
+                    "job": str(item.get("id", "")),
                     "tag": f'{item.get("id", "-")}',
                     "label": item.get("title", ""),
                     "sub": st["label"].lower(),
@@ -1305,12 +1306,17 @@ def finder(tickets: list[dict], refs: dict[str, str]) -> str:
             )
     index = script_json(rows)
     return f"""
-<script type="application/json" id="desk-index">{index}</script>
+<script type="application/json" id="desk-index">{index}</script>"""
+
+
+def finder() -> str:
+    return """
 <div class="pal" id="pal" hidden>
   <div class="pal-box" role="dialog" aria-label="Find">
     <input type="text" placeholder="Ticket, number, or a word from a title"
-           aria-label="Find" autocomplete="off">
-    <ul role="listbox"></ul>
+           aria-label="Find" autocomplete="off" role="combobox" aria-expanded="true"
+           aria-autocomplete="list" aria-controls="find-hits">
+    <ul id="find-hits" role="listbox" aria-label="Results"></ul>
     <div class="pal-foot"><span><kbd>&uarr;</kbd><kbd>&darr;</kbd> move</span>
     <span><kbd>enter</kbd> go</span><span><kbd>esc</kbd> close</span></div>
   </div>
@@ -1378,7 +1384,17 @@ def move_views(data: dict, ticket: dict, offset: int) -> dict:
     }
 
 
-def render(data: dict) -> str:
+def render(data: dict, *, live: dict | None = None) -> str:
+    # The initial page and incremental responses share exactly one render.
+    # A browser can skip any number of revisions and still request just the
+    # fragments it lacks. No per-browser cache or event replay is needed.
+    parts: dict = {}
+
+    def part(name: str, html: str) -> str:
+        rev = hashlib.blake2s(html.encode(), digest_size=10).hexdigest()
+        parts[name] = (rev, html)
+        return f'<div data-part="{esc(name)}" data-rev="{rev}">{html}</div>'
+
     today = settings.now().date()
     pretty = today.strftime("%a %-d %b")
     people.load(data)
@@ -1405,7 +1421,7 @@ def render(data: dict) -> str:
             for t in rows
         )
 
-    cards = cards_for(groups["live"])
+    cards = ""
     # Closed on both sides is finished: desk.md and the finder still have it.
     for key, title, why in (
         (
@@ -1459,12 +1475,15 @@ def render(data: dict) -> str:
     meeting_label = (soon.get("tab") or soon.get("name") or "standup").lower() if on_today else ""
     initial_sync, initial_tone = checked_status(data)
 
+    tabs = view_tabs(mine, has_script, script_session(data))
+    directory = people_json(data)
+    search = finder_index([t for t in tickets if ticket_group(t) != "closed"], refs)
     body = f"""
 <header class="top"><div class="top-in">
   <span class="brand"><img src="/icon-192.png" alt="" data-err-remove="1">
   <span class="brand-k" aria-hidden="true"><i class="brand-mark"></i><i class="brand-word"></i></span>
   <h1>{esc(settings.desk_name())}</h1></span>
-  {view_tabs(mine, has_script, script_session(data))}
+  {tabs}
   <span class="acts">
     <span class="date">{esc(pretty)}</span>
     <span id="countdown"></span>
@@ -1478,22 +1497,24 @@ def render(data: dict) -> str:
 </div></header>
 <div class="wrap" id="top">
   <div id="view-desk" role="tabpanel">
-    {jump_bar(tickets, refs, True)}
-    {render_brief.render(data, refs)}
-    {render_milestone.render(data, refs)}
-    {render_prioritize.render(data, refs)}
-    {render_week.render(data, tickets, refs)}
-    {render_track(tickets, refs, soon)}
-    <span id="tickets"></span>
-    {cards}
-    {gap_block}
+    {part("jump", jump_bar(tickets, refs, True))}
+    {part("brief", render_brief.render(data, refs))}
+    {part("milestone", render_milestone.render(data, refs))}
+    {part("priority", render_prioritize.render(data, refs))}
+    {part("week", render_week.render(data, tickets, refs))}
+    {part("track", render_track(tickets, refs, soon))}
+    {part("tickets", '<span id="tickets"></span>')}
+    {"".join(part(refs[t.get("ref", "")], cards_for([t])) for t in groups["live"])}
+    {part("clear", cards)}
+    {part("gaps", gap_block)}
+    {part("directory", directory)}
+    {part("index", search)}
   </div>
   <div id="view-standup" role="tabpanel">
-    {render_standup.render(data, refs, built, stale)}
+    {part("speaking", render_standup.render(data, refs, built, stale))}
   </div>
 </div>
-{people_json(data)}
-{finder([t for t in tickets if ticket_group(t) != "closed"], refs)}
+{finder()}
 <div class="sel-ai" id="sel-ai" hidden role="toolbar" aria-label="Ask AI about selection">
   <button type="button" class="sel-ai-btn primary" data-sel-act="explain">{SPARK}Explain / Check</button>
   <button type="button" class="sel-ai-btn" data-sel-act="ask">Ask / Revise&hellip;</button>
@@ -1529,6 +1550,9 @@ def render(data: dict) -> str:
             if state_of(i)["closed"]
         )
     )
+    if live is not None:
+        live.update(parts=parts, tabs=tabs, meets=meets_today(), meeting=meeting, meetingLabel=meeting_label,
+                    date=pretty, closed=shut, prep=prep_label, needsPrep=needs_prep)
     return shell(
         settings.desk_name(),
         body,

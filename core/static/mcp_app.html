@@ -190,7 +190,7 @@ html, body {
 
   <div class="focus-bar" id="focus-bar" hidden>
     <span>Pinned to chat: <b id="focus-label">None</b></span>
-    <span class="note">Whatever you type in chat automatically knows this selection</span>
+    <span class="note">Select another card to change the context</span>
   </div>
 
   <div class="layout">
@@ -202,13 +202,17 @@ html, body {
 <script>
 (function () {
   var rpcId = 1;
-  var pending = {};
+  var pending = Object.create(null);
   var state = { board: null, filter: "mine", selectedKey: "", selectedDraft: 0, hostModes: [] };
 
   function sendRequest(method, params) {
     return new Promise(function (resolve, reject) {
       var id = rpcId++;
-      pending[id] = { resolve: resolve, reject: reject };
+      var timeout = setTimeout(function () {
+        delete pending[id];
+        reject(new Error("The host did not respond"));
+      }, 35000);
+      pending[id] = { resolve: resolve, reject: reject, timeout: timeout };
       window.parent.postMessage({ jsonrpc: "2.0", id: id, method: method, params: params || {} }, "*");
     });
   }
@@ -220,10 +224,12 @@ html, body {
     if (ev.source !== window.parent) return;
     var d = ev.data;
     if (!d || d.jsonrpc !== "2.0") return;
-    if (d.id && pending[d.id]) {
+    if (!d.method && d.id && pending[d.id]) {
       var p = pending[d.id];
       delete pending[d.id];
-      if (d.error) p.reject(new Error(d.error.message || "RPC error"));
+      clearTimeout(p.timeout);
+      if (d.result && d.result.isError) p.reject(new Error("The operation was declined"));
+      else if (d.error) p.reject(new Error(d.error.message || "RPC error"));
       else p.resolve(d.result);
       return;
     }
@@ -232,8 +238,9 @@ html, body {
       if (a.focus) state.pendingFocus = String(a.focus);
       if (a.draft) state.pendingDraft = parseInt(a.draft, 10) || 0;
     } else if (d.method === "ui/notifications/tool-result" && d.params) {
-      state.toolResultArrived = true;
       if (d.params.structuredContent && d.params.structuredContent.board) {
+        state.toolResultArrived = true;
+        state.requestId = (state.requestId || 0) + 1;
         applyBoard(
           d.params.structuredContent.board,
           d.params.structuredContent.initial_ref || state.pendingFocus || "",
@@ -243,6 +250,8 @@ html, body {
     } else if (d.method === "ui/notifications/host-context-changed" && d.params) {
       applyHostContext(d.params);
     } else if (d.method === "ui/resource-teardown" && d.id) {
+      state.disposed = true;
+      if (state.poll) clearInterval(state.poll);
       window.parent.postMessage({ jsonrpc: "2.0", id: d.id, result: {} }, "*");
     }
   });
@@ -320,6 +329,7 @@ html, body {
 
   function applyBoard(board, initialRef, initialDraft) {
     state.board = board;
+    invalidateFocus();
     document.getElementById("desk-title").textContent = (board.desk_name || "DANDORI");
     document.getElementById("desk-meta").textContent =
       (board.todo_count || 0) + " with you · " + (board.waiting_count || 0) + " waiting · checked " + (board.checked_short || "now");
@@ -332,7 +342,6 @@ html, body {
       }
       state.selectedKey = normKey;
       state.selectedDraft = parseInt(initialDraft, 10) || 0;
-      state.pinnedSig = "";
     }
     render(!!normKey);
   }
@@ -376,51 +385,76 @@ html, body {
     return out;
   }
 
-  function pinContext(entry, draftNum) {
-    if (!entry) return;
+  var focusRequest = 0;
+  function invalidateFocus() {
+    focusRequest++;
+    document.getElementById("focus-bar").hidden = true;
+  }
+
+  // Pin once per explicit choice. A late reply to an earlier click cannot
+  // overwrite the selected job or dispatch a prompt for a different card.
+  function pinContext(entry, draftNum, promptText) {
+    if (!entry || state.disposed || state.sending) return;
+    invalidateFocus();
+    var turn = focusRequest;
     var label = entry.kind === "item"
       ? ("Job " + entry.item.id + " (" + entry.ref + ")" + (draftNum ? " · Draft " + draftNum : ""))
       : ("Ticket " + entry.ref);
-    var fb = document.getElementById("focus-bar");
-    document.getElementById("focus-label").textContent = label;
-    fb.hidden = false;
-
+    if (promptText) state.sending = true;
+    function current() {
+      return turn === focusRequest && state.selectedKey === entry.key && !state.disposed;
+    }
     sendRequest("tools/call", {
-      name: "dandori_app_context",
-      arguments: { ref: entry.key, draft: draftNum || 0 }
+      name: "dandori_app_context", arguments: { ref: entry.key, draft: draftNum || 0 }
     }).then(function (res) {
-      var text = (res && res.content && res.content[0] && res.content[0].text) || "";
-      if (!text) return;
+      if (!current()) return;
+      var text = res && res.content && res.content[0] && res.content[0].text;
+      if (!text) throw new Error("Missing context");
       return sendRequest("ui/update-model-context", {
         content: [{ type: "text", text: text }],
         structuredContent: { selectedRef: entry.key, draft: draftNum || 0 }
-      });
-    }).catch(function () {});
-  }
-
-  function sendChatPrompt(entry, draftNum, promptText) {
-    sendRequest("tools/call", {
-      name: "dandori_app_context",
-      arguments: { ref: entry.key, draft: draftNum || 0 }
-    }).then(function (res) {
-      var ctx = (res && res.content && res.content[0] && res.content[0].text) || "";
-      return sendRequest("ui/update-model-context", {
-        content: ctx ? [{ type: "text", text: ctx }] : []
-      }).catch(function () {}).then(function () {
-        return sendRequest("ui/message", {
-          role: "user",
-          content: [{ type: "text", text: promptText }]
+      }).then(function () {
+        if (!current()) return;
+        document.getElementById("focus-label").textContent = label;
+        document.getElementById("focus-bar").hidden = false;
+        if (promptText) return sendRequest("ui/message", {
+          role: "user", content: [{ type: "text", text: promptText }]
         });
       });
-    }).catch(function () {});
+    }).catch(function () {
+      if (current()) flash("Couldn’t confirm the handoff. Check the chat before retrying.");
+    }).finally(function () {
+      if (promptText) state.sending = false;
+    });
   }
 
   function reloadBoard() {
-    sendRequest("tools/call", { name: "dandori_app_state", arguments: {} }).then(function (res) {
-      if (res && res.structuredContent && res.structuredContent.board) {
-        applyBoard(res.structuredContent.board);
-      }
-    }).catch(function () {});
+    if (state.disposed || state.sending) return;
+    if (state.loading) { state.again = true; return; }
+    state.loading = true;
+    var request = state.requestId = (state.requestId || 0) + 1;
+    var revision = state.board && state.board.revision;
+    sendRequest("tools/call", {
+      name: "dandori_app_state", arguments: revision ? {revision:revision} : {}
+    }).then(function (res) {
+      if (state.disposed || request !== state.requestId || state.sending) return;
+      var data = res && res.structuredContent;
+      if (data && data.unchanged) {
+        if (state.disconnected) document.getElementById("desk-meta").textContent = state.lastMeta;
+      } else if (data && data.board) {
+        applyBoard(data.board, state.board ? "" : state.pendingFocus, state.pendingDraft);
+      } else throw new Error("Board unavailable");
+      state.disconnected = false;
+    }).catch(function () {
+      if (state.disposed || request !== state.requestId) return;
+      var meta = document.getElementById("desk-meta");
+      if (!state.disconnected) state.lastMeta = meta.textContent;
+      state.disconnected = true;
+      meta.textContent = "Updates paused · retrying automatically";
+    }).finally(function () {
+      state.loading = false;
+      if (state.again) { state.again = false; reloadBoard(); }
+    });
   }
 
   function render(scrollFocus) {
@@ -438,16 +472,6 @@ html, body {
       state.selectedKey = cur.key;
       state.selectedDraft = 0;
     }
-    var sig = cur.key + "#" + (state.selectedDraft || 0);
-    if (!state.pinnedSig) {
-      // Record initial selection without pushing duplicate context into the chat;
-      // explicit clicks on a row or "Refine in chat" pin context on demand.
-      state.pinnedSig = sig;
-    } else if (state.pinnedSig !== sig) {
-      state.pinnedSig = sig;
-      pinContext(cur, state.selectedDraft || 0);
-    }
-
     listEl.innerHTML = entries.map(function (e) {
       var cls = "row" + (e.key === cur.key ? " sel" : "");
       var ncls = "num" + (e.tone === "wait" ? " wait" : (e.tone === "hold" ? " hold" : ""));
@@ -535,8 +559,10 @@ html, body {
   }
 
   document.addEventListener("click", function (e) {
+    if (state.sending) { flash("Finishing the handoff…"); return; }
     var tab = e.target.closest("[data-filter]");
     if (tab) {
+      invalidateFocus();
       state.filter = tab.dataset.filter;
       state.selectedKey = "";
       [].forEach.call(document.querySelectorAll(".tab"), function (b) { b.classList.toggle("on", b === tab); });
@@ -554,8 +580,8 @@ html, body {
       state.selectedDraft = 0;
       var entries = listEntries();
       var found = entries.find(function (x) { return x.key === state.selectedKey; });
-      pinContext(found, 0);
       render();
+      pinContext(found, 0);
       return;
     }
     var urlBtn = e.target.closest("[data-url]");
@@ -576,7 +602,7 @@ html, body {
       var sources = ["Asana task `" + t.id + "` (including `get_attachments` if any new image/file was added)"];
       if (t.internal_gid) sources.push("internal Asana build `" + t.internal_gid + "`");
       (t.slack_urls || []).forEach(function (u) { sources.push(u); });
-      sendChatPrompt(
+      pinContext(
         cur, 0,
         "Check ONLY the newest comments and replies since our last recorded timestamp on " + sources.join(", ") +
         " for ticket " + t.ref + ". Tell me concisely what changed and what to do next, and update the steps/drafts on the DANDORI board if needed."
@@ -584,7 +610,7 @@ html, body {
       return;
     }
     if (e.target.closest("[data-do-job]") && cur.item) {
-      sendChatPrompt(
+      pinContext(
         cur, 0,
         "Help me execute Job " + cur.item.id + " (" + cur.ref + ") using the pinned DANDORI context. Prepare everything that does not require my judgement and update the board if needed."
       );
@@ -594,9 +620,8 @@ html, body {
     if (refBtn && cur.item) {
       var dn = parseInt(refBtn.dataset.refineDraft, 10);
       state.selectedDraft = dn;
-      pinContext(cur, dn);
       render();
-      sendChatPrompt(
+      pinContext(
         cur, dn,
         "Let's review and refine Draft " + dn + " on Job " + cur.item.id + " (" + cur.ref + ") using the pinned DANDORI context. Check for clarity, accuracy, and house style."
       );
@@ -661,24 +686,25 @@ html, body {
   // Boot the MCP Apps lifecycle handshake, then load the live board if tool-result hasn't arrived yet.
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "DANDORI Desk", version: "1.3.7" },
+    appInfo: { name: "DANDORI Desk", version: "1.4.1" },
     appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] }
   }).then(function (initRes) {
     if (initRes && initRes.hostContext) applyHostContext(initRes.hostContext);
     sendNotification("ui/notifications/initialized", {});
     setTimeout(function () {
       if (!state.board && !state.toolResultArrived) {
-        sendRequest("tools/call", { name: "dandori_app_state", arguments: {} }).then(function (res) {
-          if (!state.toolResultArrived && res && res.structuredContent && res.structuredContent.board) {
-            applyBoard(res.structuredContent.board, state.pendingFocus || "", state.pendingDraft || 0);
-          }
-        }).catch(function () {});
+        reloadBoard();
       }
     }, 650);
-    setInterval(function () {
-      if (!document.hidden && state.board) reloadBoard();
+    state.poll = setInterval(function () {
+      if (!document.hidden && !state.loading) reloadBoard();
     }, 15000);
-  }).catch(function () {});
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) reloadBoard();
+    });
+  }).catch(function () {
+    document.getElementById("desk-meta").textContent = "Couldn’t connect · reopen DANDORI";
+  });
 })();
 </script>
 </body>

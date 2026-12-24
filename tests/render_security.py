@@ -124,6 +124,12 @@ def test_xss_and_url_escaping() -> None:
         ev_html,
     )
     desk_html = render_desk.render({"tickets": [], "sessions": []})
+    # Packaging inlines the styles. A theme file can pass the source-level
+    # guard but still be missing from the actual page after installation.
+    missing = [key for key, _, _ in render_desk.render_dialogs.THEMES
+               if desk_html.count(f'data-theme-set="{key}"') != 1
+               or (key != "plain" and f'body[data-theme="{key}"]' not in desk_html)]
+    check("each selectable theme ships in the standalone page", not missing, str(missing))
     desk_markup = re.sub(r"<script\b[^>]*>.*?</script>", "", desk_html, flags=re.I | re.S)
     check(
         "render_desk header icon uses data-err-remove instead of inline onerror",
@@ -527,7 +533,9 @@ def test_python39_parse_iso_and_non_numeric_ids() -> None:
     )
 
     # 4. render_desk.checked_status with Z timestamp
-    lbl, tone = render_desk.checked_status({"checked_at": recent_z})
+    with mock.patch.object(render_desk.scout, "load_seen", return_value={}), \
+            mock.patch.object(render_desk.scout, "DELTA", mock.Mock(exists=lambda: False)):
+        lbl, tone = render_desk.checked_status({"checked_at": recent_z})
     check(
         "render_desk.checked_status parses Z timestamp",
         tone == "ok" and "Up to date" in lbl,
@@ -730,7 +738,38 @@ const sent = posted.slice(beforeCount);
 if (sent.length !== 1 || sent[0].method !== 'ui/open-link' || sent[0].params.url !== 'https://example.com/ok') {
   throw new Error('valid https URL did not trigger ui/open-link: ' + JSON.stringify(sent));
 }
-console.log('NODE_OK');
+// A single click loads one context. Failed reads must never submit a stale prompt.
+(async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const press = selector => clickHandler({target:{closest:key=>key===selector ? {dataset:{refineDraft:"1"}} : null}});
+  const answer = (req, result) => msgHandler({source:parentWin, data:{jsonrpc:"2.0",id:req.id,result}});
+  let count = posted.length;
+  press("[data-refine-draft]");
+  press("[data-refine-draft]");
+  const reads = posted.slice(count).filter(msg=>msg.method === "tools/call");
+  count = posted.length-1;
+  if (reads.length !== 1 || reads[0].params.name !== "dandori_app_context")
+    throw Error("Duplicate context request");
+  answer(reads[0], {isError:true,content:[{type:"text", text:"failed"}]});
+  await settle();
+  if (posted.length !== count+1 || !getEl("focus-bar").hidden) throw Error("Unverified context pinned");
+  press("[data-do-job]");
+  answer(posted[posted.length-1], {content:[{type:"text", text:"exact job"}]});
+  await settle();
+  const pin = posted[posted.length-1];
+  if (pin.method !== "ui/update-model-context") throw Error("No verified context");
+  answer(pin, {});
+  await settle();
+  const msg = posted[posted.length-1];
+  if (msg.method !== "ui/message" || posted.length !== count+4) throw Error("Duplicate context transfer");
+  answer(msg, {});
+  await settle();
+  press("[data-done-job]");
+  answer(posted[posted.length-1], {isError:true});
+  await settle();
+  if (!getEl("act-toast").textContent.includes("failed")) throw Error("Failed tick reported success");
+  console.log('NODE_OK');
+})().catch(error=>{console.error(error);process.exitCode=1;});
 """
     proc = subprocess.run(
         [node, "-e", script, str(ROOT)],
@@ -767,6 +806,26 @@ def test_python39_ast_compatibility() -> None:
 
 
 def main() -> int:
+    now = settings.now().date()
+    ms = {"id":"test","name":"Target", "status":"on-track", "target":(now - timedelta(days=1)).isoformat()}
+    card = render_milestone.one(ms, {}, {})
+    check("Past targets prompt review without overwriting the team status",
+          "Review target" in card and "1 day late" in card and "On track" not in card and ms["status"] == "on-track")
+    check("Closed milestones never age as overdue", "late" not in
+          render_milestone.markdown({"milestones":[dict(ms, status="done")]}))
+    warning = render_standup.prep_warning({"script":{"built_at":"2026-01-01T09:00"}},
+        [{"ref":"A&B", "events":[{"on":"2026-01-03"}]}], {"A&B":"prep-a"})
+    check("Speaking warning links to changed cards", 'href="#prep-a">A&amp;B' in warning)
+    rows = render.tracked([{"items":[{"id":1,"state":"waiting","waits_on":{"chase_on":"2026-02-01"}},
+                                     {"id":2,"state":"waiting","waits_on":{"chase_on":"2026-01-01"}}]}])
+    check("Waiting jobs sort by next follow-up", rows[0][1]["id"] == 2)
+    item = {"id": 7, "title": "Review", "prepared": {"built_at": "2026-01-02"}}
+    ticket = {"events": [{"on": "2026-01-03"}, {"on": "2026-01-01"}]}
+    check("A newer event flags old findings", "Newer activity on 2026-01-03" in
+          render_path.item_html(item, ticket=ticket))
+    item["prepared"]["built_at"] = "2026-01-03"
+    check("Reviewed findings stay clear", "Newer activity" not in
+          render_path.item_html(item, ticket=ticket))
     test_xss_and_url_escaping()
     test_post_html_regex_safety()
     test_glossary_correctness_and_speedup()

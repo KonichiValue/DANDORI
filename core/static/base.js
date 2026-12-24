@@ -29,12 +29,32 @@
     if(location.protocol!=='http:')return;
     // Batched, so shutting four folds in a row is one write, not four.
     clearTimeout(sendTimer);
-    sendTimer=setTimeout(function(){
-      var body=JSON.stringify(unsent);unsent={};
-      fetch('/api/prefs',{method:'POST',headers:keyHeaders({'Content-Type':'application/json'}),body:body})
-        .catch(function(){});
-    },400);
+    sendTimer=setTimeout(saveChoices,400);
   }
+  var saving=false,retryDelay=1000;
+  function saveChoices(){
+    if(saving||!Object.keys(unsent).length)return;
+    var batch=unsent, notice=document.getElementById('pref-error');
+    unsent={};saving=true;
+    fetch('/api/prefs',{method:'POST',headers:keyHeaders({'Content-Type':'application/json'}),
+      body:JSON.stringify(batch),keepalive:true,
+      signal:typeof AbortSignal!=='undefined'&&AbortSignal.timeout?AbortSignal.timeout(10000):undefined})
+      .then(function(response){
+        if(!response.ok)throw new Error('Settings unavailable');
+        if(notice)notice.hidden=true;
+        saving=false;retryDelay=1000;
+        if(Object.keys(unsent).length)saveChoices();
+      }).catch(function(){
+        saving=false;
+        unsent=Object.assign(batch,unsent);
+        if(notice)notice.hidden=false;
+        clearTimeout(sendTimer);
+        sendTimer=setTimeout(saveChoices,retryDelay);
+        retryDelay=Math.min(30000,retryDelay*2);
+      });
+  }
+  window.addEventListener('pagehide',saveChoices);
+  window.addEventListener('online',saveChoices);
   window.deskPref={get:getPref,set:setPref};
 
   // Image load-error fallback (replaces inline onerror="..." attributes).
@@ -86,7 +106,14 @@
     el.textContent=(h?h+'h ':'')+m+'m to '+what;
     if(d<1800)el.classList.add('soon');
   }
-  if(el&&!isNaN(target)){tick();setInterval(tick,20000)}
+  function updateMeeting(){
+    target=new Date(document.body.dataset.meeting);
+    what=(document.body.dataset.meetingLabel||'standup').toLowerCase();
+    if(!el)return;
+    el.classList.remove('soon');
+    if(isNaN(target))el.textContent='';else tick();
+  }
+  if(el){updateMeeting();setInterval(function(){if(!isNaN(target))tick()},20000)}
   function putPlain(s,h){
     if(h&&navigator.clipboard&&navigator.clipboard.write&&typeof ClipboardItem!=='undefined'){
       var items={'text/plain':new Blob([s],{type:'text/plain'}),
@@ -149,10 +176,47 @@
     // Coming back to a view lands where you left it. Arriving for the first
     // time starts at the top, not halfway down because the other view was.
     if(from&&from!==view&&!location.hash)window.scrollTo(0,where[view]||0);
+    if(from!==view&&removeSpy)bindSpy();
   }
   tabs.forEach(function(b){
     b.addEventListener('click',function(){show(b.dataset.view)});
   });
+  // These are per-tab reading choices. They survive data updates without
+  // changing the shared preferences or the jobs that a sweep researches.
+  var deskView=document.getElementById('view-desk');
+  function paintChoices(){
+    if(!deskView)return;
+    ['focus-board','today-only'].forEach(function(name){
+      var btn=deskView.querySelector('[data-'+name+']');
+      if(btn)btn.setAttribute('aria-pressed',String(deskView.classList.contains(name)));
+    });
+  }
+  window.deskChoices=paintChoices;
+  document.addEventListener('click',function(e){
+    if(!deskView)return;
+    var focus=e.target.closest('[data-focus-board]');
+    if(focus){
+      deskView.classList.toggle('focus-board');
+      paintChoices();
+      window.scrollTo(0,0);
+    }else if(e.target.closest('[data-today-only]')){
+      deskView.classList.toggle('today-only');
+      paintChoices();
+    }else if(e.target.closest('.jb-rest')){
+      deskView.classList.remove('today-only');
+      paintChoices();
+      var waiting=deskView.querySelector('details[data-remember="waiting"]');
+      if(waiting){e.preventDefault();reveal(waiting)}
+    }
+  });
+  function reveal(target){
+    var fold=target.closest('details');
+    while(fold){fold.open=true;fold=fold.parentElement&&fold.parentElement.closest('details')}
+    if(!target.hasAttribute('tabindex'))target.tabIndex=-1;
+    target.focus({preventScroll:true});
+    var motion=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({behavior:motion?'instant':'smooth',block:'start'});
+  }
   // A job number on the milestone lands on the job itself, not the top of its
   // ticket, and opens it if it was folded. Without script it is a ticket link.
   document.addEventListener('click',function(e){
@@ -163,9 +227,7 @@
     if(!job)return;
     e.preventDefault();
     show('desk');
-    var fold=job.closest('details');
-    while(fold){fold.open=true;fold=fold.parentElement&&fold.parentElement.closest('details')}
-    job.scrollIntoView({behavior:'smooth',block:'start'});
+    reveal(job);
     history.replaceState(null,'',a.getAttribute('href'));
   });
   document.addEventListener('click',function(e){
@@ -236,17 +298,19 @@
     closePal();
     if(row.view)show(row.view);
     var el=document.getElementById(row.id);
-    if(el){el.scrollIntoView({behavior:'smooth',block:'start'});
+    if(el){
+      var job=/^\d+$/.test(row.job)?el.querySelector('[data-job="'+row.job+'"]'):null;
+      reveal(job||el);
       history.replaceState(null,'','#'+row.id)}
   }
   function draw(){
-    if(!hits.length){palList.innerHTML='<li class="p-none">Nothing matches</li>';return}
+    if(!hits.length){palIn.removeAttribute('aria-activedescendant');palList.innerHTML='<li class="p-none">Nothing matches</li>';return}
     // Text, never markup: the labels are ticket titles, which other people write.
     palList.textContent='';
     hits.forEach(function(r,i){
       var li=document.createElement('li');
       li.setAttribute('role','option');
-      li.dataset.i=i;
+      li.dataset.i=i;li.id='find-hit-'+i;
       li.setAttribute('aria-selected',String(i===at));
       [['p-tag',r.tag],['p-t',r.label],['p-s',r.sub]].forEach(function(p){
         var s=document.createElement('span');
@@ -256,22 +320,41 @@
       });
       palList.appendChild(li);
     });
+    palIn.setAttribute('aria-activedescendant','find-hit-'+at);
+    if(palList.children[at])palList.children[at].scrollIntoView({block:'nearest'});
   }
   function filter(q){
-    q=(q||'').trim().toLowerCase();
-    hits=q?index.filter(function(r){return r.hay.indexOf(q)>-1}).slice(0,12)
-          :index.slice(0,12);
+    q=(q||'').normalize('NFKC').trim().toLowerCase();
+    var terms=q.split(/\s+/);
+    var number=/^#?(\d+)$/.exec(terms[0]);
+    if(number)terms[0]=number[1];
+    var exact=[],rest=[];
+    for(var i=0;i<index.length;i++){
+      var r=index[i],hay=r.hay.normalize('NFKC').toLowerCase();
+      if(!terms.every(function(term){return hay.indexOf(term)!==-1}))continue;
+      if(number&&r.job===number[1])exact.push(r);
+      else if(rest.length<12)rest.push(r);
+      if(!number&&rest.length===12)break;
+    }
+    hits=exact.concat(rest).slice(0,12);
     at=0;draw();
   }
   function openPal(){
     if(!pal)return;
-    pal.hidden=false;palIn.value='';filter('');palIn.focus();
+    palReturn=document.activeElement;pal.hidden=false;palIn.value='';filter('');palIn.focus();
   }
-  function closePal(){if(pal)pal.hidden=true}
+  var palReturn;
+  function closePal(){
+    if(!pal||pal.hidden)return;
+    pal.hidden=true;
+    if(palReturn&&palReturn.isConnected)palReturn.focus({preventScroll:true});
+  }
   if(pal){
     palIn.addEventListener('input',function(){filter(palIn.value)});
     palIn.addEventListener('keydown',function(e){
-      if(e.key==='ArrowDown'){at=Math.min(at+1,hits.length-1);draw();e.preventDefault()}
+      if(e.isComposing||e.keyCode===229)return;
+      if(e.key==='Tab'){closePal();return}
+      if(e.key==='ArrowDown'){at=Math.max(0,Math.min(at+1,hits.length-1));draw();e.preventDefault()}
       else if(e.key==='ArrowUp'){at=Math.max(at-1,0);draw();e.preventDefault()}
       else if(e.key==='Enter'&&hits[at]){jump(hits[at]);e.preventDefault()}
       else if(e.key==='Escape')closePal();
@@ -281,8 +364,8 @@
       if(li&&hits[li.dataset.i])jump(hits[li.dataset.i]);
     });
     pal.addEventListener('click',function(e){if(e.target===pal)closePal()});
-    [].forEach.call(document.querySelectorAll('[data-find]'),function(b){
-      b.addEventListener('click',openPal);
+    document.addEventListener('click',function(e){
+      if(e.target.closest('[data-find]'))openPal();
     });
   }
 
@@ -315,10 +398,17 @@
   // survive the reload an answer or background sweep triggers: a section the owner
   // opened should still be open when the update lands, not snap back to its default.
   var FOLDS='details.sub:not([data-remember]),details.qa-earlier,details.act-draft,details.act-prep,details.job';
+  var positions=new Map();
   [].forEach.call(root.querySelectorAll(FOLDS),function(d){
     var card=d.closest('[id]');
     if(!card)return;
-    var key='open-'+card.id+'-'+(d.id||[].indexOf.call(card.querySelectorAll(FOLDS),d));
+    // Query each card at most once, even when it contains hundreds of folds.
+    if(!d.id&&!positions.has(card)){
+      var ordinals=new Map();
+      card.querySelectorAll(FOLDS).forEach(function(f,i){ordinals.set(f,i)});
+      positions.set(card,ordinals);
+    }
+    var key='open-'+card.id+'-'+(d.id||positions.get(card).get(d));
     try{var was=sessionStorage.getItem(key);if(was!==null)d.open=was==='1';}catch(e){}
     d.addEventListener('toggle',function(){
       try{sessionStorage.setItem(key,d.open?'1':'0')}catch(e){}
@@ -345,19 +435,21 @@
   function takePlace(){
     var y=window.scrollY||window.pageYOffset||0;
     if(y<8)return {key:'TOP',top:0,y:0};
-    var best=null,first=null;
-    var sel='details.act-draft[id],.act,details.job[id],article.tk[id],#brief,#week,#todo';
-    [].forEach.call(document.querySelectorAll(sel),function(el){
-      if(!el.offsetParent)return;
-      var r=el.getBoundingClientRect();
-      if(r.top<=READ_Y&&r.bottom>READ_Y){if(!best||best.contains(el))best=el}
-      else if(r.top>READ_Y&&!first)first=el;
-    });
-    var el=best||first;
+    var sel='details.act-draft[id],.act,details.job[id],article.tk[id],article.st-tk[id],#brief,#week,#todo';
+    // Hit-test the reading line instead of measuring every job on both tabs.
+    // A second sample handles a gap between cards or a taller sticky header.
+    var el=null;
+    if(document.elementFromPoint){
+      for(var i=0;i<2&&!el;i++){
+        var hit=document.elementFromPoint(window.innerWidth/2,READ_Y+64*i);
+        el=hit&&hit.closest(sel);
+      }
+    }
     var key=el&&placeKey(el);
     return key?{key:key,top:Math.round(el.getBoundingClientRect().top),y:Math.round(y)}:{key:'',top:0,y:Math.round(y)};
   }
   function instantScrollTo(y){
+    if(Math.abs((window.scrollY||0)-y)<1)return;
     var root=document.documentElement;
     var prev=root?root.style.scrollBehavior:'';
     if(root)root.style.scrollBehavior='auto';
@@ -392,7 +484,22 @@
       }
     }catch(e){}
   }
-  window.deskPlace={take:takePlace,put:putPlace,saveBeforeReload:saveBeforeReload};
+  // Keep the network active during a gesture. Only the DOM swap waits for
+  // momentum to settle, bounded so continuous scrolling cannot starve updates.
+  var lastScroll=0;
+  function whenStill(){
+    var start=Date.now();
+    if(start-lastScroll>=125)return;
+    return new Promise(function(resolve){
+      function check(){
+        var now=Date.now(), wait=Math.min(125-(now-lastScroll),1500-(now-start));
+        if(wait<=0)resolve();
+        else setTimeout(check,wait);
+      }
+      check();
+    });
+  }
+  window.deskPlace={take:takePlace,put:putPlace,saveBeforeReload:saveBeforeReload,whenStill:whenStill};
   try{
     var wasAutoReload=sessionStorage.getItem('desk-auto-reload')==='1';
     sessionStorage.removeItem('desk-auto-reload');
@@ -406,6 +513,7 @@
     }
   }catch(e){}
   window.addEventListener('scroll',function(){
+    lastScroll=Date.now();
     clearTimeout(scrollTimer);
     scrollTimer=setTimeout(function(){
       scrollTimer=null;
@@ -540,6 +648,33 @@
   // has to keep the buttons in step and write the choice down.
   var settings=document.getElementById('settings');
   if(settings){
+    var categories=[].slice.call(settings.querySelectorAll('.set-nav [role=tab]'));
+    function selectCategory(tab,focus){
+      categories.forEach(function(button){
+        var active=button===tab;
+        button.tabIndex=active?0:-1;
+        button.setAttribute('aria-selected',String(active));
+        document.getElementById(button.getAttribute('aria-controls')).hidden=!active;
+      });
+      if(focus)tab.focus();
+      if(settings.scrollTo)settings.scrollTo(0,0);
+    }
+    categories.forEach(function(button,i){
+      button.addEventListener('click',function(){selectCategory(button,true)});
+      button.addEventListener('keydown',function(e){
+        var n=categories.length;
+        var next={ArrowLeft:(i+n-1)%n,ArrowRight:(i+1)%n,Home:0,End:n-1}[e.key];
+        if(typeof next!=='number')return;
+        e.preventDefault();
+        selectCategory(categories[next],true);
+      });
+    });
+    window.deskConnections=function(){
+      if(categories.length)selectCategory(categories[0],true);
+    };
+    settings.addEventListener('close',function(){
+      if(categories.length)selectCategory(categories[0],false);
+    });
     [].forEach.call(document.querySelectorAll('[data-settings]'),function(b){
       b.addEventListener('click',function(){if(!settings.open)settings.showModal()});
     });
@@ -553,6 +688,10 @@
     var motionBtns=[].slice.call(settings.querySelectorAll('[data-motion-set]'));
     var openBtns=[].slice.call(settings.querySelectorAll('[data-open-set]'));
     var autoBtns=[].slice.call(settings.querySelectorAll('[data-auto-set]'));
+    var alertBtns=[].slice.call(settings.querySelectorAll('[data-alerts-set]'));
+    alertBtns.forEach(function(b){
+      b.addEventListener('click',function(){setPref('desk-sync-alerts',b.dataset.alertsSet);mark()});
+    });
     var astatusBtns=[].slice.call(settings.querySelectorAll('[data-astatus-set]'));
     var aiBtns=[].slice.call(settings.querySelectorAll('[data-ai-set]'));
     function stored(key,fallback){return getPref(key)||fallback}
@@ -574,6 +713,9 @@
       });
       autoBtns.forEach(function(b){
         b.setAttribute('aria-pressed',b.dataset.autoSet===autoMode);
+      });
+      alertBtns.forEach(function(b){
+        b.setAttribute('aria-pressed',b.dataset.alertsSet===stored('desk-sync-alerts','on'));
       });
       astatusBtns.forEach(function(b){
         b.setAttribute('aria-pressed',b.dataset.astatusSet===astatusMode);
@@ -616,7 +758,8 @@
     var forgetSaid=settings.querySelector('[data-forget-said]');
     if(forget)forget.addEventListener('click',function(){
       try{
-        var keep={'desk-theme':1,'desk-motion':1,'desk-open':1,'desk-auto':1};
+        var keep={'desk-theme':1,'desk-motion':1,'desk-open':1,'desk-auto':1,'desk-auto-status':1,
+          'desk-sync-alerts':1,'desk-ai-target':1,'desk-ask-model':1};
         var drop=Object.keys(P);
         for(var i=0;i<localStorage.length;i++)drop.push(localStorage.key(i));
         drop.forEach(function(k){
@@ -683,49 +826,73 @@
     if(location.hash.indexOf('#s-')===0)start='standup';
     show(start,false);
   }
-  // Scroll-spy: light the jump link for the section at the top of the view, so
-  // the rail always says where you are down a long board. A top-line test rather
-  // than a mid-band one, so a gap between sections never leaves nothing lit.
-  (function(){
-    [].forEach.call(document.querySelectorAll('.jump-track'),function(track){
-      track.addEventListener('wheel',function(e){
-        if(track.scrollWidth<=track.clientWidth)return;
-        var d=Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY;
-        if(!d)return;
-        var prev=track.scrollLeft;
-        track.scrollLeft+=d;
-        if(track.scrollLeft!==prev)e.preventDefault();
-      },{passive:false});
-    });
-    var nav=document.querySelector('nav.jump');
+  // The jump rail scrolls horizontally using the browser's native gestures.
+  // Vertical wheel input must continue scrolling the page, even over the rail.
+  var removeSpy;
+  function bindSpy(){
+    if(removeSpy)removeSpy();
+    removeSpy=null;
+    var view=document.getElementById('view-'+document.body.dataset.view);
+    var nav=view&&view.querySelector('nav.jump');
     if(!nav)return;
-    var links=[].slice.call(nav.querySelectorAll('a[href^="#"]'));
-    var map={},targets=[];
-    // Several jobs can sit on one ticket, so a ticket lights every chip it holds.
-    links.forEach(function(a){
-      var id=decodeURIComponent(a.getAttribute('href').slice(1));
-      var el=document.getElementById(id);
-      if(!el)return;
-      if(!map[id]){map[id]=[];targets.push(el);}
-      map[id].push(a);
+    var map=new Map(), positions=[], active=null, frame=0, dirty=true;
+    nav.querySelectorAll('a[href^="#"]').forEach(function(link){
+      var id=decodeURIComponent(link.getAttribute('href').slice(1));
+      if(!map.has(id))map.set(id,[]);
+      map.get(id).push(link);
+      link.classList.remove('on');
     });
-    if(!targets.length)return;
-    var ticking=false;
     function paint(){
-      ticking=false;
-      // Last section whose top has scrolled above the line is the one in view;
-      // later in document order wins, so a ticket lights over its container.
-      var line=140,current=targets[0].id;
-      for(var i=0;i<targets.length;i++){
-        if(targets[i].getBoundingClientRect().top-line<=0)current=targets[i].id;
+      frame=0;
+      var y=window.scrollY||0;
+      if(dirty){
+        dirty=false;
+        positions=[];
+        map.forEach(function(links,id){
+          var target=document.getElementById(id);
+          if(target&&target.offsetParent)positions.push({links:links,top:target.getBoundingClientRect().top+y});
+        });
+        // Chip order is priority order, not document order.
+        positions.sort(function(a,b){return a.top-b.top});
       }
-      links.forEach(function(a){a.classList.toggle('on',(map[current]||[]).indexOf(a)>=0);});
+      var i=0;
+      while(i+1<positions.length&&positions[i+1].top<=y+140)i++;
+      var next=positions[i]&&positions[i].links;
+      if(next===active)return;
+      if(active)active.forEach(function(a){a.classList.remove('on')});
+      if(next)next.forEach(function(a){a.classList.add('on')});
+      active=next;
     }
-    function onScroll(){if(!ticking){ticking=true;requestAnimationFrame(paint);}}
-    window.addEventListener('scroll',onScroll,{passive:true});
-    window.addEventListener('resize',onScroll,{passive:true});
-    paint();
-  })();
+    function schedule(){if(!frame)frame=requestAnimationFrame(paint)}
+    function invalidate(){dirty=true;schedule()}
+    var observer=typeof ResizeObserver==='function'?new ResizeObserver(invalidate):null;
+    if(observer)observer.observe(view);
+    window.addEventListener('scroll',schedule,{passive:true});
+    window.addEventListener('resize',invalidate,{passive:true});
+    view.addEventListener('toggle',invalidate,true);
+    view.addEventListener('animationend',settled);
+    function settled(e){if(e.target===view)invalidate()}
+    removeSpy=function(){
+      if(frame)cancelAnimationFrame(frame);
+      if(observer)observer.disconnect();
+      window.removeEventListener('scroll',schedule);
+      window.removeEventListener('resize',invalidate);
+      view.removeEventListener('toggle',invalidate,true);
+      view.removeEventListener('animationend',settled);
+    };
+    schedule();
+  }
+  bindSpy();
+  window.deskUpdated=function(parts){
+    paintChoices();
+    board=document.body.dataset.board;
+    if(!parts||parts.index){
+      index=JSON.parse(document.getElementById('desk-index').textContent);
+      if(pal&&!pal.hidden)filter(palIn.value);
+    }
+    updateMeeting();
+    bindSpy();
+  };
 
   // The earlier half of a timeline, fetched when the owner asks for it.
   //

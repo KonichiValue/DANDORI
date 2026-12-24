@@ -248,28 +248,21 @@ def font_shorthands_hold() -> list[str]:
     return bad
 
 
-def reload_guard_holds() -> list[str]:
-    """The page reloads itself when the board moves, and never over the owner's typing.
-
-    `tests/reload.js` drives the real `static/desk.js` against a stub DOM. It is
-    here rather than left as something to remember, because the failure it guards
-    against is silent: a reload that eats a half-written question looks exactly
-    like a page that was working.
-    """
+def desk_guards_hold() -> list[str]:
+    """Exercise the real desk script against a stub browser with no external access."""
     node = shutil.which("node")
     if not node:
         return []
-    done = subprocess.run(
-        [node, str(ROOT / "tests" / "reload.js")],
-        capture_output=True, text=True, check=False, cwd=ROOT,
-    )
-    if done.returncode == 0:
-        return []
-    return [
-        line.strip()
-        for line in (done.stdout + done.stderr).splitlines()
-        if "FAIL" in line
-    ] or ["tests/reload.js failed"]
+    errors = []
+    for test in ("reload.js", "handoff.js"):
+        done = subprocess.run(
+            [node, str(ROOT / "tests" / test)],
+            capture_output=True, text=True, check=False, cwd=ROOT,
+        )
+        if done.returncode:
+            details = [line.strip() for line in (done.stdout + done.stderr).splitlines() if "FAIL" in line]
+            errors.extend(details or [f"tests/{test} failed"])
+    return errors
 
 
 def local_server_stays_local() -> list[str]:
@@ -278,6 +271,9 @@ def local_server_stays_local() -> list[str]:
         [sys.executable, str(ROOT / "tests" / "local_only.py")],
         capture_output=True, text=True, check=False, cwd=ROOT,
     )
+    for line in done.stdout.splitlines():
+        if line.startswith("SKIP: "):
+            print(line, file=sys.stderr)
     if done.returncode == 0:
         return []
     return [
@@ -320,6 +316,9 @@ def installer_setup_holds() -> list[str]:
         [sys.executable, str(ROOT / "tests" / "installer_setup.py")],
         capture_output=True, text=True, check=False, cwd=ROOT,
     )
+    for line in done.stdout.splitlines():
+        if line.startswith("SKIP: "):
+            print(line, file=sys.stderr)
     if done.returncode == 0:
         return []
     return [
@@ -664,6 +663,32 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def distribution_files(root: Path) -> list[str]:
+    """Inspect the staged inventory on installed Macs, including those without Git."""
+    manifest = root / "core" / ".bundle-files"
+    if (root / ".git").exists() or not manifest.is_file():
+        out = subprocess.run(
+            ["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True, check=True
+        ).stdout.rstrip("\0").split("\0")
+        for name in ("tests/local_http.py", "tests/handoff.js", "core/desk_client.py", "core/static/christmas.css",
+                     "packaging/launch_dandori.sh", "packaging/stage_runtime.py"):
+            if name not in out and (root / name).is_file():
+                out.append(name)
+        return out
+    if manifest.is_symlink() or not manifest.resolve().is_relative_to(root.resolve()):
+        raise ValueError("Invalid package inventory")
+    files = manifest.read_text(encoding="utf-8").splitlines()
+    if "core/check.py" not in files:
+        raise ValueError("Incomplete package inventory")
+    for name in files:
+        rel = Path(name)
+        path = root / rel
+        if (not name or rel.is_absolute() or ".." in rel.parts or path.is_symlink()
+                or not path.resolve().is_relative_to(root.resolve()) or not path.is_file()):
+            raise ValueError(f"Invalid or missing package file: {name!r}")
+    return files
+
+
 def tracked_files_are_generic() -> list[str]:
     """Nothing in config.json that names a real person, client or workspace,
     and no raw credentials or private keys, has leaked into a git-tracked file.
@@ -754,11 +779,9 @@ def tracked_files_are_generic() -> list[str]:
         add("database.conn", db.get("conn"))
 
     try:
-        out = subprocess.run(
-            ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True
-        ).stdout.splitlines()
-    except (OSError, subprocess.CalledProcessError) as exc:
-        return [f"git ls-files failed: {exc}"]
+        out = distribution_files(ROOT)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        return [f"Cannot verify distribution files: {exc}"]
 
     # A short value such as client.short ("EE") counts only as a whole word.
     # Matched as a substring, two letters turn up by chance in every embedded
@@ -833,7 +856,7 @@ CHECKS = (
     ("Tracked files carry no personal config", tracked_files_are_generic),
     ("Every fetch handles a failure", promises_are_caught),
     ("Every font shorthand is one the browser keeps", font_shorthands_hold),
-    ("The page reloads itself, but never over the owner's typing", reload_guard_holds),
+    ("Live updates preserve typing and AI handoffs respect the chosen destination", desk_guards_hold),
     ("The page server stays on this Mac", local_server_stays_local),
     ("Installer and setup checks hold", installer_setup_holds),
     ("The background scout loses nothing and never loops", scout_delta_holds),

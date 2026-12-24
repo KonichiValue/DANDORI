@@ -6,7 +6,7 @@
 
 **DANDORI** (段取り) is Japanese for lining up the work before you start it. Ask anyone with a Japanese client and they will tell you that is 80% of the job.
 
-It is a self-updating desk for Kraken CDLs (currently v1.3.7 *Shigure*). It quietly checks Asana, Slack, Google Calendar, and meeting notes in the background, drafts your replies in your own voice, writes what you say at standup, and keeps every job on one permanent number until it closes.
+It is a self-updating desk for Kraken CDLs (currently v1.4.1 *Yukibana*). It quietly checks Asana, Slack, Google Calendar, and meeting notes in the background, drafts your replies in your own voice, writes what you say at standup, and keeps every job on one permanent number until it closes.
 
 And **it never sends a message**. Every reply waits for your own finger on the keyboard, because "sorry, my robot replied to the client" is not a career milestone.
 
@@ -14,9 +14,12 @@ And **it never sends a message**. Every reply waits for your own finger on the k
 
 ### What you actually get
 
-- **Auto-sync without button mashing.** A lightweight Haiku scout checks Asana and Slack every 15 minutes on weekdays (and right after you post a reply), running a delta update only when something moved.
+- **Focus and Find.** Focus brings the to-do list to the top. Today only keeps due work and chases on that list. Both choices reset when you reopen the page. Press `/` and type an item number or words from its title. Exact job numbers come first, including full-width digits.
+- **Automatic checks.** Checks run every 15 minutes by default on weekdays from 08:00 to 20:00 in your configured timezone. The open page updates changed sections in place, leaving a card you are editing alone until you finish. Open the sync menu to see the last verified check, next check and latest changes.
+- **Meeting notes.** Calendar runs hourly from 07:00 to 20:00 on weekdays. After a work meeting, it checks for notes after about two minutes, then every five minutes for the first half-hour and every 15 minutes for up to two hours. New notes bring the next incremental check forward. The Mac must be awake and Google connected.
+- **Quiet alerts.** Settings → Updates controls count-only macOS alerts for ticket changes and new meeting notes. Routine checks are silent.
 - **Drafts ready to paste, with instant `Ask / Revise`.** Client language for the client, English for Kraken. Need a draft shorter, sharper, or softer? Click **`+ Ask / Revise`** right on the card for an in-place edit with 1-click **`Undo`**.
-- **Seamless Cursor, Claude Code & Claude Desktop.** Click **`Work on this in Cursor ↗`** (or hit **`▾`** to switch to **Claude Code** or **Claude Desktop**) and your interactive DANDORI board opens inside chat at that exact ticket, job, and draft.
+- **Choose an AI app.** Open the focused job in Grok Build, Claude Code, Claude Desktop or Codex. Review and edit the text before sharing it with ChatGPT or another assistant.
 - **Your standup script (`What I say`).** Written in your house style before the room, with a pre-standup briefing, running order, and meeting notes folded back into the board after the call ends.
 - **Automatic Asana Status on your tickets.** When a ticket is assigned to you and the work moves forward, DANDORI updates its Asana Status dropdown so you don't forget.
 
@@ -76,12 +79,15 @@ Your client settings (`0600` local permissions), house style, scripts, and board
 
 ---
 
-## ⚡ Cursor & Claude
+## Working with an AI app
 
-`install.sh` registers DANDORI's **MCP App** (`ui://dandori/board`) and the **`/dandori`** slash command across **Cursor**, **Claude Code**, and **Claude Desktop** automatically.
+Use the arrow beside a job, draft or speaking card to choose the destination. Each handoff uses a fresh snapshot and flags pending sync or research that predates a ticket change. Preparing it uses no model calls.
 
-- **From DANDORI:** Click **`Work on this in Cursor ↗`** on any ticket or job. Click **`▾`** to switch your default to **Claude Code** or **Claude Desktop** anytime.
-- **From any chat:** Type **`/dandori`** (or **`/dandori 42`**) to pop open your live interactive board inside the conversation, pin context with one click, and tick steps or drafts in place.
+- **Grok Build (Cursor), Claude Desktop and Codex** open the workspace or chat with a short pointer to a private local file. Open the folder in the selected app if prompted. If opening fails or links are restricted, paste the copied pointer into a chat with local file access.
+- **Claude Code** starts in Terminal. A recent session for the same job can resume, or fork if still open. Local handoff files and screenshots are eligible for removal after 48 hours on the next desktop handoff.
+- **ChatGPT and Copy brief** show an editable preview. Review confidential text and links before copying. Attach any screenshots separately. Opening ChatGPT opens a blank site without submitting the brief.
+
+Use only destinations approved for the data involved. A local assistant may send what it reads to its model provider. Clients supporting DANDORI’s MCP App can also open `dandori_board` and use `dandori_context` for one job.
 
 ---
 
@@ -108,7 +114,8 @@ See [core/setup/QUESTIONS.md](core/setup/QUESTIONS.md) for every field in `confi
 | You see | Do this |
 |---|---|
 | `Permission denied (publickey)` on `git clone` | Use the signed ZIP if available, or use the HTTPS `bootstrap.sh` command above. |
-| *Asana* or *Slack* needs sign-in | Click the sync pill in the header and press **Sign in** next to Asana & Slack (or run `DANDORI mcp`). |
+| A service needs approval | Open **Settings → Connections** and click **Reconnect** next to the service. Approve in your browser. The desk verifies access and checks for missed changes when automatic updates are enabled. |
+| Changes pending | A source check or board update is incomplete. Check **Connections** for a missing approval. **Check now** retries the delta. Full reconciliation runs automatically on first sync, after three days without verified coverage, and weekly. |
 | Database replica expired | Click the sync pill and press **Log in** next to Database replica. |
 | 1Password / credential error | Unlock 1Password and try again. Still stuck? Check step 2 on `/setup` (**#litellm**). |
 | `UNKNOWN_CERTIFICATE_VERIFICATION_ERROR` | Zscaler is doing yoga. Give it 60 seconds to reconnect. |

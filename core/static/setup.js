@@ -9,9 +9,9 @@
   var busy=false,refreshing=false,timer=null,lastWork='';
   var $=function(sel,root){return (root||document).querySelector(sel)};
   var $$=function(sel,root){return Array.prototype.slice.call((root||document).querySelectorAll(sel))};
-  function q(path){return path+(path.indexOf('?')<0?'?':'&')+'k='+encodeURIComponent(KEY)}
+  var authHeaders={'X-Desk-Key':KEY};
   function post(path,body){
-    return fetch(q(path),{method:'POST',headers:{'Content-Type':'application/json'},
+    return fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Desk-Key':KEY},
       body:JSON.stringify(body||{})}).then(function(r){
         return r.json().catch(function(){return {}}).then(function(j){j._code=r.status;return j});
       });
@@ -84,7 +84,7 @@
   }
 
   function steps(){
-    return fetch(q('/api/setup/state')).then(function(r){return r.json()}).then(paint)
+    return fetch('/api/setup/state',{headers:authHeaders}).then(function(r){return r.json()}).then(paint)
       .catch(function(){});
   }
 
@@ -157,7 +157,7 @@
       if(!pw||!pt)return;
       $('#step-profile').classList.add('open');
       pw.hidden=false;
-      fetch(q('/api/setup/profile')).then(function(r){return r.json()}).then(function(j){
+      fetch('/api/setup/profile',{headers:authHeaders}).then(function(r){return r.json()}).then(function(j){
         if(j.text)pt.value=j.text;
         pt.focus();
       }).catch(function(){});

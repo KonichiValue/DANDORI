@@ -869,6 +869,8 @@ def tracked(tickets: list[dict]) -> list[tuple[str, dict, dict]]:
         key=lambda r: (
             r[2]["order"],
             chain_depth(r[1], index),
+            str((r[1].get("waits_on") or {}).get("chase_on") or "9999")
+            if r[2]["state"] == "waiting" else "",
             pressing(r[1]),
             r[1].get("id", 99),
         ),
@@ -1097,8 +1099,8 @@ STATIC = settings.STATIC
 SOURCES = ("board.json", "asks.json", "calendar.json")
 
 
-def stamps() -> tuple[str, str]:
-    """Return `(full_stamp, board_stamp)` in a single `stat()` pass.
+def revisions() -> tuple[str, str, str]:
+    """Return `(full_stamp, board_stamp, shell_stamp)` in a single `stat()` pass.
 
     `full_stamp` covers every source in `SOURCES` (board, asks, calendar) plus
     static assets and renderers. `board_stamp` excludes `asks.json`, so the
@@ -1120,11 +1122,17 @@ def stamps() -> tuple[str, str]:
             shared_marks.append(f"{info.st_mtime_ns}.{info.st_size}")
         except OSError:
             shared_marks.append("-")
+    shell = hashlib.blake2s("-".join(shared_marks).encode(), digest_size=6).hexdigest()
+    shared_marks.append(settings.today().isoformat())
     full_marks = [m for _, m in source_marks] + shared_marks
     board_marks = [m for n, m in source_marks if "asks" not in n] + shared_marks
     full = hashlib.blake2s("-".join(full_marks).encode(), digest_size=6).hexdigest()
     board_only = hashlib.blake2s("-".join(board_marks).encode(), digest_size=6).hexdigest()
-    return full, board_only
+    return full, board_only, shell
+
+
+def stamps() -> tuple[str, str]:
+    return revisions()[:2]
 
 
 def stamp(conversation: bool = True) -> str:
@@ -1988,7 +1996,7 @@ def ask_block(
                 <button type="button" class="ask-open">{SPARK}Ask or change on
                   <span class="ask-of">{esc(label)}</span></button>
                 <button type="button" class="ctx-copy bar-ctx" data-ctx-ref="{esc(ref)}"
-                        title="Open {esc(ide.label())} in DANDORI with this job, drafts &amp; threads preloaded (Option-click to copy instead)">Open in {esc(ide.label())} &#8599;</button>
+                        title="Use this job in the selected workspace. Option-click to copy context.">Use in workspace &#8599;</button>
                 {f'<span class="ask-n">{n} asked</span>' if asks else ""}
               </div>
               <div class="ask-box" hidden>
@@ -2077,6 +2085,9 @@ def sub_line(st: dict, item: dict | None = None) -> str:
 
 AI_LABELS = {
     "cursor": "Cursor",
+    "codex": "Codex",
+    "chatgpt": "ChatGPT web",
+    "copy-brief": "Copy brief",
     "claude-code": "Claude Code",
     "claude-desktop": "Claude Desktop",
 }
@@ -2095,6 +2106,19 @@ CLAUDE_MARK = (
 )
 
 
+HANDOFF_MARK = (
+    '<svg class="ai-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+    'stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M3 1.5h6l4 4v9H3zM9 1.5v4h4M6 8h4M6 11h4"/></svg>'
+)
+
+CODEX_MARK = (
+    '<svg class="ai-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+    'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<path d="m5 4-4 4 4 4m6-8 4 4-4 4m-2-10-2 12"/></svg>'
+)
+
+
 def ai_split_btn(
     ref: str,
     tpl: str = "Open in {app}",
@@ -2103,22 +2127,18 @@ def ai_split_btn(
     cls: str = "",
     title: str = "",
 ) -> str:
-    """Unified split button to open an exact board item/ticket/draft in Cursor,
-    Claude Code, or Claude Desktop (with ▾ target switcher + clipboard copy).
-    Cursor is named as installed: "Grok Build" once its 30 Nov 2026 rename lands."""
+    """Choose a desktop workspace or review a portable text brief locally."""
     chosen = str(prefs().get("desk-ai-target") or "cursor")
     if chosen not in AI_LABELS:
         chosen = "cursor"
     ide_name = ide.label()
     app_name = ide_name if chosen == "cursor" else AI_LABELS[chosen]
-    icon = CURSOR_MARK if chosen == "cursor" else CLAUDE_MARK
-    label = tpl.replace("{app}", app_name) + " \u2197"
+    icon = {"cursor": CURSOR_MARK, "codex": CODEX_MARK, "chatgpt": HANDOFF_MARK,
+            "copy-brief": HANDOFF_MARK}.get(chosen, CLAUDE_MARK)
+    label = {"chatgpt": "Review for ChatGPT", "copy-brief": "Copy brief…"}.get(
+        chosen, tpl.replace("{app}", app_name) + " \u2197")
     draft_attr = f' data-ctx-draft="{draft_num}"' if draft_num else ""
-    tip = title.replace("{ide}", ide_name) if title else (
-        "Open in your chosen AI workspace right at this exact part of the board "
-        "(Option-click copies context; click \u25be to switch "
-        f"{ide_name} / Claude Code / Claude Desktop)"
-    )
+    tip = title or "Use this context in the selected workspace. Option-click to copy context."
     cls_str = f"ai-split {cls}".strip()
     return (
         f'<span class="{esc(cls_str)}">'
@@ -2126,7 +2146,7 @@ def ai_split_btn(
         f'data-ctx-mode="{esc(mode)}" data-ai-tpl="{esc(tpl)}"{draft_attr} '
         f'title="{esc(tip)}">{icon}<span class="ai-lbl">{esc(label)}</span></button>'
         f'<button type="button" class="ai-pick" aria-haspopup="menu" aria-expanded="false" '
-        f'aria-label="Choose AI app" title="Switch between {esc(ide_name)}, Claude Code, Claude Desktop, or Copy">'
+        f'aria-label="Choose AI app" title="Choose a workspace or copy a brief">'
         f'<svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" '
         f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
         f'<path d="m2.5 4.5 3.5 3.5 3.5-3.5"/></svg></button>'

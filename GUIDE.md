@@ -155,14 +155,15 @@ stays up; `DANDORI stop` ends it.
 
 That server is also what makes the **Refresh** and **Write prep** buttons in
 the header work: the button asks the server, the server runs the agent, the page
-reports progress and reloads itself when the work lands. Both take the same lock,
+reports progress and replaces changed sections as the work lands. A card you are
+editing waits for you to finish. Both take the same lock,
 so a terminal run and a button press can never write the board at once.
 
 Before spending anything, the server checks that an agent CLI is installed and
 signed in and that the Asana and Slack connections are authorised. When they are
-not, the page says which one: **Log in** walks a grant that has merely lapsed,
-one browser approval at a time, and a server that was never added sends you to
-`./core/scripts/setup-mcp.sh`. That check exists because an agent with no tools does not stop,
+not, the page says which one: **Settings → Connections** lets you reconnect one service at
+a time. Approve access in the browser. With automatic checks enabled, DANDORI
+then checks for missed changes. That check exists because an agent with no tools does not stop,
 it improvises. Opening the HTML file directly still works and simply has no
 buttons, since a `file://` page has nothing to send a click to.
 
@@ -503,13 +504,20 @@ shows the words plain.
 
 ## Schedule
 
-Two things run on their own, and a third when you turn it on. The fold-in fires
+The desk checks for changes every 15 minutes on weekdays from 08:00 to
+20:00 in the workspace timezone. Settings → Updates lets you select 30 minutes
+or manual checks. Calendar checks hourly from 07:00 and more often for two hours
+after work meetings. The sync menu shows the last verified coverage and the
+latest changes. A failed read stays pending. When the Mac is awake and connected,
+new notes trigger an early check and full reviews run weekly or after a long gap.
+
+The fold-in fires
 on the main standup's days in `config.json` `meeting`, starting when the meeting
 ends, and polls for 45 minutes until the Notion note appears, because that note
 lands while you are still in meetings. The page server starts at login and stays
-up, so the Dock app always finds it. `DANDORI morning` turns on a weekday sweep at
+up, so the Dock app always finds it. `DANDORI morning` turns on a weekday incremental check at
 `desk.morning_sweep`, so the morning brief is written before you sit down, and
-`DANDORI morning off` turns it off again. Everything else is a button.
+`DANDORI morning off` turns it off again.
 
 The jobs are labelled `com.DANDORI.serve`, `com.DANDORI.post` and
 `com.DANDORI.brief`, and `launchd.py` writes them from `config.json` (the repo

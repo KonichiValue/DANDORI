@@ -29,7 +29,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import settings
@@ -107,7 +106,7 @@ def build(job: str) -> dict:
         plist.update(
             ProgramArguments=[
                 "/bin/zsh", "-lc",
-                f"{bin_cmd} refresh >> {log_out} 2>&1",
+                f"{bin_cmd} sync >> {log_out} 2>&1",
             ],
             StartCalendarInterval=[{"Weekday": WEEKDAY[d], "Hour": h, "Minute": m}
                                    for d in settings.DAYS[:5]],
@@ -150,12 +149,8 @@ def on(job: str) -> bool:
     for old in OLD_PREFIXES:
         off(job, old)
     off(job)
-    if job == "serve":
-        try:
-            subprocess.run(["pkill", "-f", f"serve.py --port {settings.port()}"], capture_output=True)
-        except OSError:
-            pass
-        time.sleep(0.5)
+    # bootout already stops the managed process. A second checkout or an
+    # unrelated app may own the port, so never signal by command-line pattern.
     path = plist_path(job)
     tmp = path.with_suffix(".plist.tmp")
     with tmp.open("wb") as fh:

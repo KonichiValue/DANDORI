@@ -10,15 +10,9 @@ commands or shortcuts:
    if `script.for_date` is not yet built for today (or if the afternoon weekly
    needs a fresh `13:00` script after the morning standup), starts `DANDORI prep`
    automatically in the background.
-2. Auto-Fold Gemini Notes: after any work meeting on `calendar.json` ends,
-   refreshes the calendar and, as soon as Gemini attaches a notes doc that is
-   not yet on the board (`calendar_sync.unread_notes` / `standup_notes`), starts
-   `DANDORI refresh` automatically in the background to fold it in.
-3. Auto-Heal Expired Logins: in pre-meeting windows (08:30-10:15 and 12:00-12:50
-   on weekdays), checks MCP grants and Cloudfarer database tokens; if a login
-   has expired, starts the browser sign-in flow (`/api/login` or
-   `kraken cloudfarer login`) and sends a notification with the link.
-4. Proactive Notifications & Apple Reminders Sync: sends native macOS alerts
+2. Calendar, connection monitoring and incremental updates are scheduled by
+   serve.py. This job never races them with another sweep or login.
+3. Proactive Notifications & Apple Reminders Sync: sends native macOS alerts
    15 minutes before meetings and on Prioritization Eve, and keeps Apple
    Reminders (`remind.py`) synced with the rare jobs that carry `remind`.
 
@@ -33,11 +27,8 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -46,11 +37,10 @@ sys.path.insert(0, str(CORE))
 
 import board as B  # noqa: E402
 import calendar_sync  # noqa: E402
-import doctor  # noqa: E402
+from desk_client import desk_request  # noqa: E402
 import io_util  # noqa: E402
 import prioritize  # noqa: E402
 import remind  # noqa: E402
-import scout  # noqa: E402
 import settings  # noqa: E402
 
 SEEN_FILE = settings.STATE_DIR / "notify-seen.json"
@@ -103,7 +93,7 @@ def send_notification(title: str, message: str, subtitle: str = "", sound: str =
         expr += f" sound name (item {len(args)} of argv)"
     res = subprocess.run(
         ["osascript", "-e", "on run argv", "-e", expr, "-e", "end run", "--", *args],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=5,
     )
     return res.returncode == 0
 
@@ -142,43 +132,25 @@ def _sweep_busy() -> bool:
             return True
         except (OSError, ValueError, IndexError):
             pass
-    port = settings.port()
-    serve_file = settings.STATE_DIR / "serve.json"
-    if serve_file.exists():
-        try:
-            key = json.loads(serve_file.read_text(encoding="utf-8")).get("key", "")
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status?k={key}", timeout=1.5) as resp:
-                st = json.load(resp).get("state")
-                if st in ("running", "signing_in"):
-                    return True
-        except Exception:
-            pass
-    return False
+    try:
+        return desk_request("status", timeout=1.5).get("state") in ("running", "signing_in")
+    except (OSError, ValueError):
+        return False
 
 
 def _trigger_desk_job(job: str, reason: str) -> bool:
-    """Start `refresh`, `prep`, or `login` on the local server (or via bin/DANDORI)."""
+    """Avoid a duplicate job if a running server accepted a request but the reply was lost."""
     if job in ("refresh", "prep") and _sweep_busy():
         return False
-    port = settings.port()
-    serve_file = settings.STATE_DIR / "serve.json"
-    if serve_file.exists():
-        try:
-            key = json.loads(serve_file.read_text(encoding="utf-8")).get("key", "")
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/{job}?k={key}",
-                data=b"{}",
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                if resp.status in (200, 202):
-                    send_notification(
-                        f"{settings.desk_name()}: Auto-{job.title()}",
-                        reason,
-                    )
-                    return True
-        except Exception:
-            pass
+    try:
+        desk_request(job, {}, timeout=4)
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass  # No server. The CLI can start it.
+    except (OSError, ValueError):
+        return False
+    else:
+        send_notification(f"{settings.desk_name()}: Auto-{job.title()}", reason)
+        return True
     if job in ("refresh", "prep"):
         logs = settings.LOGS_DIR
         logs.mkdir(parents=True, exist_ok=True)
@@ -200,48 +172,6 @@ def _hhmm_to_minutes(hhmm: str) -> int | None:
         return h * 60 + m
     except ValueError:
         return None
-
-
-def auto_heal_auth(now: datetime) -> list[str]:
-    """Automatically walk expired MCP or Cloudfarer logins before meetings."""
-    acted: list[str] = []
-    if now.weekday() >= 5:
-        return acted
-    now_mins = now.hour * 60 + now.minute
-    # Pre-meeting windows: 08:30-10:20 and 12:00-12:55
-    in_window = (8 * 60 + 30 <= now_mins <= 10 * 60 + 20) or (12 * 60 <= now_mins <= 12 * 60 + 55)
-    if not in_window:
-        return acted
-
-    today = now.date().isoformat()
-    slot = "am" if now.hour < 11 else "pm"
-
-    # 1. Check MCP grants (`asana`, `slack`)
-    mcp_check = doctor.check_mcp(deep=True)
-    if mcp_check["status"] != "ok" and "login needed" in mcp_check["detail"]:
-        key = f"auto-auth-mcp:{today}:{slot}"
-        if _mark_done(key):
-            _trigger_desk_job("login", f"Reconnecting expired MCP login ({mcp_check['detail']}).")
-            acted.append(key)
-
-    # 2. Check Cloudfarer token if database is configured
-    db_check = doctor.check_database()
-    if db_check["status"] != "ok" and "expired" in db_check["detail"].lower():
-        key = f"auto-auth-cf:{today}:{slot}"
-        kraken = shutil.which("kraken")
-        if kraken and _mark_done(key):
-            subprocess.Popen(
-                [kraken, "cloudfarer", "login"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            send_notification(
-                f"{settings.desk_name()}: Database Login",
-                "Started `kraken cloudfarer login` in your browser so replica queries work before your meeting.",
-            )
-            acted.append(key)
-
-    return acted
 
 
 def auto_prep_for_rooms(b: dict, now: datetime) -> list[str]:
@@ -292,30 +222,47 @@ def auto_prep_for_rooms(b: dict, now: datetime) -> list[str]:
     return acted
 
 
-def auto_fold_meeting_notes(b: dict, now: datetime) -> list[str]:
-    """Automatically sync calendar and run `refresh` when Gemini notes land after a meeting."""
-    acted: list[str] = []
-    if now.weekday() >= 5 or _sweep_busy():
-        return acted
+def change_snapshot(b: dict) -> tuple[dict, set]:
+    """Only count changes that affect work. No text or source links leave the desk."""
+    tickets = {}
+    for t in b.get("tickets") or []:
+        a = t.get("asana") or {}
+        items = [(i.get("id"), i.get("state"), i.get("waits_on"), i.get("urgency"),
+                  i.get("due_by"), i.get("drafts") or i.get("draft"), i.get("progress_note"))
+                 for i in t.get("items") or []]
+        tickets[t.get("id") or t.get("ref")] = (
+            a.get("status"), a.get("section"), a.get("assignee"), a.get("completed"),
+            t.get("events"), items)
+    notes = [b.get("meeting_note"), b.get("migration_note"), *(b.get("other_notes") or [])]
+    return tickets, {(n.get("date"), n.get("url") or n.get("title")) for n in notes
+                     if n and n.get("found", True) and (n.get("url") or n.get("title"))}
 
-    # If a work meeting ended recently without notes in calendar.json yet, fetch calendar first.
-    if calendar_sync.stale_for_sweep(now) or calendar_sync.due(now):
-        calendar_sync.fetch()
 
-    unread = calendar_sync.unread_notes(b)
-    st = calendar_sync.standup_notes(b)
-    if st and st.get("ready") and st.get("docs"):
-        unread = [st, *unread]
+_activity = io_util.CachedJson(settings.STATE_DIR / "sync-activity.json")
 
-    for ev in unread:
-        key = f"auto-fold:{ev.get('date')}:{ev.get('title', '')[:30]}"
-        if _mark_done(key):
-            title = ev.get("title") or "meeting"
-            if _trigger_desk_job("refresh", f"Folding Gemini notes from {title} ({ev.get('at', '')}) into the board."):
-                acted.append(key)
-            break
 
-    return acted
+def last_change() -> dict:
+    data = _activity.load({})
+    return data if isinstance(data, dict) else {}
+
+
+def record_changes(before: tuple[dict, set], after: dict) -> None:
+    tickets, notes = change_snapshot(after)
+    old, known = before
+    count = sum(old.get(k) != tickets.get(k) for k in old.keys() | tickets.keys())
+    added = len(notes - known)
+    parts = []
+    if added:
+        parts.append(f"Notes added from {added} meeting" + ("s" if added != 1 else ""))
+    if count:
+        parts.append(f"{count} ticket" + ("s" if count != 1 else "") + " updated")
+    if not parts:
+        return
+    change = {"at": settings.now().isoformat(timespec="seconds"), "text": " · ".join(parts)}
+    io_util.atomic_write_text(_activity.path, json.dumps(change) + "\n", mode=0o600)
+    _activity.invalidate()
+    if settings.sync_alerts():
+        send_notification(settings.desk_name(), change["text"], sound="")
 
 
 def sync_reminders(quiet: bool = False) -> bool:
@@ -359,9 +306,6 @@ def check_and_notify() -> list[str]:
     fired: list[str] = []
     now = settings.now()
 
-    # 1. Auto-heal expired logins before meetings.
-    fired.extend(auto_heal_auth(now))
-
     if not B.BOARD.exists():
         return fired
 
@@ -371,18 +315,6 @@ def check_and_notify() -> list[str]:
 
     # 2. Auto-prep before today's rooms.
     fired.extend(auto_prep_for_rooms(b, now))
-
-    # 2b. Guaranteed once-per-workday Full Refresh (even when the Mac was shut
-    # down at 08:15 and booted later in the morning).
-    if not fired and scout.daily_full_refresh_due(now) and not _sweep_busy():
-        slot_key = f"auto-daily-refresh:{today}:{now.hour}:{now.minute // 45}"
-        if _mark_done(slot_key):
-            scout.record_full_attempt()
-            if _trigger_desk_job("refresh", "Running today's daily full refresh."):
-                fired.append(slot_key)
-
-    # 3. Auto-fold Gemini notes after meetings end.
-    fired.extend(auto_fold_meeting_notes(b, now))
 
     # 4. 15-minute meeting bell for any work/client meeting starting soon.
     for ev in calendar_sync.events_on(today):

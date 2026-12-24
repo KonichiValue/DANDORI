@@ -32,7 +32,7 @@ def submit(folder, team, identifier):
     version = (app / "Contents/Resources/runtime/core/.bundle-version").read_text().strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Invalid application version")
-    props = dict(CFBundleIdentifier=identifier, CFBundleVersion=version, CFBundleShortVersionString=version)
+    props = dict(CFBundleIdentifier=identifier, CFBundleVersion=metadata["CFBundleVersion"], CFBundleShortVersionString=version)
     metadata.update(props)
     info.write_bytes(plistlib.dumps(metadata))
     run("codesign", "--force", "--options", "runtime", "--sign", "-", app)

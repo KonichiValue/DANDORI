@@ -411,7 +411,9 @@ def _silence_radar(board: dict, today: date) -> list[dict]:
                     {
                         "kind": "watch",
                         "ref": str(t.get("ref") or ""),
-                        "what": f"{age}d since Kraken's last comment on this ticket: post a short status update before day 7.",
+                        "what": f"Last team comment {age} days ago. "
+                                + ("Check whether a status update is due today." if age >= 7
+                                   else "Check whether an update is needed before day 7."),
                     }
                 )
     return out[:2]
@@ -522,7 +524,6 @@ def build_rows(board: dict) -> tuple[list[dict], dict]:
 
     # 1. External replies & moves since the last working day.
     ext_moves = _external_moves(board, today)
-    rows.extend(ext_moves)
 
     # 2. Today's upcoming speaking room (only while still ahead) + live desk actions.
     room_row, room_ready = _upcoming_room_row(board, today)
@@ -532,6 +533,9 @@ def build_rows(board: dict) -> tuple[list[dict], dict]:
     rows.extend(desk_rows)
     if room_row and room_ready:
         rows.append(room_row)
+
+    # Put the next action above related reading, even in a busy inbox.
+    rows.extend(ext_moves)
 
     # 3. Radar & watchpoints: approaching deadlines, silence traps, OOO notes, fresh news.
     radar = _milestone_and_prio_radar(board, today) + _silence_radar(board, today)

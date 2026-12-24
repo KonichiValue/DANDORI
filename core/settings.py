@@ -47,8 +47,8 @@ STATIC = CORE / "static"
 SETUP_DIR = CORE / "setup"
 SCRIPTS = CORE / "scripts"
 
-VERSION = "1.3.7"
-VERSION_NAME = "Shigure"
+VERSION = "1.4.1"
+VERSION_NAME = "Yukibana"
 
 _cache: dict = {"stamp": None, "data": {}}
 _prefs_cache: io_util.CachedJson | None = None
@@ -401,6 +401,10 @@ def _claude_settings() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def sync_alerts() -> bool:
+    return _prefs().get("desk-sync-alerts", "on") != "off"
+
+
 def auto_sweep_mins() -> int:
     """Minutes between background delta scouts on working days, or 0 when off.
 
@@ -599,7 +603,7 @@ def context() -> str:
         "of those, they win. The mechanics in the prompt do not change.",
         "",
         "```json",
-        json.dumps(cfg, ensure_ascii=False, indent=1),
+        json.dumps(cfg, ensure_ascii=False, separators=(",", ":")),
         "```",
         "",
     ]
