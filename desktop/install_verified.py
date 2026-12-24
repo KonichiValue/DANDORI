@@ -62,14 +62,18 @@ def command(*args, allow_empty=False):
 def bundle(app):
     require(not app.is_symlink() and app.is_dir(), "Expected the original DANDORI app.")
     info = plistlib.loads(runtime._regular(app / "Contents/Info.plist", 1024*1024))
-    require(isinstance(info, dict) and info.get("CFBundleExecutable") == "DANDORI")
+    require(isinstance(info, dict))
+    # The signed AppleScript launcher predates the compiled Mac launcher.
+    allowed = ("DANDORI", "applet") if info.get("CFBundleIdentifier") == CLASSIC else ("DANDORI",)
+    require(info.get("CFBundleExecutable") in allowed, "Unrecognized DANDORI executable.")
     return info
 
 
 def check_closed(app):
-    exe = app / "Contents/MacOS/DANDORI"
-    require(exe.is_file() and not exe.is_symlink())
-    require(not command("/usr/sbin/lsof", "-t", "-a", "-c", "DANDORI", str(exe), allow_empty=True),
+    exe = app / "Contents/MacOS" / bundle(app)["CFBundleExecutable"]
+    require(exe.is_file() and not exe.is_symlink() and exe.resolve() == app.resolve() / "Contents/MacOS" / exe.name)
+    # Look up the actual file. A process-name filter would miss a running applet.
+    require(not command("/usr/sbin/lsof", "-t", str(exe), allow_empty=True),
             "Close the DANDORI app window before upgrading. Leave the registered service running.")
 
 
@@ -81,8 +85,11 @@ def check_current(app, team, build):
         require(isinstance(previous, str) and previous.isdigit() and int(previous) < int(build),
                 "Installing the same or an older native build is not supported.")
     requirement = runtime._requirement(team) + f' and identifier "{info["CFBundleIdentifier"]}"'
-    runtime._check(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
-    runtime._check(["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(app)])
+    try:
+        runtime._check(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
+        runtime._check(["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(app)])
+    except subprocess.CalledProcessError as exc:
+        raise Stop("The installed app did not pass the signature and team checks. It was left in place.") from exc
     check_closed(app)
     return info
 
@@ -116,7 +123,8 @@ def require_idle(state, *, native=False, fresh=True):
         age = time.time() - checked
         interval = interval or 40
         require(state.get("sync_tone") == "ok" and state.get("calendar_late") is False
-                and -60 <= age < 60*(interval + 5))
+                and -60 <= age < 60*(interval + 5),
+                "The last sync or calendar check is stale. Check sync in the existing desk and retry.")
 
 
 @dataclass(frozen=True)

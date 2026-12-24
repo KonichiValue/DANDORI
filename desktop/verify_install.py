@@ -86,7 +86,8 @@ class Installation(unittest.TestCase):
             shutil.copytree(*args[-2:])
             return ""
         if args[0] == "/usr/sbin/lsof":
-            self.assertEqual(Path(args[-1]), self.target / "Contents/MacOS/DANDORI")
+            self.assertEqual(args[1:3], ("-t", str(self.target / "Contents/MacOS" /
+                                                    installer.bundle(self.target)["CFBundleExecutable"])))
             return ""
         self.fail("Real service operations are forbidden during this test")
 
@@ -99,6 +100,39 @@ class Installation(unittest.TestCase):
 
     def install(self):
         return installer.install(self.app, TEAM)
+
+    def change_launcher(self, app, name):
+        info = app / "Contents/Info.plist"
+        data = plistlib.loads(info.read_bytes())
+        data["CFBundleExecutable"] = name
+        info.write_bytes(plistlib.dumps(data))
+
+    def test_upgrade_signed_applescript_launcher(self):
+        self.change_launcher(self.target, "applet")
+        original = self.target / "Contents/MacOS/DANDORI"
+        original.rename(original.with_name("applet"))
+        with patch.object(installer.runtime, "_check") as verify:
+            backup = self.install()
+        self.assertIn(installer.CLASSIC, str(verify.call_args_list))
+        self.assertEqual((backup / "DANDORI.app/Contents/MacOS/applet").read_text(), "1.4.1")
+        self.assertEqual(installer.bundle(self.target)["CFBundleExecutable"], "DANDORI")
+
+    def test_open_applet_prevents_upgrade(self):
+        self.change_launcher(self.target, "applet")
+        original = self.target / "Contents/MacOS/DANDORI"
+        original.rename(original.with_name("applet"))
+        with patch.object(installer, "command", return_value="123") as lookup:
+            with self.assertRaisesRegex(installer.Stop, "Close the DANDORI"):
+                self.install()
+        lookup.assert_called_once_with("/usr/sbin/lsof", "-t", str(original.with_name("applet")), allow_empty=True)
+        self.stage.assert_not_called()
+
+    def test_only_classic_can_use_applet(self):
+        for app, name in ((self.app, "applet"), (self.target, "../applet")):
+            with self.subTest(name=name):
+                self.change_launcher(app, name)
+                with self.assertRaisesRegex(installer.Stop, "Unrecognized"):
+                    installer.bundle(app)
 
     def check_unchanged(self):
         self.assertEqual((self.target / "Contents/MacOS/DANDORI").read_text(), "1.4.1")
