@@ -7,7 +7,6 @@ lines for check.py and exits 1 on any failure.
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import shutil
@@ -15,7 +14,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 from pathlib import Path
 from unittest import mock
 
@@ -28,6 +26,7 @@ import serve  # noqa: E402
 import settings  # noqa: E402
 import setup  # noqa: E402
 import setup_page  # noqa: E402
+from local_http import with_local_server  # noqa: E402
 
 
 def check_gid_parsing() -> list[str]:
@@ -185,14 +184,13 @@ def check_launchd_safety() -> list[str]:
     return bad
 
 
-def check_setup_http_security() -> list[str]:
+@with_local_server
+def check_setup_http_security(desk) -> list[str]:
     bad: list[str] = []
-    server = serve.local_server(0)
-    port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = desk.port
 
     def call(method: str, path: str, headers: dict, body: bytes | None = None):
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = desk.connect()
         try:
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
@@ -200,37 +198,33 @@ def check_setup_http_security() -> list[str]:
         finally:
             conn.close()
 
-    try:
-        h = {"Host": f"127.0.0.1:{port}"}
-        st, hdrs, _ = call("GET", "/setup", h)
-        if st != 200:
-            bad.append(f"GET /setup returned {st}, expected 200")
-        hdrs_low = {k.lower(): v for k, v in hdrs.items()}
-        if hdrs_low.get("x-content-type-options") != "nosniff":
-            bad.append("GET /setup missing X-Content-Type-Options: nosniff")
-        if hdrs_low.get("x-frame-options") != "DENY":
-            bad.append("GET /setup missing X-Frame-Options: DENY")
+    h = {"Host": f"127.0.0.1:{port}"}
+    st, hdrs, _ = call("GET", "/setup", h)
+    if st != 200:
+        bad.append(f"GET /setup returned {st}, expected 200")
+    hdrs_low = {k.lower(): v for k, v in hdrs.items()}
+    if hdrs_low.get("x-content-type-options") != "nosniff":
+        bad.append("GET /setup missing X-Content-Type-Options: nosniff")
+    if hdrs_low.get("x-frame-options") != "DENY":
+        bad.append("GET /setup missing X-Frame-Options: DENY")
 
-        # Substring trick must not pass keyed()
-        st, _, _ = call("GET", f"/api/setup/state?other={serve.KEY}", h)
-        if st != 403:
-            bad.append(f"GET /api/setup/state accepted non-k param substring with HTTP {st}")
+    # Substring trick must not pass keyed()
+    st, _, _ = call("GET", f"/api/setup/state?other={serve.KEY}", h)
+    if st != 403:
+        bad.append(f"GET /api/setup/state accepted non-k param substring with HTTP {st}")
 
-        st, _, _ = call("GET", f"/api/setup/state?k={serve.KEY}", h)
-        if st != 200:
-            bad.append(f"GET /api/setup/state with valid key returned {st}, expected 200")
+    st, _, _ = call("GET", f"/api/setup/state?k={serve.KEY}", h)
+    if st != 200:
+        bad.append(f"GET /api/setup/state with valid key returned {st}, expected 200")
 
-        st, _, _ = call(
-            "POST",
-            f"/api/setup/save?k={serve.KEY}",
-            {**h, "Origin": "http://evil.example", "Content-Type": "application/json"},
-            b"{}",
-        )
-        if st != 403:
-            bad.append(f"POST /api/setup/save with foreign Origin returned {st}, expected 403")
-    finally:
-        server.shutdown()
-        server.server_close()
+    st, _, _ = call(
+        "POST",
+        f"/api/setup/save?k={serve.KEY}",
+        {**h, "Origin": "http://evil.example", "Content-Type": "application/json"},
+        b"{}",
+    )
+    if st != 403:
+        bad.append(f"POST /api/setup/save with foreign Origin returned {st}, expected 403")
     return bad
 
 
@@ -244,7 +238,12 @@ def check_shell_scripts() -> list[str]:
         "core/scripts/setup-mcp.sh",
         "core/scripts/run_post.sh",
         "packaging/package_mac.sh",
+        "packaging/launch_dandori.sh",
     )
+    try:
+        compile((ROOT / "packaging/release_mac.py").read_bytes(), "release_mac.py", "exec")
+    except (SyntaxError, OSError) as exc:
+        bad.append(f"Invalid macOS release helper: {exc}")
     if zsh:
         for rel in scripts:
             done = subprocess.run([zsh, "-n", str(ROOT / rel)], capture_output=True, text=True)

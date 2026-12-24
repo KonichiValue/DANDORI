@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import pty
@@ -76,8 +77,6 @@ cal_lock = threading.Lock()
 
 scout_state: dict = {"state": "idle", "said": "", "at": "", "finished_ts": 0.0}
 scout_lock = threading.Lock()
-scout_proc: list["subprocess.Popen[str] | None"] = [None]
-_bg_cancel: list[threading.Event | None] = [None]
 _queued_sweep: list[str] = [""]
 SCOUT_MIN_GAP_SECS = 75
 
@@ -208,12 +207,7 @@ def board_checked_at() -> str:
 
 
 def sync_status_info(seen: dict | None = None) -> tuple[str, str]:
-    """Return `(label, tone)` for the header sync pill, with honest staleness thresholds.
-
-    - `< 45m`: green (`ok`), `"Up to date · checked HH:MM"` / `"Up to date · refreshed HH:MM"`
-    - `45m .. 4h` (same day): amber (`warn`), `"Checked Xm ago · HH:MM"`
-    - `>= 4h` (or previous day `>= 60m`): amber (`warn`), `"Stale · checked ..."`
-    """
+    """Warn after one missed interval plus a short grace period for a running read."""
     b_raw = board_checked_at()
     seen_data = seen if seen is not None else scout.load_seen()
     s_raw = str(seen_data.get("verified_clean_at") or "")
@@ -221,6 +215,8 @@ def sync_status_info(seen: dict | None = None) -> tuple[str, str]:
     b_at = io_util.parse_iso(b_raw, default_tz=tz) if b_raw else None
     s_at = io_util.parse_iso(s_raw, default_tz=tz) if s_raw else None
 
+    if scout.pending_sync(b_raw, seen_data):
+        return "Changes pending", "warn"
     candidates = [dt for dt in (b_at, s_at) if dt is not None]
     if not candidates:
         return "Never checked", "warn"
@@ -232,7 +228,7 @@ def sync_status_info(seen: dict | None = None) -> tuple[str, str]:
 
     if age_mins >= 240 or (not same_day and age_mins >= 60):
         return f"Stale · checked {when}", "warn"
-    if age_mins >= 45:
+    if age_mins >= (settings.auto_sweep_mins() or 40) + 5:
         if same_day and age_mins < 90:
             return f"Checked {int(age_mins)}m ago · {when}", "warn"
         return f"Checked {when}", "warn"
@@ -380,6 +376,12 @@ def read_events(
             except ValueError:
                 noise.append(clean)
                 continue
+            if fh is not None and event.get("type") == "result" and event.get("usage"):
+                usage = event["usage"]
+                if isinstance(usage, dict):
+                    keys = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+                    fh.write("[usage] " + " ".join(f"{k}={usage.get(k, 0)}" for k in keys
+                                                   if isinstance(usage.get(k, 0), int)) + "\n")
             what, text = reader.event(event)
             if what == "session":
                 if session is not None and text:
@@ -597,90 +599,190 @@ def blockers() -> tuple[list[str], str]:
     return agent.blockers(agent.pick())
 
 
-def run_check() -> None:
-    """Every connection a sweep needs, tested the way a sweep would test it."""
-    started = datetime.now().strftime("%H:%M")
-    with health_lock:
-        health.update(state="running", at=started, rows=[], note="")
+# One cached snapshot for the header, Settings and automatic recovery. A passive
+# check must never start an approval flow or a model session.
+check_lock = threading.Lock()
+repair: dict = {"state": "idle", "target": "", "message": "", "url": ""}
+sync_wake = threading.Event()
+# Remember only a fingerprint of the last incomplete run. A changed finding,
+# a board edit, a restored grant or a manual check always gets another pass.
+blocked_delta = ""
 
+
+def blocked_fingerprint() -> str:
+    try:
+        data = json.loads(scout.DELTA.read_text(encoding="utf-8"))
+        board_stat = _board_path().stat()
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    retries = data.get("retry_reads") or []
+    if not retries or not all(r.get("tag") == "gmail_client" for r in retries):
+        return ""
+    for k in ("checked_at", "started_at"):
+        data.pop(k, None)
+    signature = (settings.now().date().isoformat(), board_stat.st_mtime_ns, data)
+    return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+
+
+
+def connection_targets() -> tuple[str, ...]:
+    return ("asana", "slack", "google", "notion")
+
+
+def unavailable() -> set[str]:
+    with health_lock:
+        return {r["target"] for r in health["rows"] if r.get("target") and r["ok"] is not True}
+
+
+def request_check(deep: bool = False) -> None:
+    """Coalesce clicks from multiple tabs. Keep the previous results visible."""
+    with health_lock:
+        if health["state"] == "running" or login_lock.locked():
+            return
+        if not deep and time.monotonic() - health.get("finished", -120) < 60:
+            return
+        health["state"] = "running"
+    threading.Thread(target=lambda: run_check(deep), daemon=True).start()
+
+
+def run_check(deep: bool = True) -> None:
+    with check_lock:
+        before = unavailable()
+        with health_lock:
+            health["state"] = "running"
+        try:
+            rows = connection_rows(deep)
+        except Exception:  # A diagnostic failure must not overwrite a sweep's state.
+            with health_lock:
+                health.update(state="failed", note="Could not check connections. Try again.")
+            return
+        failed = [r for r in rows if r["ok"] is not True]
+        note = "All checks passed."
+        if failed:
+            note = "Check " + ", ".join(r["name"] for r in failed) + "."
+        with health_lock:
+            health.update(state="done", at=settings.now().strftime("%H:%M"), rows=rows,
+                          note=note, finished=time.monotonic())
+        down = unavailable()
+        if down.intersection(agent.NEEDED_MCPS) or "account" in down:
+            agent.forget_readiness()
+        recovered = before.intersection(r["target"] for r in rows if r["ok"] is True)
+        if recovered.intersection({"account", *connection_targets()}):
+            sync_wake.set()
+        with health_lock:
+            if repair["state"] == "failed" and repair["target"] in recovered:
+                repair.update(state="idle", target="", message="", url="")
+        if recovered.intersection({"account", *agent.NEEDED_MCPS}) and not down.intersection(
+                {"account", *agent.NEEDED_MCPS}):
+            with job_lock:
+                if job["state"] == "needs_login":
+                    job.update(state="idle", message="", url="")
+
+
+def connection_rows(deep: bool) -> list[dict]:
     rows: list[dict] = []
 
-    def add(name: str, ok: bool | None, said: str, fix: str = "") -> None:
-        rows.append({"name": name, "ok": ok, "said": said, "fix": fix})
-        with health_lock:
-            health["rows"] = list(rows)
+    def add(name, ok, said, target="", action=""):
+        rows.append(dict(name=name, ok=ok, said=said, target=target, action=action))
 
     kind = agent.pick()
     if kind is None:
-        message = agent.blockers(None)[1]
-        add("Agent", False, message, "Install Claude Code or remove DANDORI_AGENT.")
-        with health_lock:
-            health.update(state="done", note="Nothing can run.")
-        return
+        add("Agent", False, agent.blockers(None)[1])
+        return rows
     add("Agent", True, f"{kind.name} is installed.")
-
-    cred = bool(kind.signed_in())
-    add(
-        "Model credential",
-        cred,
-        "Reachable." if cred else "1Password did not return a key.",
-        "" if cred else "Unlock the 1Password app, then press Sign in.",
-    )
-
-    try:
-        states = kind.mcp_states()
-    except (OSError, subprocess.SubprocessError) as exc:
-        states = {}
-        add("MCP servers", None, f"Could not ask: {exc}")
-    for name in ("asana", "slack", "google", "notion") + ((agent.DB,) if agent.DB else ()):
-        if name not in states:
-            add(name, None, "Not configured.", "Press Sign in to add and connect it.")
-            continue
-        state = states[name]
-        add(
-            name,
-            state == "connected",
-            {"connected": "Connected.", "needs-auth": "Needs authorising."}.get(
-                state, state.title() + "."
-            ),
-            "" if state == "connected" else "Press Sign in in the header.",
-        )
+    cred = bool(kind.signed_in() if deep else kind.credential_quiet())
+    add("Model credential", cred, "Available." if cred else "Unlock 1Password to continue.",
+        "account", "" if cred else "Sign in")
+    states = None
+    if cred:
+        try:
+            states = kind.mcp_states()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for name in connection_targets() + ((agent.DB,) if agent.DB else ()):
+        state = states.get(name, "missing") if states is not None else "unknown"
+        ok = state == "connected"
+        action = ""
+        if not ok and cred and state != "unknown":
+            if name in connection_targets() or state == "missing":
+                action = "Connect" if state == "missing" else "Reconnect"
+        said = {"connected": "Connected.", "needs-auth": "Approval required.",
+                "missing": "Not configured.", "unknown": "Could not verify.",
+                "failed": "Connection failed."}.get(state, "Unavailable.")
+        add(name.title() if name in connection_targets() else name,
+            None if state == "unknown" else ok, said, name, action)
 
     if settings.database_mcp():
         dbc = refresh_db_state()
-        add(
-            "Database session",
-            dbc["state"] == "ok",
-            dbc["said"],
-            "" if dbc["state"] == "ok" else "Press Log in to database below.",
-        )
+        add("Database session", dbc["state"] == "ok", dbc["said"], "database",
+            "" if dbc["state"] == "ok" else "Log in")
+    if deep and cred:
+        agent.forget_readiness()
+        ready, why = agent.tools_ready(kind)
+        add("Tools in a real run", ready, "Asana and Slack are available." if ready else why)
+    return rows
 
-    if not cred:
+
+def connect_target(target: str) -> None:
+    """Repair just the selected connection, independently of board progress."""
+    def report(state: str, message: str, url: str = "") -> None:
         with health_lock:
-            health.update(state="done", note="No credential, so the tool check was skipped.")
-        return
-    agent.forget_readiness()
-    ready, why = agent.tools_ready(kind)
-    add(
-        "Tools in a real run",
-        ready,
-        "Asana and Slack arrive with their tools." if ready else why,
-        "" if ready else "Press Sign in in the header, then test again.",
-    )
-    bad = [r for r in rows if r["ok"] is False]
-    with health_lock:
-        health.update(
-            state="done",
-            note="Everything a sweep needs is there."
-            if not bad
-            else f"{len(bad)} thing{'s' if len(bad) != 1 else ''} to fix before a sweep.",
-        )
+            repair.update(state=state, target=target, message=message, url=url)
+
+    with login_lock:
+        try:
+            kind = agent.pick()
+            if kind is None:
+                report("failed", "Claude Code is unavailable.")
+                return
+            if target == "account":
+                report("signing_in", "Unlock 1Password and approve access.")
+                if not kind.wait_for_credential(fresh=True, say=lambda m: report("signing_in", m)):
+                    report("failed", "Unlock 1Password and try again.")
+                    return
+            else:
+                if not kind.credential_quiet():
+                    report("failed", "Sign in to the model first.")
+                    return
+                state = kind.mcp_states().get(target)
+                if state is None:
+                    _ensure_mcp_servers_added(kind, [target])
+                    state = kind.mcp_states().get(target)
+                if state != "connected":
+                    if state is None or target not in connection_targets():
+                        report("failed", "Could not connect. Check the setup for this service.")
+                        return
+                    if not connect_one(kind, kind.login_args(target), target.title(),
+                                       lambda: kind.mcp_states().get(target) == "connected",
+                                       report=report):
+                        report("failed", f"{target.title()} was not connected. Try again.")
+                        return
+            agent.forget_readiness()
+            report("signing_in", "Verifying the connection…")
+            run_check(deep=False)
+            with health_lock:
+                verified = health["state"] == "done" and any(
+                    r.get("target") == target and r["ok"] is True for r in health["rows"])
+            if verified:
+                report("done", "Connected.")
+                sync_wake.set()
+            else:
+                report("failed", "Could not verify the connection. Try again.")
+        except Exception:
+            report("failed", "Connection interrupted. Check your network and try again.")
+        finally:
+            if repair["state"] == "failed":
+                run_check(deep=False)
 
 
-def read_calendar() -> None:
+def read_calendar(force: bool = False) -> None:
     """One calendar read, its outcome kept where /api/status can report it."""
     with cal_lock:
         if cal["state"] == "running":
+            return
+        if not force and time.time() < cal.get("retry_after", 0):
             return
         cal.update(state="running", said="Reading the calendar")
     try:
@@ -689,66 +791,43 @@ def read_calendar() -> None:
         got = {"error": str(exc)}
     with cal_lock:
         if got.get("error"):
-            cal.update(state="failed", said=str(got["error"])[:200])
+            failures = min(5, cal.get("failures", 0) + 1)
+            cal.update(state="failed", said=str(got["error"])[:200], failures=failures,
+                       retry_after=time.time() + min(900, 60 * 2**failures))
+            request_check()
         else:
-            cal.update(state="done", said=f"{got['events']} meetings")
+            cal.update(state="done", said=f"{got['events']} meetings", failures=0, retry_after=0)
 
 
-def _set_scout_proc(proc: "subprocess.Popen[str] | None") -> None:
-    with scout_lock:
-        scout_proc[0] = proc
+def request_sweep(kind: str) -> tuple[int, dict]:
+    """Reserve one writer, or let a running read finish and hand it the result.
 
-
-def preempt_scout() -> None:
-    """Stop any in-flight background scout immediately so a manual Refresh or
-    Write prep button starts at once without waiting or returning 409."""
-    with scout_lock:
-        proc = scout_proc[0]
-        scout_proc[0] = None
+    Always take scout_lock before job_lock. A simultaneous button press and
+    scheduled check must agree which owns the handoff before either starts.
+    """
+    with scout_lock, job_lock:
         if scout_state["state"] == "running":
-            scout_state.update(state="idle", said="")
-    if proc is not None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    scout.LOCK.unlink(missing_ok=True)
-
-
-def preempt_background_sweep() -> None:
-    """Stop both Stage 1 scout and any Stage 2 background sweep (`delta` or
-    automatic daily refresh) so a manual Refresh or Update prep press starts
-    immediately instead of failing with HTTP 409."""
-    preempt_scout()
-    ev: threading.Event | None = None
-    with job_lock:
-        if job["state"] == "running" and job.get("kind") == "sweep" and job.get("background"):
-            ev = _bg_cancel[0]
-            if ev is not None:
-                ev.set()
-    if ev is None:
-        return
-    with cancel_lock:
-        proc = procs.get("sweep")
-    if proc is not None:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    deadline = time.monotonic() + 6.0
-    while time.monotonic() < deadline:
-        with job_lock:
-            still_bg = job["state"] == "running" and bool(job.get("background"))
-        if not still_bg and not lock_held():
-            break
-        with cancel_lock:
-            proc = procs.get("sweep")
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        time.sleep(0.05)
+            if scout_state.get("queued", kind) != kind:
+                return 409, dict(job)
+            scout_state["queued"] = kind
+            job.update(state="running", kind="sweep", job=kind, queued=kind, background=False,
+                       message="Finishing the current source check", url="")
+            return 202, {"state": "running", "queued": kind}
+        if job["state"] == "running" and job.get("kind") == "sweep":
+            can_queue = job.get("background") or (kind == "prep" and job.get("job") == "refresh")
+            if can_queue and _queued_sweep[0] in ("", kind):
+                _queued_sweep[0] = kind
+                job["queued"] = kind
+                return 202, {"state": "running", "queued": kind}
+            return 409, dict(job)
+        if job["state"] == "signing_in" or login_lock.locked():
+            return 409, {"state": "signing_in", "message": "Finish signing in first."}
+        if lock_held():
+            return 409, {"state": "running", "message": "a refresh or prep is already running"}
+        job.update(state="running", kind="sweep", job=kind, message="Starting",
+                   background=False, url="")
+    threading.Thread(target=guarded(lambda: run_agent(kind), kind), daemon=True).start()
+    return 202, {"state": "running"}
 
 
 def _credential_ready_quiet(
@@ -779,79 +858,108 @@ def _credential_ready_quiet(
 
 
 def run_scout(force: bool = False, interactive: bool = False) -> None:
-    """Run Stage 1 Haiku scout and launch Stage 2 delta refresh only if something moved,
-    or promote directly to a Full Refresh when today's daily full sweep has not run yet."""
-    if not _board_path().exists():
+    """Keep the reservation until the probe has fully exited and its writer is chosen."""
+    if not _board_path().exists() or login_lock.locked() or lock_held():
         return
-    with job_lock:
-        if job["state"] in ("running", "signing_in"):
+    with scout_lock, job_lock:
+        if job["state"] in ("running", "signing_in") or scout_state["state"] == "running":
             return
-    if lock_held() or signing_in():
-        return
-    kind = agent.pick()
-    if not _credential_ready_quiet(kind, allow_fetch=interactive, force=force):
-        return
-    if scout.daily_full_refresh_due():
-        scout.record_full_attempt()
-        set_job("running", "Running daily full refresh…", background=True)
-        threading.Thread(
-            target=guarded(lambda: run_agent("refresh", background=True), "daily full refresh"),
-            daemon=True,
-        ).start()
-        return
-    with scout_lock:
-        if scout_state["state"] == "running":
+        if not force and time.time() < float(scout_state.get("retry_after") or 0):
             return
         if not force and time.time() - float(scout_state.get("finished_ts") or 0) < SCOUT_MIN_GAP_SECS:
             return
-        scout_state.update(
-            state="running",
-            said="Checking tickets, Slack and meeting notes…",
-            at=datetime.now().strftime("%H:%M"),
-        )
+        scout_state.update(state="running", said="Checking for changes", at=settings.now().strftime("%H:%M"))
     started = time.monotonic()
     try:
-        got = scout.check(on_proc=_set_scout_proc)
-    except Exception as exc:  # noqa: BLE001
+        got = _check_for_changes(force, interactive)
+    except Exception as exc:
         got = {"error": str(exc)}
 
-    now_hm = datetime.now().strftime("%H:%M")
     with scout_lock:
-        if scout_state["state"] == "idle":
+        queued = scout_state.pop("queued", "")
+        next_job = _finish_scout(got, force, started, queued)
+        if not next_job:
             return
-        if got.get("error"):
-            scout._log_run("failed: " + str(got["error"]).partition("\n")[0][:160],
-                           time.monotonic() - started, {})
-            scout_state.update(
-                state="failed",
-                said=str(got["error"])[:160],
-                at=now_hm,
-                finished_ts=time.time(),
-            )
-            return
-        if not got.get("changed"):
-            scout_state.update(
-                state="done", said="Up to date", at=now_hm, finished_ts=time.time()
-            )
-            with job_lock:
-                if job["state"] == "idle" or (
-                    job["state"] in ("done", "failed") and job.get("job") == "delta"
-                ):
-                    job.update(state="idle", message=last_refreshed() or job["message"], url="")
-            return
-        summary = str(got.get("summary") or "changes found")
-        scout_state.update(state="delta", said=summary, at=now_hm, finished_ts=time.time())
+        with job_lock:
+            job.pop("queued", None)
+            job.update(state="running", kind="sweep", job=next_job, background=not queued, url="",
+                       message="Starting" if queued else scout_state["said"])
+    # Launch outside the locks. Only an explicit request can take over Stage 2.
+    def start() -> None:
+        if queued:
+            run_agent(queued, handoff=got.get("handoff"))
+        else:
+            run_agent(next_job, background=True)
+    threading.Thread(target=guarded(start, next_job), daemon=True).start()
 
+
+def can_reconcile() -> bool:
+    down = unavailable()
+    return not down.intersection(agent.NEEDED_MCPS) and not (
+        "google" in down and "google" in scout.targets.configured_mcps())
+
+
+def _check_for_changes(force: bool, interactive: bool) -> dict:
+    kind = agent.pick()
+    if not _credential_ready_quiet(kind, allow_fetch=interactive, force=force and interactive):
+        set_job("needs_login", "Sign in to resume automatic updates.")
+        request_check()
+        return {}
+    if not interactive and unavailable().intersection(agent.NEEDED_MCPS):
+        request_check()
+        return {}
+    if scout.daily_full_refresh_due() and can_reconcile():
+        return {"full": True}
+    if "google" not in unavailable() and (calendar_sync.due() or calendar_sync.stale_for_sweep()):
+        read_calendar(force=interactive)
+    inputs = scout._inputs()
+    got = scout.check(check_calendar=False)
+    if got.get("changed") and scout.DELTA.exists():
+        got["handoff"] = (inputs, scout.DELTA.stat().st_mtime_ns, got.get("summary") or "changes")
+    return got
+
+
+def _finish_scout(got: dict, force: bool, started: float, queued: str) -> str:
+    """Complete the transition under scout_lock, including any queued foreground run."""
+    now = time.time()
+    scout_state.update(at=settings.now().strftime("%H:%M"), finished_ts=now)
+    if got.get("error"):
+        request_check()
+        scout._log_run("failed: " + str(got["error"]).partition("\n")[0][:160],
+                       time.monotonic() - started, {})
+        failures = min(5, scout_state.get("failures", 0) + 1)
+        scout_state.update(state="failed", said=str(got["error"])[:160], failures=failures,
+                           retry_after=now + min(900, 60 * 2**failures))
+        return queued
+    scout_state.update(state="idle", failures=0, retry_after=0)
+    if queued or not got:
+        return queued
     with job_lock:
-        if job["state"] == "running" and job.get("kind") == "sweep":
-            return
-    if lock_held() or signing_in():
-        return
-    set_job("running", f"Updating what moved ({summary})", background=True)
-    threading.Thread(
-        target=guarded(lambda: run_agent("delta", background=True), "delta refresh"),
-        daemon=True,
-    ).start()
+        if job["state"] in ("running", "signing_in") and job.get("kind") == "sweep":
+            return ""
+    if lock_held() or login_lock.locked():
+        return ""
+    if got.get("full"):
+        scout.record_full_attempt()
+        scout_state.update(said="Reconciling the board")
+        return "refresh"
+    unavailable_now = unavailable()
+    if ((got.get("retry_only") and set(got["retry_only"]) <= unavailable_now)
+            or (not force and blocked_delta and "google" in unavailable_now
+                and blocked_delta == blocked_fingerprint())):
+        scout_state.update(state="waiting", said="Reconnect in Settings")
+        return ""
+    if not got.get("changed"):
+        scout_state.update(state="done", said="Up to date")
+        with job_lock:
+            if job["state"] == "idle" or (
+                job["state"] in ("done", "failed") and job.get("job") == "delta"
+            ):
+                job.update(state="idle", message=last_refreshed() or job.get("message", ""), url="")
+        return ""
+    summary = str(got.get("summary") or "changes found")
+    scout_state.update(state="delta", said=f"Updating what moved ({summary})")
+    return "delta"
 
 
 def refresh_db_state() -> dict:
@@ -874,6 +982,11 @@ def refresh_db_state() -> dict:
             at=now_hm,
         )
         return dict(db_state)
+
+
+def reconnect_database() -> None:
+    start_db_login()
+    run_check(deep=False)
 
 
 def start_db_login() -> None:
@@ -957,8 +1070,9 @@ def start_db_login() -> None:
             proc.kill()
 
 
-def connect_one(kind: agent.Kind, args: list[str], label: str, done) -> bool:
+def connect_one(kind: agent.Kind, args: list[str], label: str, done, report=None) -> bool:
     """Run one auth command on a PTY, show the link it prints, wait for it to land."""
+    report = report or login_say
     master, slave = pty.openpty()
     try:
         proc = subprocess.Popen(
@@ -972,12 +1086,12 @@ def connect_one(kind: agent.Kind, args: list[str], label: str, done) -> bool:
         )
     except OSError as exc:
         os.close(master)
-        login_say("needs_login", f"could not start {label}: {exc}")
+        report("needs_login", f"could not start {label}: {exc}")
         return False
     finally:
         os.close(slave)
 
-    login_say("signing_in", f"Starting {label}")
+    report("signing_in", f"Starting {label}")
     said: list[str] = []
 
     def read() -> None:
@@ -1005,14 +1119,14 @@ def connect_one(kind: agent.Kind, args: list[str], label: str, done) -> bool:
             if done():
                 return True
             last = [ln.strip() for ln in ANSI.sub("", "".join(said)).splitlines() if ln.strip()]
-            login_say(
+            report(
                 "needs_login",
                 f"{label} stopped: {(last[-1] if last else 'no output')[:200]}. "
                 "Check Zscaler is connected, then press Sign in again.",
             )
             return False
 
-        login_say(
+        report(
             "signing_in",
             f"Approve {label} in your browser, then come back here."
             if url
@@ -1070,6 +1184,9 @@ def start_login(fresh_key: bool = False) -> None:
         return
     try:
         _walk_logins(fresh_key)
+        run_check(deep=False)
+        if not lock_held() and not unavailable().intersection({"account", *agent.NEEDED_MCPS}):
+            sync_wake.set()
     finally:
         login_lock.release()
 
@@ -1161,12 +1278,14 @@ def _walk_logins(fresh_key: bool = False) -> None:
     for name, state in states.items():
         if state != "needs-auth" or name not in wanted:
             continue
-        connect_one(
+        if not connect_one(
             kind,
             kind.login_args(name),
             f"the {name.title()} connection",
             lambda n=name: kind.mcp_states().get(n) == "connected",
-        )
+        ):
+            login_say("needs_login", f"{name.title()} still needs approval. Try again in Settings.")
+            return
     agent.forget_readiness()
     login_say("signing_in", "Checking that a run would have Asana and Slack")
     left, message = blockers()
@@ -1376,18 +1495,18 @@ def prep_plan(say: Callable[[str], None]) -> str:
     ]
     age = min(ages) if ages else None
     waiting = notes_waiting(b)
-    if age is not None and age <= PREP_FRESH_MINS and not waiting:
+    if (age is not None and age <= PREP_FRESH_MINS and not waiting
+            and not scout.pending_sync(str(b.get("checked_at") or ""), seen)
+            and not scout.posted_since_sweep(b)):
         return PREP_CURRENT_TAIL.format(
             why=f"The board was last swept or verified clean {int(age)} minutes ago."
         )
     since = str(b.get("checked_at") or "")[11:16] or "the last sweep"
     say(f"Checking what moved since {since}")
     try:
-        got = scout.check(on_proc=_set_scout_proc)
+        got = scout.check(check_calendar=False)
     except Exception as exc:  # noqa: BLE001
         got = {"error": str(exc)}
-    finally:
-        _set_scout_proc(None)
     if got.get("error"):
         return ""
     if not got.get("changed"):
@@ -1407,11 +1526,9 @@ def refresh_plan(say: Callable[[str], None]) -> str:
     since = str(b.get("checked_at") or "")[11:16] or "the last sweep"
     say(f"Scouting Asana and Slack since {since}")
     try:
-        got = scout.check(on_proc=_set_scout_proc, always_write_delta=True)
+        got = scout.check(always_write_delta=True, check_calendar=False)
     except Exception as exc:  # noqa: BLE001
         got = {"error": str(exc)}
-    finally:
-        _set_scout_proc(None)
     if got.get("error"):
         return ""
     summary = (
@@ -1429,17 +1546,30 @@ def agent_model(kind: str) -> str:
     return agent.model_for(kind)
 
 
-def run_agent(kind: str, background: bool = False) -> None:
-    """One agent pass over a prompt, then the page reloads itself.
+def _handoff_prompt(kind: str, handoff: tuple | None) -> str:
+    """Reuse an in-flight scout's complete findings, including any explicit RETRY reads."""
+    if not handoff:
+        return ""
+    inputs, mtime, summary = handoff
+    try:
+        if inputs != scout._inputs() or scout.DELTA.stat().st_mtime_ns != mtime:
+            return ""
+    except OSError:
+        return ""
+    tail = PREP_DELTA_TAIL if kind == "prep" else REFRESH_SCOUTED_TAIL
+    return tail.format(summary=summary, delta_rel=settings.client_rel(scout.DELTA))
+
+
+def run_agent(kind: str, background: bool = False, handoff: tuple | None = None) -> None:
+    """One agent pass over a prompt, then the page reconciles its changed sections.
 
     Acquires the `fcntl.flock` sweep lock BEFORE pre-flight (stale tmp cleanup,
     credential wait, OAuth login, calendar sync, scout) so two concurrent sweeps
     cannot race during pre-flight.
     """
+    global blocked_delta
     prompt_name, running_note = JOBS[kind]
-    cancel_ev = threading.Event() if background else None
     with job_lock:
-        _bg_cancel[0] = cancel_ev
         job["background"] = background
         job["job"] = kind
 
@@ -1451,23 +1581,20 @@ def run_agent(kind: str, background: bool = False) -> None:
     if runner is None:
         set_job("failed", agent.blockers(None)[1])
         return
-    if cancel_ev is not None and cancel_ev.is_set():
-        set_job("idle", last_refreshed())
-        return
 
     nxt = ""
     try:
         with acquire_sweep_lock(kind):
+            checked_before = board_checked_at()
+            before = notify.change_snapshot(board.load(_board_path(), track_base=False)) if _board_path().exists() else None
             # Clean unapplied patch files from any dead run only after acquiring the lock.
             for tmp_dir in (settings.TMP_DIR, ROOT / "tmp"):
-                for stale in tmp_dir.glob("*.json"):
-                    if (kind == "delta" and stale.name == "delta.json") or stale.name.startswith("ai-"):
-                        continue
-                    stale.unlink(missing_ok=True)
+                (tmp_dir / "patch.json").unlink(missing_ok=True)
 
-            runner.wait_for_credential(say=lambda m: set_job("signing_in", m))
+            if not background:
+                runner.wait_for_credential(say=lambda m: set_job("signing_in", m))
             left, message = blockers()
-            if left and set(left) <= set(agent.NEEDED_MCPS) | {"tools"}:
+            if left and not background and set(left) <= set(agent.NEEDED_MCPS) | {"tools"}:
                 set_job("signing_in", "Reconnecting before the run")
                 start_login()
                 left, message = blockers()
@@ -1475,7 +1602,7 @@ def run_agent(kind: str, background: bool = False) -> None:
                 set_job("needs_login", message + login_hint(left))
                 return
 
-            if calendar_sync.stale_for_sweep():
+            if "google" not in unavailable() and (calendar_sync.due() or calendar_sync.stale_for_sweep()):
                 set_job("running", "Reading the calendar for new meeting notes")
                 read_calendar()
                 for _ in range(120):
@@ -1487,18 +1614,11 @@ def run_agent(kind: str, background: bool = False) -> None:
             set_job("running", running_note, background=background)
             with job_lock:
                 job["job"] = kind
-            if cancel_ev is not None and cancel_ev.is_set():
-                set_job("idle", last_refreshed())
-                return
 
-            prep_tail = ""
-            if kind == "prep":
-                prep_tail = prep_plan(lambda m: set_job("running", m, background=background))
-                set_job("running", running_note, background=background)
-                with job_lock:
-                    job["job"] = kind
-            elif kind == "refresh":
-                prep_tail = refresh_plan(lambda m: set_job("running", m, background=background))
+            prep_tail = _handoff_prompt(kind, handoff)
+            if kind in ("prep", "refresh") and not prep_tail:
+                plan = prep_plan if kind == "prep" else refresh_plan
+                prep_tail = plan(lambda m: set_job("running", m, background=background))
                 set_job("running", running_note, background=background)
                 with job_lock:
                     job["job"] = kind
@@ -1515,8 +1635,6 @@ def run_agent(kind: str, background: bool = False) -> None:
             carry_on = ""
             lock_path = _lock_path()
             for attempt in range(1, 4 + MID_STREAM_RESUMES + KEY_REFETCHES):
-                if cancel_ev is not None and cancel_ev.is_set():
-                    return
                 with log.open("a", encoding="utf-8") as fh:
                     fh.write(
                         f"\n=== {datetime.now():%H:%M:%S} {kind} on "
@@ -1540,16 +1658,11 @@ def run_agent(kind: str, background: bool = False) -> None:
                             )
                         full_prompt += prep_tail
                         ran = run_stream(cmd, full_prompt, timeout, fh, kind=runner)
-                    preempted_tag = (
-                        ", preempted" if (cancel_ev is not None and cancel_ev.is_set()) else ""
-                    )
                     fh.write(
                         f"\n{ran.text}\n"
                         f"=== {kind} ended after {ran.took}s, {ran.calls} tool calls, "
-                        f"exit {ran.code}{', stalled' if ran.stalled else ''}{preempted_tag} ===\n"
+                        f"exit {ran.code}{', stalled' if ran.stalled else ''} ===\n"
                     )
-                if cancel_ev is not None and cancel_ev.is_set():
-                    return
                 if key_refused(ran):
                     fresh_start = not ran.calls and not carry_on
                     if refetches and (fresh_start or ran.session):
@@ -1623,6 +1736,11 @@ def run_agent(kind: str, background: bool = False) -> None:
                         )
                     return
                 if ran.code == 0 and AUTH_STOP.search(ran.text) and len(ran.text) < 400:
+                    if background:
+                        agent.forget_readiness()
+                        request_check()
+                        set_job("needs_login", "Check connections in Settings to resume syncing.")
+                        return
                     set_job("signing_in", "A connection dropped mid-run. Reconnecting")
                     start_login()
                     if not blockers()[0]:
@@ -1645,9 +1763,13 @@ def run_agent(kind: str, background: bool = False) -> None:
                         return
                     # apply.py removes the scout handoff only after a swept
                     # patch has been saved. A partial run must not say Updated.
-                    if kind in ("refresh", "delta") and scout.DELTA.exists():
+                    if (scout.DELTA.exists() or
+                            (kind in ("delta", "refresh") and board_checked_at() == checked_before)):
+                        blocked_delta = blocked_fingerprint()
+                        request_check()
                         set_job("failed", "Incomplete source checks. The next check will retry them.")
                         return
+                    blocked_delta = ""
                     if kind == "refresh":
                         scout.record_full_refresh()
                     if settings.auto_asana_status():
@@ -1661,6 +1783,11 @@ def run_agent(kind: str, background: bool = False) -> None:
                         import tick
 
                         tick.rebuild()
+                    if before is not None:
+                        try:
+                            notify.record_changes(before, board.load(_board_path(), track_base=False))
+                        except Exception:
+                            traceback.print_exc()  # Notification failures never invalidate a sweep.
                     notify.sync_reminders_bg()
                     done_msg = {
                         "refresh": "Refreshed",
@@ -1697,19 +1824,16 @@ def run_agent(kind: str, background: bool = False) -> None:
     finally:
         clear_live("sweep")
         with job_lock:
-            if _bg_cancel[0] is cancel_ev:
-                _bg_cancel[0] = None
-            if cancel_ev is not None and cancel_ev.is_set():
-                if job.get("background"):
-                    job.update(state="idle", message=last_refreshed(), background=False)
-                    job.pop("queued", None)
-            elif job.get("state") != "needs_login" and _queued_sweep[0]:
-                nxt = _queued_sweep[0]
+            if _queued_sweep[0]:
+                if job.get("state") != "needs_login":
+                    nxt = _queued_sweep[0]
                 _queued_sweep[0] = ""
                 job.pop("queued", None)
-    if nxt:
-        set_job("running", "Starting", background=False)
-        run_agent(nxt, background=False)
+        # Every exit above returns through finally. Dispatch here, after the
+        # file lock is released, or the queued job silently disappears.
+        if nxt:
+            set_job("running", "Starting", background=False)
+            run_agent(nxt, background=False)
 
 
 AUTH_STOP = re.compile(

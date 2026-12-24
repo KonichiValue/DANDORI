@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import audit
 import board as B
 import people
 import render_standup
@@ -351,7 +352,7 @@ def draft_inner(d: dict, sent: bool = False, draft_num: int = 1, job_id: str = "
         tpl="Open in {app}",
         draft_num=draft_num,
         cls="dr-ai",
-        title="Open this exact draft and ticket in {ide}, Claude Code, or Claude Desktop (Option-click copies context)",
+        title="Use this draft and ticket in the selected workspace. Option-click to copy context.",
     )
     return f"""
           <div class="draft-head">
@@ -705,6 +706,7 @@ def item_html(
     standup_href: str = "",
     ticket_ref: str = "",
     index: dict[str, dict] | None = None,
+    ticket: dict | None = None,
 ) -> str:
     """One job, as the row the spine hangs it on.
 
@@ -713,7 +715,7 @@ def item_html(
     ask box are the ones that were already here: only who calls it changed.
     """
     return render_items(
-        [r], raise_label, sess, standup_href, ticket_ref, index, bare=True
+        [r], raise_label, sess, standup_href, ticket_ref, index, bare=True, ticket=ticket
     )
 
 
@@ -725,6 +727,7 @@ def render_items(
     ticket_ref: str = "",
     index: dict[str, dict] | None = None,
     bare: bool = False,
+    ticket: dict | None = None,
 ) -> str:
     if not rows:
         return section(
@@ -736,6 +739,9 @@ def render_items(
     index = index if index is not None else {str(r.get("id")): r for r in rows}
     out = []
     for r in sorted(rows, key=lambda x: item_order(x, index)):
+        newer = audit.prepared_outdated(ticket or {}, r) if hasattr(audit, "prepared_outdated") else None
+        warning = (f'<p class="prepared-warning"><b>Newer activity on {newer}</b> '
+                   'Check the timeline before using these findings or drafts.</p>' if newer else "")
         steps = steps_list(r)
         mins = r.get("est_minutes")
         committed = r.get("committed_to")
@@ -821,6 +827,7 @@ def render_items(
             {status_block}
             {stands_block(r, done)}
             {steps_block(r, steps, active)}
+            {warning}
             {render_drafts(r, st)}
             {prepared_block(r.get("prepared") or {}, standup_href)}
             {f'<p class="act-done"><b>Finished when</b>{code(r.get("done_when"))}</p>' if r.get("done_when") and not done else ""}
@@ -836,7 +843,7 @@ def render_items(
                   tpl=(f'Work on Job {r.get("id")} in {{app}}' if st["state"] == "todo" else f'Open Job {r.get("id")} in {{app}}'),
                   mode=("work" if st["state"] == "todo" else "catchup"),
                   cls="bar-ai",
-                  title=f'Open Job {r.get("id")} in {{ide}}, Claude Code, or Claude Desktop with full context, drafts, and evidence to work through remaining steps together (Option-click copies context)',
+                  title=f'Use the details and drafts for Job {r.get("id")}. Option-click to copy context.',
               )}
             </div>
             <div class="qe-slot job-qe-slot" data-qe-slot hidden></div>'''}
@@ -959,7 +966,7 @@ def render_path(
     def row_html(row: dict) -> str:
         g, kids = row["gate"], row["items"]
         work = "".join(
-            item_html(i, raise_label, sess, standup_href, ref, index) for i in kids
+            item_html(i, raise_label, sess, standup_href, ref, index, ticket=t) for i in kids
         )
         if not g:
             # An item no gate names. It is the owner's work all the same, so it is a step

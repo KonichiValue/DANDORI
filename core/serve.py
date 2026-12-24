@@ -27,6 +27,7 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,7 +37,6 @@ import agent
 import asana_status
 import board
 import calendar_sync
-import doctor
 import io_util
 import keep
 import mcp_server
@@ -89,13 +89,10 @@ from serve_agent import (  # noqa: F401
     URL_IN,
     Ran,
     _age_mins,
-    _bg_cancel,
     _cred_fetch_lock,
     _credential_ready_quiet,
     _ensure_mcp_servers_added,
     _last_cred_fetch_ts,
-    _queued_sweep,
-    _set_scout_proc,
     _walk_logins,
     acquire_sweep_lock,
     agent_model,
@@ -130,8 +127,6 @@ from serve_agent import (  # noqa: F401
     mmss,
     notes_waiting,
     plain_phrase,
-    preempt_background_sweep,
-    preempt_scout,
     prep_plan,
     procs,
     read_calendar,
@@ -145,7 +140,6 @@ from serve_agent import (  # noqa: F401
     run_scout,
     run_stream,
     scout_lock,
-    scout_proc,
     scout_state,
     set_job,
     set_live,
@@ -154,24 +148,7 @@ from serve_agent import (  # noqa: F401
     start_login,
     sync_status_info,
 )
-from serve_ai import (  # noqa: F401
-    AI_TARGETS,
-    PENDING_HANDOFF,
-    _claude_links_blocked,
-    _cursor_focus_folder,
-    _cursor_has_folder_open,
-    _cursor_is_running,
-    _cursor_open_folder,
-    _cursor_prompt_ok,
-    _find_claude_app,
-    _find_claude_cli,
-    _find_cli,
-    _find_cursor_app,
-    _launch_in_terminal,
-    _set_pending_handoff,
-    _to_clipboard,
-    open_in_ai,
-)
+from serve_ai import AI_TARGETS, _launch_in_terminal, open_in_ai  # noqa: F401
 from serve_asks import (  # noqa: F401
     ASK_NOTE_CAP,
     ASK_TIMEOUT_SECS,
@@ -360,7 +337,11 @@ def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
     io_util.ensure_private_dir(settings.OUTPUT_DIR)
     render_desk.load_asks(ASKS)
     glossed = render.apply_glossary(data)
-    html_text = render_desk.render(glossed)
+    live: dict = {}
+    html_text = render_desk.render(glossed, live=live)
+    live["stamp"] = cache_key[0]
+    # The template may have sampled a newer stamp while rendering an older board.
+    html_text = re.sub(r'data-stamp="[a-f0-9]+"', f'data-stamp="{cache_key[0]}"', html_text, count=1)
     io_util.atomic_write_text(html_path, html_text, mode=0o600)
 
     # Use the inputs from before the read. A concurrent write must invalidate
@@ -383,6 +364,7 @@ def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
         key=cache_key,
         auth=auth,
         raw=html_text,
+        live=live,
         served=served,
         gzip=served_gzip,
     )
@@ -401,6 +383,30 @@ def rebuild_response(force: bool = False) -> tuple[bytes, bytes]:
     with render_lock:
         _, served, served_gzip = _rebuild_unlocked(force=force)
         return served, served_gzip
+
+
+def board_changes(known: dict) -> dict:
+    """Compare against the browser's actual DOM, even after a missed response."""
+    with render_lock:
+        _rebuild_unlocked()
+        live = _html_cache["live"]
+        parts = live["parts"]
+        # Compare the week actually on screen. An attachment added next week
+        # need not change a single byte in the default week. Never mutate the
+        # shared snapshot used by other tabs.
+        offset = known.get("_weekOffset")
+        if type(offset) is int and offset and -52 <= offset <= 52:
+            week = render_desk.week_html(board.load(BOARD, track_base=False), offset)
+            rev = hashlib.blake2s(week.encode(), digest_size=10).hexdigest()
+            parts = {**parts, "week": (rev, week)}
+        else:
+            offset = 0
+        stamp, board_stamp = render.stamps()
+        if stamp != live["stamp"]:
+            # A concurrent writer won. Never acknowledge its version with older HTML.
+            return {"retry": True}
+        return {**live, "board": board_stamp, "order": list(parts), "weekOffset": offset,
+                "parts": {k: pair for k, pair in parts.items() if known.get(k) != pair[0]}}
 
 
 prefs_lock = threading.Lock()
@@ -747,7 +753,7 @@ def recent_activity(limit: int = 5) -> list[dict]:
                     lead = ""
                     for bl in body_lines:
                         s = bl.strip()
-                        if not s or s.startswith(("[claude-code:", "`./core/check.py`", "check.py ")):
+                        if not s or s.startswith(("[usage]", "[claude-code:", "`./core/check.py`", "check.py ")):
                             continue
                         if "check.py" in s and (
                             "nothing broken" in s.lower() or "passes" in s.lower()
@@ -786,11 +792,12 @@ def recent_activity(limit: int = 5) -> list[dict]:
 
 
 def calendar_loop() -> None:
-    """Read the calendar when it is due: hourly, and just after a work meeting."""
+    """Share the same single-flight reader as manual and preflight checks."""
     time.sleep(20)
     while True:
         try:
-            if _credential_ready_quiet(agent.pick(), allow_fetch=False) and calendar_sync.due():
+            if (settings.auto_sweep_mins() > 0 and calendar_sync.due() and "google" not in serve_agent.unavailable()
+                    and _credential_ready_quiet(agent.pick(), allow_fetch=False)):
                 read_calendar()
         except Exception:  # noqa: BLE001
             pass
@@ -798,60 +805,38 @@ def calendar_loop() -> None:
 
 
 def scout_loop() -> None:
-    """Run the Stage 1 scout every `auto_sweep_mins()` during weekday working hours."""
-    time.sleep(45)
+    """Catch up after approval even if a job was running when it landed."""
+    wake = serve_agent.sync_wake
     while True:
+        wake.wait(30)
         try:
-            if scout.due():
-                run_scout(force=False, interactive=False)
-        except Exception:  # noqa: BLE001
-            pass
-        time.sleep(30)
+            if wake.is_set():
+                if settings.auto_sweep_mins() <= 0:
+                    wake.clear()
+                    continue
+                with job_lock:
+                    busy = job["state"] in ("running", "signing_in")
+                with scout_lock:
+                    busy = busy or scout_state["state"] == "running"
+                if busy or login_lock.locked() or lock_held():
+                    time.sleep(3)
+                    continue
+                wake.clear()
+                if "google" not in serve_agent.unavailable():
+                    read_calendar(force=True)
+                run_scout(force=True)
+            elif scout.due(allow_full=serve_agent.can_reconcile()):
+                run_scout()
+        except Exception:
+            traceback.print_exc()
+            time.sleep(15)
 
 
 def watch_grants() -> None:
-    """Put Sign in on the page as soon as Asana or Slack lapses, and keep the
-    database session badge current."""
-    time.sleep(8)
-    try:
-        refresh_db_state()
-    except Exception:  # noqa: BLE001
-        pass
-    time.sleep(22)
+    """Share the passive probe with Settings, even after a failed or finished job."""
+    time.sleep(5)
     while True:
-        try:
-            refresh_db_state()
-            if doctor.check_network().get("status") != "ok":
-                time.sleep(GRANTS_EVERY_SECS)
-                continue
-            kind = agent.pick()
-            if kind is not None and kind.credential_quiet():
-                with job_lock:
-                    quiet = job["state"] in ("idle", "needs_login") and not login_lock.locked()
-                with cancel_lock:
-                    quiet = quiet and "sweep" not in procs
-                states = kind.mcp_states() if quiet else {}
-                lapsed = [n for n in agent.NEEDED_MCPS if states.get(n) == "needs-auth"]
-                with job_lock:
-                    if job["state"] == "idle" and lapsed:
-                        agent.forget_readiness()
-                        job.update(
-                            state="needs_login",
-                            url="",
-                            kind="sweep",
-                            at=datetime.now().strftime("%H:%M"),
-                            message=f"{agent.human(lapsed)} "
-                            f"{'needs' if len(lapsed) == 1 else 'need'} "
-                            "signing in again." + login_hint(lapsed),
-                        )
-                    elif (
-                        job["state"] == "needs_login"
-                        and states
-                        and all(states.get(n) == "connected" for n in agent.NEEDED_MCPS)
-                    ):
-                        job.update(state="idle", message=last_refreshed(), url="")
-        except Exception:  # noqa: BLE001
-            pass
+        serve_agent.request_check()
         time.sleep(GRANTS_EVERY_SECS)
 
 
@@ -871,11 +856,39 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:  # quiet: this runs behind an app icon
         pass
 
+    def parse_request(self) -> bool:
+        self._pending_body = False
+        if not super().parse_request():
+            return False
+        # Reject ambiguous framing before dispatch. The desk accepts only
+        # fixed-length JSON over loopback, never chunked request bodies.
+        single = ("Host", "Origin", "Referer", "Sec-Fetch-Site", "X-Desk-Key", "Content-Length")
+        length = self.headers.get("Content-Length", "0").strip()
+        if (not self.local() or "Transfer-Encoding" in self.headers
+                or any(len(self.headers.get_all(k, [])) > 1 for k in single)
+                or not re.fullmatch(r"[0-9]{1,16}", length)
+                or (self.command == "GET" and int(length))):
+            self.send_header_error()
+            return False
+        self._pending_body = bool(int(length))
+        return True
+
+    def send_header_error(self) -> None:
+        self.close_connection = True
+        self.send(400, b"invalid request headers", "text/plain", extra_headers={"Connection": "close"})
+
     def _send_security_headers(self, extra_headers: dict[str, str] | None = None) -> None:
+        if getattr(self, "_pending_body", False):
+            # Never interpret a rejected request's unread body as the next request.
+            self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if not extra_headers or "Content-Security-Policy" not in extra_headers:
+            self.send_header("Content-Security-Policy",
+                             "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; connect-src 'self'")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -941,16 +954,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send(code, json.dumps(payload).encode(), "application/json")
 
     def keyed(self) -> bool:
-        header_key = (self.headers.get("X-Desk-Key") or "").strip()
-        if header_key:
-            return hmac.compare_digest(header_key, KEY)
-        qs = urlparse(self.path).query
-        if not qs:
-            return False
-        vals = parse_qs(qs, keep_blank_values=False).get("k")
-        if not vals:
-            return False
-        return hmac.compare_digest(vals[0], KEY)
+        key = self.headers.get("X-Desk-Key")
+        if key is None:
+            # Legacy clients used the query string. Accept a single exact key.
+            vals = parse_qs(self.path.partition("?")[2], keep_blank_values=True).get("k", [])
+            if len(vals) != 1:
+                return False
+            key = vals[0]
+        else:
+            key = key.strip()
+        return key.isascii() and hmac.compare_digest(key, KEY)
 
     def local(self) -> bool:
         client = self.client_address[0] if self.client_address else ""
@@ -965,19 +978,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def fetch_site_ok(self) -> bool:
         site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        return site != "cross-site"
+        return site in ("", "none", "same-origin")
 
     def origin_ok(self) -> bool:
         if not self.fetch_site_ok():
             return False
-        own = self.own_hosts()
+        host = (self.headers.get("Host") or "").strip().lower()
         origin = (self.headers.get("Origin") or "").strip().lower()
         if origin:
-            return origin in tuple(f"http://{h}" for h in own)
+            return origin == f"http://{host}"
         referer = (self.headers.get("Referer") or "").strip()
         if referer:
-            parsed = urlparse(referer)
-            return parsed.scheme.lower() == "http" and parsed.netloc.lower() in own
+            try:
+                parsed = urlparse(referer)
+            except ValueError:
+                return False
+            return parsed.scheme.lower() == "http" and parsed.netloc.lower() == host
         return True
 
     def _read_json_body(
@@ -1001,8 +1017,11 @@ class Handler(BaseHTTPRequestHandler):
             length = 0
         try:
             raw = self.rfile.read(length) if length else b"{}"
-            body = json.loads(raw or b"{}")
-        except (ValueError, OSError):
+            if length and len(raw) != length:
+                return None, 400, {"error": bad_msg}
+            self._pending_body = False
+            body = json.loads(raw)
+        except (ValueError, OSError, RecursionError):
             return None, 400, {"error": bad_msg}
         if require_dict and not isinstance(body, dict):
             return None, 400, {"error": "expected a map"}
@@ -1013,7 +1032,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(421, b"misdirected", "text/plain")
             return
         path = self.path.split("?", 1)[0]
-        if path.startswith(("/api/", "/doc/")) and not self.fetch_site_ok():
+        if path.startswith(("/api/", "/doc/")) and not self.origin_ok():
             self.json_out(403, {"error": "cross-site request blocked"})
             return
         if path == "/health":
@@ -1101,11 +1120,14 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 state["message"] = sync_lbl or state["message"]
             state["sync_tone"] = sync_tone
+            state["sync_label"] = sync_lbl
             seen_cal = calendar_sync.seen_at()
+            state["cal_checked_at"] = seen_cal
             state["cal_ago"] = calendar_sync.ago(seen_cal) if seen_cal else ""
             state["live"] = runs
             state["asks"] = pending_asks()
             with health_lock:
+                state["repair"] = dict(serve_agent.repair)
                 if health["state"] != "cold":
                     state["health"] = dict(health, rows=list(health["rows"]))
             with cal_lock:
@@ -1114,11 +1136,28 @@ class Handler(BaseHTTPRequestHandler):
                 state["scout"] = dict(scout_state)
             with db_lock:
                 state["db"] = dict(db_state)
+            if not self.keyed():
+                state["repair"].pop("url", None)
+                state.pop("url", None)
             state["auto_mins"] = settings.auto_sweep_mins()
-            checked_raw = str(seen.get("checked_at") or seen.get("verified_clean_at") or "")
+            now = settings.now()
+            state["in_hours"] = now.weekday() < 5 and 8 <= now.hour < 20
+            state["watching_notes"] = calendar_sync.watching_notes(now)
+            state["change"] = notify.last_change()
+            state["live_parts"] = True
+            state["ai_targets"] = list(AI_TARGETS)
+            state["service_api"] = 4  # Compared by the hot-reloaded Settings UI.
+            state["calendar_late"] = bool(state["auto_mins"] and calendar_sync.due(now))
+            if state["calendar_late"] or state["calendar"]["state"] == "failed":
+                state.update(sync_label="Calendar behind", sync_tone="warn")
+            checked_raw = max(board_checked_at(), str(seen.get("verified_clean_at") or ""))
             checked_dt = scout._parse_iso(checked_raw)
             state["checked_epoch"] = int(checked_dt.timestamp()) if checked_dt else 0
-            full_stamp, board_stamp = render.stamps()
+            attempt = scout._parse_iso(str(seen.get("checked_at") or ""))
+            last_attempt = max(state["checked_epoch"], int(attempt.timestamp()) if attempt else 0)
+            state["next_epoch"] = max(last_attempt + state["auto_mins"] * 60,
+                                      int(state["scout"].get("retry_after") or 0))
+            full_stamp, board_stamp, state["shell"] = render.revisions()
             state["stamp"] = full_stamp
             state["board"] = board_stamp
             state["boot"] = BOOT
@@ -1136,12 +1175,17 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 draft_num = int(qparts.get("draft") or "0")
             except ValueError:
-                draft_num = 0
+                self.json_out(400, {"error": "Invalid draft number."})
+                return
             include_db = qparts.get("db") in ("1", "true", "yes")
-            if include_db and not self.keyed():
+            if not self.keyed():
                 self.json_out(403, {"error": "bad key"})
                 return
-            md = mcp_server.build_context_bundle(ref, draft_num=draft_num, include_db=include_db)
+            try:
+                md = mcp_server.build_context_bundle(ref, draft_num=draft_num, include_db=include_db)
+            except ValueError as exc:
+                self.json_out(400, {"error": str(exc)})
+                return
             self.json_out(200, {"markdown": md, "ref": ref})
             return
         if path == "/api/activity":
@@ -1268,6 +1312,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(302)
                 self.send_header("Location", "/setup")
                 self.send_header("Content-Length", "0")
+                self._send_security_headers()
                 self.end_headers()
                 return
             try:
@@ -1297,46 +1342,16 @@ class Handler(BaseHTTPRequestHandler):
         if not self.keyed():
             self.json_out(403, {"error": "bad key"})
             return
+        if path in ("/api/refresh", "/api/prep", "/api/login", "/api/check", "/api/db-login",
+                    "/api/calendar", "/api/scout"):
+            # Older clients post {}. Consume it before reusing this HTTP connection.
+            _, code, error = self._read_json_body(require_dict=True)
+            if code:
+                self.json_out(code, error)
+                return
         if path in ("/api/refresh", "/api/prep"):
             kind = path.rsplit("/", 1)[1]
-            if kind == "prep":
-                preempt_scout()
-            else:
-                preempt_background_sweep()
-            with job_lock:
-                if job["state"] == "running" and job.get("kind") == "sweep":
-                    if kind == "prep" and (
-                        job.get("job") in ("refresh", "delta")
-                        or (job.get("background") and job.get("job") != "prep")
-                    ):
-                        _queued_sweep[0] = "prep"
-                        job["queued"] = "prep"
-                        self.json_out(202, {"state": "running", "queued": "prep"})
-                        return
-                    self.json_out(409, dict(job))
-                    return
-            if lock_held():
-                self.json_out(
-                    409,
-                    {"state": "running", "message": "a refresh or prep is already running"},
-                )
-                return
-            if signing_in():
-                self.json_out(
-                    409,
-                    {
-                        "state": "signing_in",
-                        "message": "The sign-in is still going. Finish it "
-                        "first; the buttons come back when it is done.",
-                    },
-                )
-                return
-            set_job("running", "Starting", background=False)
-            threading.Thread(
-                target=guarded(lambda: run_agent(kind, background=False), kind),
-                daemon=True,
-            ).start()
-            self.json_out(202, {"state": "running"})
+            self.json_out(*serve_agent.request_sweep(kind))
             return
         if path == "/api/ask":
             body, err_code, err_payload = self._read_json_body(
@@ -1397,6 +1412,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json_out(200, {"state": "cancelled", "how": cancel_ask(ask_id)})
             return
+        if path == "/api/changes":
+            known, code, error = self._read_json_body(require_dict=True)
+            if code:
+                self.json_out(code, error)
+                return
+            self.json_out(200, board_changes(known))
+            return
         if path == "/api/prefs":
             body, err_code, err_payload = self._read_json_body()
             if err_code:
@@ -1442,6 +1464,24 @@ class Handler(BaseHTTPRequestHandler):
             self.json_out(200, {"forgot": gone})
             return
         if path == "/api/login":
+            values = parse_qs(urlparse(self.path).query, keep_blank_values=True).get("target")
+            if values is not None:
+                allowed = {"account", *serve_agent.connection_targets()}
+                if agent.DB:
+                    allowed.add(agent.DB)
+                if len(values) != 1 or values[0] not in allowed:
+                    self.json_out(400, {"error": "Unknown connection."})
+                    return
+                target = values[0]
+                with health_lock:
+                    if login_lock.locked() or serve_agent.repair["state"] == "signing_in":
+                        self.json_out(409, {"error": "Sign-in already in progress."})
+                        return
+                    serve_agent.repair.update(state="signing_in", target=target,
+                                              message="Checking the connection…", url="")
+                threading.Thread(target=serve_agent.connect_target, args=(target,), daemon=True).start()
+                self.json_out(202, {"state": "signing_in", "target": target})
+                return
             with job_lock:
                 busy = (
                     dict(job)
@@ -1462,7 +1502,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_out(202, {"state": "signing_in", "message": "Starting the sign-in"})
             return
         if path == "/api/check":
-            threading.Thread(target=guarded(run_check, "check"), daemon=True).start()
+            quiet = parse_qs(urlparse(self.path).query).get("quiet") == ["1"]
+            serve_agent.request_check(deep=not quiet)
             self.json_out(202, {"state": "checking"})
             return
         if path in (
@@ -1517,12 +1558,14 @@ class Handler(BaseHTTPRequestHandler):
             if err_code:
                 self.json_out(err_code, err_payload)
                 return
+            if path == "/api/open-cursor":
+                body["target"] = "cursor"
             code, reply = open_in_ai(body)
             self.json_out(code, reply)
             return
         if path == "/api/db-login":
             threading.Thread(
-                target=guarded(start_db_login, "database sign-in"), daemon=True
+                target=guarded(serve_agent.reconnect_database, "database sign-in"), daemon=True
             ).start()
             self.json_out(202, {"state": "running"})
             return
@@ -1546,7 +1589,7 @@ class Handler(BaseHTTPRequestHandler):
             with cal_lock:
                 busy = cal["state"] == "running"
             if not busy:
-                threading.Thread(target=read_calendar, daemon=True).start()
+                threading.Thread(target=read_calendar, kwargs={"force": True}, daemon=True).start()
             self.json_out(202, {"state": "running"})
             return
         if path == "/api/scout":

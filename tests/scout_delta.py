@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
+import shlex
 import sys
 import tempfile
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -169,8 +171,13 @@ def run_tests() -> list[str]:
         # 1. Quiet run with multi-project section membership and 20 unrelated tasks in shared project -> 0 false triggers.
         b = sample_board()
         seen = scout._sync_seen_with_board(b, {})
-        queries, meta = scout.build_queries(b, seen)
+        with mock.patch.object(settings, "now", return_value=now_afternoon):
+            queries, meta = scout.build_queries(b, seen)
         q_by_tag = {q["tag"]: q for q in queries}
+        grouped = json.loads(scout.call_prompt(queries).split("\n", 1)[1])
+        rebuilt = [scout._query_sig(tool, args) for tool, batch in grouped.items() for args in batch]
+        expect("compact request retains every exact call",
+               sorted(rebuilt) == sorted(scout._query_sig(q["tool"], q["args"]) for q in queries))
 
         expect("census query built", "census" in q_by_tag)
         expect("live thread query built", "thread:C00000011:1794350000.000000" in q_by_tag)
@@ -180,6 +187,40 @@ def run_tests() -> list[str]:
         expect("email uses the Google connector's page size", q_by_tag["gmail_client"]["args"]["page_size"] == 10)
         expect("numeric task ids match strings without relaxing filters",
                scout._query_sig("task", {"task_id": 123}) == scout._query_sig("task", {"task_id": "123"}))
+        search = "mcp__slack__slack_search_public_and_private"
+        searches = [q for q in queries if q["tool"] == search]
+        floor = str(int(datetime.fromisoformat(b["checked_at"]).timestamp()) - 600)
+        expect("all Slack searches overlap the board checkpoint",
+               bool(searches) and all(q["args"].get("after") == floor for q in searches))
+        first = searches[0]
+        first_key = scout._query_sig(search, first["args"])
+        wider = {k:v for k,v in first["args"].items() if k != "after"}
+        expect("legacy complete date searches cover the requested interval",
+               scout._match_call({first_key:[first]}, search, wider) is first)
+        expect("narrower, paged or differently filtered searches cannot replace the first page",
+               all(scout._match_call({first_key:[first]}, search, {**wider, **extra}) is not first
+                   for extra in ({"after":str(int(floor)+1)}, {"cursor":"next"}, {"keywords":["extra"]})))
+        with tempfile.TemporaryDirectory() as td:
+            for i, q in enumerate(reversed(searches)):
+                args = dict(q["args"])
+                args["filters"] = args.pop("query")
+                if i % 2:
+                    args.update(keywords=[], natural_language_query="")
+                record = {"tool": search, "input": args, "raw": '{"results":[]}'}
+                (Path(td) / f"{i:02}.json").write_text(json.dumps(record))
+            pairs, _ = scout._parse_stream("", searches, Path(td))
+            expect("Slack filter-only responses retain their exact search tags in any order",
+                   [q for q, text in pairs if scout._complete_read(q, text)] == searches[::-1])
+        args = dict(q_by_tag["slack_from_me"]["args"])
+        expected = scout._query_sig(search, args)
+        original = args.pop("query")
+        args["filters"] = original
+        for extra in ({"filters": original + " before:2026-11-11"}, {"keywords": ["other"]},
+                      {"query": original}, {"natural_language_query": "other"}, {"cursor": "other"}):
+            expect("additional Slack restrictions cannot verify a broader search",
+                   scout._query_sig(search, {**args, **extra}) != expected)
+        expect("filter alias is Slack-specific", scout._query_sig("other", {"filters": original})
+               != scout._query_sig("other", {"query": original}))
         old = {f"Z:{1000000000 + i}.000000" for i in range(600)}
         expect("new messages survive cache eviction regardless of channel",
                "A:1797819281.000000" in scout._recent_slack(old | {"A:1797819281.000000"}))
@@ -242,6 +283,36 @@ def run_tests() -> list[str]:
             (q_by_tag["gmail_client"], json.dumps({"messages": []})),
         ]
 
+        expect("all compact quiet payloads are complete",
+               all(scout._complete_read(q, text) for q, text in quiet_paired))
+        for query in queries:
+            if query["tool"].startswith("mcp__slack__"):
+                expect(f"reject invalid Slack response for {query['tag']}",
+                       all(not scout._complete_read(query, text) for text in (
+                           "Needs authentication", "Approval required", "{}", '{"ok":false,"messages":[],"results":[]}',
+                           '{"results":"unavailable","messages":"unavailable"}')))
+        expect("clipped Slack search requires pagination",
+               not scout._complete_read(quiet_paired[7][0], quiet_paired[7][1].replace("1 of 1", "1 of 2")))
+        expect("partial Slack thread stays pending", not scout._complete_read(
+            quiet_paired[3][0], '{"messages":"no new replies","response_metadata":{"next_cursor":"go"}}'))
+        expect("explicit empty Slack results are quiet",
+               scout._complete_read(q_by_tag["slack_from_me"], '{"results":[]}') and
+               scout._complete_read(q_by_tag["slack_lead_dm"], '{"messages":[]}') and
+               not scout._parse_channel_messages("No messages found", "D0001"))
+        for query in ("", "in:example"):
+            empty = {"results": f"# Search Results for: {query}\n\nNo results found.\n",
+                     "pagination_info": "End of results - No more pages available.\n"}
+            expect("quiet search with a heading", scout._complete_read(
+                q_by_tag["slack_from_me"], json.dumps(empty)))
+            empty["pagination_info"] = "For the next page of results use cursor abc"
+            expect("pagination still wins over quiet heading", not scout._complete_read(
+                q_by_tag["slack_from_me"], json.dumps(empty)))
+        reply = "=== NEW THREAD REPLIES (1) ===\n\n--- Reply 1 of 1 ---\nMessage TS: 1794353460.000000\nText: Thanks"
+        for page in ("There are no more messages", {"has_more": False, "next_cursor": ""}, "Page 1 of 1"):
+            expect("normal Slack thread response is complete", scout._complete_read(
+                quiet_paired[3][0], json.dumps({"messages": reply, "pagination_info": page})))
+        expect("clipped Slack replies need another read", not scout._complete_read(
+            quiet_paired[3][0], json.dumps({"messages": reply.replace("(1)", "(2)")})))
         res_quiet = scout.analyze_results(b, seen, meta, quiet_paired, now=now_pre_room)
         expect("quiet run reports changed=False", res_quiet["changed"] is False, str(res_quiet))
 
@@ -259,6 +330,23 @@ def run_tests() -> list[str]:
         row.update(gid=handover["id"], assignee=None, memberships=[{"section": {"name": "Current Cycle"}}])
         raw = json.dumps({"data": row})
         expect("incomplete handover read must retry", not scout._complete_read(extra[0], '{"data":{}}'))
+        # Exercise the actual raw-response hook, including empty fields which
+        # must survive until the completeness check.
+        payload = dict(row, assignee=None, memberships=[], custom_fields=[])
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(sys, "argv", ["", "--hook", td]), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps({
+                    "tool_name": extra[0]["tool"], "tool_input": extra[0]["args"],
+                    "tool_response": {"data": payload},
+                }))), mock.patch.object(sys, "stdout", io.StringIO()):
+            scout._run_hook()
+            pairs, _ = scout._parse_stream("", extra, Path(td))
+            expect("raw Asana read preserves unassigned and empty fields",
+                   len(pairs) == 1 and scout._complete_read(*pairs[0]))
+        gmail = q_by_tag["gmail_client"]
+        expect("empty mailbox is a complete read", scout._complete_read(gmail, '{"messages":[]}'))
+        expect("approval errors and partial mailboxes stay pending",
+               not scout._complete_read(gmail, "Needs authentication") and
+               not scout._complete_read(gmail, '{"messages":[],"nextPageToken":"more"}'))
         expect("accept complete handover read", scout._complete_read(extra[0], raw))
         paired = [*quiet_paired, (extra[0], raw)]
         result = scout.analyze_results(kept, seen, kept_meta, paired, now=now_pre_room)
@@ -421,7 +509,7 @@ def run_tests() -> list[str]:
         expect("unlinked channel_hints post mentioning ticket ref caught",
                res_hint_match["changed"] is True and len(res_hint_match["slack_messages"]) == 1)
 
-        # 7. Guaranteed once-per-workday Full Refresh (daily_full_refresh_due).
+        # 7. Reconcile weekly, with no duplicate after waking.
         with tempfile.TemporaryDirectory() as tmpd:
             tmp_path = Path(tmpd)
             fake_seen = tmp_path / "scout-seen.json"
@@ -435,8 +523,13 @@ def run_tests() -> list[str]:
                 mock.patch.object(settings, "auto_sweep_mins", return_value=15),
             ):
                 scout.record_full_refresh("2026-11-11T17:01:00+09:00")
-                expect("daily full refresh is due on weekday boot after 08:15",
-                       scout.daily_full_refresh_due(thu_morning) is True)
+                expect("a recent verified board stays on deltas after waking",
+                       not scout.daily_full_refresh_due(thu_morning))
+                scout.record_full_refresh("2026-11-05T17:01:00+09:00")
+                expect("weekly reconciliation is automatic after waking",
+                       scout.daily_full_refresh_due(thu_morning))
+                scout.save_seen(dict(scout.load_seen(), checked_at="2026-11-12T09:06:00+09:00"))
+                expect("a partial probe cannot claim coverage", scout.last_checked_at() == b["checked_at"])
                 scout.record_full_attempt("2026-11-12T09:07:05+09:00")
                 expect("30m cooldown prevents duplicate trigger while running",
                        scout.daily_full_refresh_due(thu_morning) is False)
@@ -825,6 +918,19 @@ def run_tests() -> list[str]:
             mock.patch.object(serve_agent.threading, "Thread", side_effect=lambda target, **kw: mock.Mock(start=target)),
         ):
             stack.enter_context(patch)
+        later = dict(daily, title="Afternoon meeting", at="15:00", until="15:30", notes=[],
+                     start="2026-11-11T15:00:00+09:00", end="2026-11-11T15:30:00+09:00")
+        with mock.patch.object(calendar_sync, "load_raw", return_value={"events":[later, daily, morning]}):
+            st = calendar_sync.standup_notes(b)
+            expect("afternoon meeting on the same link does not delay the morning notes",
+                   st and st["ready"] and st["until"] == "11:30" and len(st["docs"]) == 1)
+            after = now.replace(hour=15, minute=33)
+            with mock.patch.object(calendar_sync, "seen_at", return_value="2026-11-11T15:20:00+09:00"):
+                expect("earlier notes cannot suppress a later call's first check",
+                       calendar_sync.watching_notes(after) and calendar_sync.due(after))
+        with mock.patch.object(calendar_sync, "load_raw", return_value={"events":[morning, dict(daily, notes=[])]}):
+            expect("a continuous call watches for one document at its actual end",
+                   calendar_sync._awaiting_notes(now) == [now.replace(minute=30)])
         with mock.patch.object(serve_agent, "run_agent") as run:
             scout.save_seen({"checked_at": "2026-11-11T11:48:00+09:00"})
             expect("new calendar notes wake scout before the next interval", scout.due(now))
@@ -860,6 +966,16 @@ def run_tests() -> list[str]:
                 expect("both rooms recorded and all reads complete stays quiet",
                        not quiet.get("changed") and scout.load_seen().get("verified_clean_at") and not scout.DELTA.exists(),
                        str(quiet))
+                with mock.patch.object(proc, "communicate", wraps=proc.communicate) as called:
+                    saved = scout.load_seen()["verified_clean_at"]
+                    review = serve_agent.refresh_plan(lambda message: None)
+                    handoff = json.loads(scout.DELTA.read_text())
+                    expect("fresh full review reuses complete reads with original coverage",
+                           "--scouted" in review and not called.called and handoff["started_at"] == saved)
+                    scout.DELTA.unlink()
+                    board_path.write_text(json.dumps(b) + "\n")
+                    serve_agent.refresh_plan(lambda message: None)
+                    expect("a board edit invalidates reuse", called.call_count == 1)
                 reads.pop()
                 expect("missing read alone prevents a clean check", scout.check().get("changed") is True)
                 reads.append((thread, '{"error":"unavailable"}'))
@@ -871,6 +987,82 @@ def run_tests() -> list[str]:
                        incomplete["retry_reads"] == [thread] and not incomplete["checked_urls"]
                        and "RETRY thread:" in "\n".join(D._lines))
 
+                with mock.patch.object(serve_agent, "notes_waiting", return_value=[]), \
+                        mock.patch.object(scout, "check", return_value={"changed": True}) as retry:
+                    tail = serve_agent.prep_plan(lambda line: None)
+                    expect("prep never skips an incomplete sync", retry.called and "Only what moved" in tail)
+
+        # A click during a scout must not terminate the probe, repeat all
+        # successful reads, or launch two writers for the same findings.
+        for requested in ("refresh", "prep"):
+            serve_agent.scout_state.update(state="idle")
+            serve_agent.job.update(state="idle")
+            def in_flight(**kwargs):
+                expect("foreground request waits for current probe",
+                       serve_agent.request_sweep(requested) == (202, {"state":"running", "queued":requested}))
+                expect("duplicate clicks coalesce", serve_agent.request_sweep(requested)[0] == 202)
+                conflict = "refresh" if requested == "prep" else "prep"
+                expect("a different job cannot displace the queue", serve_agent.request_sweep(conflict)[0] == 409)
+                expect("no premature writer", not writer.called)
+                return {"changed":True, "summary":"updates"}
+            with (mock.patch.object(serve_agent, "run_agent") as writer,
+                  mock.patch.object(scout, "check", side_effect=in_flight) as probe):
+                serve_agent.run_scout(force=True)
+                expect("one probe and one foreground writer",
+                       probe.call_count == writer.call_count == 1 and writer.call_args.args == (requested,))
+                handoff = writer.call_args.kwargs["handoff"]
+                expect("current delta handed to the queued job", bool(serve_agent._handoff_prompt(requested, handoff)))
+                board_path.write_text(json.dumps(b) + " " * len(requested))
+                expect("changed inputs invalidate a queued handoff", not serve_agent._handoff_prompt(requested, handoff))
+        with mock.patch.object(proc, "returncode", -15), \
+                mock.patch.object(proc, "communicate", return_value=('{"type":"assistant"}', "")), \
+                mock.patch.object(scout, "_parse_stream") as parse:
+            expect("killed process never commits partial output", bool(scout.check().get("error")) and not parse.called)
+
+        def calendar_page(next_token):
+            body = {"items":[{"id":"event"}], "next_page_token":next_token}
+            part = {"type":"tool_result", "content":json.dumps(body)}
+            return json.dumps({"type":"user", "message":{"content":[part]}}) + "\n"
+        first_page = calendar_page("more")
+        expect("partial calendar response rejected", not calendar_sync.results(first_page))
+        expect("complete calendar pages retained", len(calendar_sync.results(first_page + calendar_page(""))) == 2)
+        expect("a smaller incomplete retry cannot discard a complete calendar",
+               calendar_sync.results(calendar_page("") + first_page) == [{"id": "event"}])
+        with (mock.patch.object(calendar_sync, "_awaiting_notes", return_value=[now]),
+              mock.patch.object(calendar_sync, "seen_at", return_value=(now - timedelta(minutes=1)).isoformat())):
+            expect("first post-meeting check at two minutes",
+                   not calendar_sync.due(now + timedelta(minutes=1)) and calendar_sync.due(now + timedelta(minutes=2)))
+            for age, interval in ((3, 5), (35, 15), (130, 60)):
+                checked = now + timedelta(minutes=age)
+                with mock.patch.object(calendar_sync, "seen_at", return_value=checked.isoformat()):
+                    expect(f"adaptive notes interval {interval}m",
+                           not calendar_sync.due(checked + timedelta(minutes=interval - 1))
+                           and calendar_sync.due(checked + timedelta(minutes=interval))
+                           and not calendar_sync.stale_for_sweep(checked))
+        with (mock.patch.object(serve_agent, "cal", {"state":"idle"}),
+              mock.patch.object(serve_agent, "request_check"),
+              mock.patch.object(calendar_sync, "fetch", side_effect=[{"error":"offline"},{"events":3}]) as fetch):
+            serve_agent.read_calendar()
+            serve_agent.read_calendar()
+            expect("calendar failures back off", fetch.call_count == 1 and serve_agent.cal["state"] == "failed")
+            serve_agent.read_calendar(force=True)
+            expect("calendar recovery clears failure", fetch.call_count == 2 and not serve_agent.cal["failures"])
+        notify = SV.notify
+        with (mock.patch.object(notify, "_activity", SV.io_util.CachedJson(root / "activity")),
+              mock.patch.object(notify, "send_notification") as banner,
+              mock.patch.object(settings, "sync_alerts", return_value=True) as alerts):
+            old = notify.change_snapshot(b)
+            updated = copy.deepcopy(b)
+            updated["other_notes"] = [{"title":"internal title","url":doc, "date":call["date"]}]
+            updated["tickets"][0]["items"][0]["state"] = "done"
+            notify.record_changes(old, updated)
+            notify.record_changes(notify.change_snapshot(updated), updated)
+            expect("one quiet count-only alert per real update",
+                   banner.call_count == 1 and banner.call_args.kwargs["sound"] == ""
+                   and notify.last_change()["text"] == "Notes added from 1 meeting · 1 ticket updated")
+            alerts.return_value = False
+            notify.record_changes(old, updated)
+            expect("notification opt-out", banner.call_count == 1)
         item = b["tickets"][0]["items"][0]
         item["steps"] = ["Post draft 2.", "Send draft 3.", "Submit the request with draft 1's fields."]
         item["drafts"][0]["step"] = 1
@@ -878,11 +1070,122 @@ def run_tests() -> list[str]:
         D.audit.check_step_shape(b, report)
         expect("steps cannot send a posted, missing or incorrectly numbered draft", report.total == 3)
 
+    # Run the keyed HTTP handler in-process. No provider calls, sockets,
+    # browser launches, or changes to the owner's connection state.
+    fake = mock.Mock(binary="claude")
+    fake.name = "claude"
+    states = {name: "connected" for name in serve_agent.connection_targets()}
+    states["google"] = "needs-auth"
+    fake.mcp_states.side_effect = lambda: dict(states)
+    fake.login_args.side_effect = lambda name: ["mcp", "login", name]
+    handler = object.__new__(SV.Handler)
+    handler.server = mock.Mock(server_address=("127.0.0.1", 4321))
+    handler.headers = {"Host": "127.0.0.1:4321", "X-Desk-Key": SV.KEY}
+    handler.json_out = mock.Mock()
+    def post(path):
+        handler.path = path
+        handler.do_POST()
+        return handler.json_out.call_args.args[0]
+
+    def approve(kind, args, label, done, report):
+        report("signing_in", "Approve", "https://example.com/approve")
+        states["google"] = "connected"
+        return done()
+
+    with (
+        mock.patch.object(AG, "pick", return_value=fake),
+        mock.patch.object(AG, "DB", ""),
+        mock.patch.object(settings, "database_mcp", return_value=""),
+        mock.patch.dict(serve_agent.health, {"state": "cold", "rows": []}, clear=True),
+        mock.patch.dict(serve_agent.repair, {"state": "idle", "target": ""}, clear=True),
+        mock.patch.object(serve_agent, "sync_wake", serve_agent.threading.Event()),
+        mock.patch.object(serve_agent.threading, "Thread",
+                          side_effect=lambda target, args=(), **kw: mock.Mock(start=lambda: target(*args))),
+        mock.patch.object(serve_agent, "connect_one", side_effect=approve) as connect,
+    ):
+        expect("passive check accepted", post("/api/check?quiet=1") == 202)
+        expect("passive check finds Google without a 1Password prompt",
+               serve_agent.unavailable() == {"google"} and not fake.signed_in.called)
+        post("/api/check?quiet=1")
+        expect("recent passive snapshot is reused", fake.mcp_states.call_count == 1)
+        expect("unknown targets rejected", post("/api/login?target=other") == 400)
+        expect("ambiguous targets rejected", post("/api/login?target=google&target=slack") == 400)
+        expect("targeted repair accepted", post("/api/login?target=google") == 202)
+        expect("only Google approval was requested",
+               connect.call_count == 1 and connect.call_args.args[1] == ["mcp", "login", "google"]
+               and not fake.wait_for_credential.called)
+        expect("verification clears the URL and wakes sync", not serve_agent.unavailable()
+               and serve_agent.repair["state"] == "done" and not serve_agent.repair["url"]
+               and serve_agent.sync_wake.is_set())
+        states["google"] = "needs-auth"
+        serve_agent.sync_wake.clear()
+        with mock.patch.object(serve_agent, "connect_one", return_value=False):
+            post("/api/login?target=google")
+            expect("cancelled approval never reports success", serve_agent.repair["state"] == "failed"
+                   and not serve_agent.sync_wake.is_set() and "google" in serve_agent.unavailable())
+
+    return failures
+
+
+def calendar_fetch_tests() -> list[str]:
+    """Run the real hook and snapshot write with temporary state and synthetic events."""
+    import calendar_sync as cal
+    failures = []
+    fake = mock.Mock(binary="claude")
+    fake.name = "claude"
+    event = {"id": "meeting", "summary": "Private example",
+             "start": "2026-11-11T09:00:00+00:00", "end": "2026-11-11T10:00:00+00:00"}
+    with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+        root = Path(td)
+        stack.enter_context(mock.patch.multiple(cal, STORE=root / "cal", SEEN=root / "seen",
+                                               LOCK=root / "lock", _store_cache=None, _seen_cache=None))
+        stack.enter_context(mock.patch.multiple(settings, conf=lambda: SAMPLE_CFG, TMP_DIR=root))
+        stack.enter_context(mock.patch.object(AG, "pick", return_value=fake))
+        stack.enter_context(mock.patch.object(AG, "strict_mcp_flags", return_value=[]))
+        pages = []
+
+        def run(cmd, **kwargs):
+            opts = json.loads(cmd[cmd.index("--settings") + 1])
+            hook = opts["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+            target = Path(shlex.split(hook)[-1])
+            args, _ = json.JSONDecoder().raw_decode(kwargs["input"].partition(" with ")[2])
+            for extra, events, token in pages:
+                payload = json.dumps({"items": events, "next_page_token": token})
+                saved = root / "response.json"
+                saved.write_text(json.dumps([{"type":"text", "text": payload}]))
+                source = {"tool_name": cal.TOOL, "tool_input": dict(args, **extra),
+                          "tool_response": f"saved to {saved}"}
+                with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(source))), \
+                        mock.patch.object(sys, "stdout", io.StringIO()) as output:
+                    cal._calendar_hook(target)
+                    msg = json.loads(output.getvalue())["hookSpecificOutput"]["updatedMCPToolOutput"]
+                    if json.loads(msg) != {"next_page_token": token}:
+                        failures.append("calendar hook sent more than pagination data to the model")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        stack.enter_context(mock.patch.object(cal.subprocess, "run", side_effect=run))
+        pages[:] = [({}, [event], None), ({"page_size": 50}, [event], "more")]
+        if cal.fetch().get("events") != 1 or not cal.seen_at():
+            failures.append("complete first calendar read lost to incomplete retry")
+        before = (cal.STORE.read_bytes(), cal.SEEN.read_bytes())
+        for invalid in ({"page_token":"other"}, {"time_max":"other"}, {"calendar_id":"other"}, {"q":"filtered"}):
+            pages[:] = [({}, [event], "more"), (invalid, [], None)]
+            if not cal.fetch().get("error") or (cal.STORE.read_bytes(), cal.SEEN.read_bytes()) != before:
+                failures.append("unmatched calendar traversal advanced the heartbeat or cleared a snapshot")
+        pages[:] = [({}, [event], "more"), ({"page_token":"more"}, [dict(event, id="other")], None)]
+        if cal.fetch().get("events") != 2:
+            failures.append("calendar fetch did not join matching pages")
+        pages[:] = [({}, [], None)]
+        if cal.fetch().get("events") != 0 or cal.load_raw().get("events") != []:
+            failures.append("verified empty calendar did not clear stale events")
+        cal.STORE.unlink()
+        if cal.seen_at() or not cal.stale_for_sweep():
+            failures.append("a heartbeat survived the loss of its calendar snapshot")
     return failures
 
 
 def main() -> int:
-    bad = run_tests()
+    bad = run_tests() + calendar_fetch_tests()
     if bad:
         for ln in bad:
             print(ln)

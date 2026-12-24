@@ -297,7 +297,7 @@ def _check_quoting_and_secrets() -> list[str]:
     finally:
         launchd.ROOT = orig_root
     brief_cmd = brief_plist["ProgramArguments"][-1]
-    if "refresh >>" not in brief_cmd or "'\"'\"'" not in brief_cmd:
+    if "sync >>" not in brief_cmd or "'\"'\"'" not in brief_cmd:
         bad.append(f"launchd brief command did not shlex-quote apostrophe path: {brief_cmd!r}")
     hook_conf = agent.Claude().settings("refresh")
     pre_cmd = hook_conf["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -696,7 +696,8 @@ def _check_quick_edit_and_mcp_and_agent() -> list[str]:
 
     # agent.blockers() must call mcp_states() once (not twice) when tools_ready fails.
     state_calls.clear()
-    with mock.patch.object(agent, "tools_ready", return_value=(False, "missing tools")):
+    with mock.patch.object(doctor, "check_network", return_value={"status": "ok"}), \
+            mock.patch.object(agent, "tools_ready", return_value=(False, "missing tools")):
         missing, _msg = agent.blockers(_FakeKind())
     if missing != ["asana"] or len(state_calls) != 1:
         bad.append(f"agent.blockers called mcp_states {len(state_calls)} times (missing={missing})")
@@ -999,9 +1000,149 @@ def _check_serve_decomposition_and_flock() -> list[str]:
     return bad
 
 
+def _check_bundled_files() -> list[str]:
+    import check
+    bad = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        core = root / "core"
+        core.mkdir()
+        manifest = core / ".bundle-files"
+        (core / "check.py").touch()
+        manifest.write_text("core/check.py\n")
+        with mock.patch.object(check.subprocess, "run", side_effect=AssertionError("Git unavailable")):
+            if check.distribution_files(root) != ["core/check.py"]:
+                bad.append("installed manifest was ignored")
+            for extra in ("../outside", "core/missing", str(core / "check.py")):
+                manifest.write_text("core/check.py\n" + extra + "\n")
+                try:
+                    check.distribution_files(root)
+                except ValueError:
+                    continue
+                bad.append("invalid inventory entry accepted")
+    return bad
+
+
+def _check_handoff() -> list[str]:
+    import subprocess
+    import serve_ai as ai
+    import scout
+    import handoff_hook
+    from contextlib import ExitStack
+    from urllib.parse import unquote
+
+    bad = []
+    job = {"id": 7, "state": "todo", "title": "SensitiveTitle",
+           "draft": {"body_en": "SelectedDraft", "target": "Review"},
+           "drafts": [{"body_en": "OtherDraft", "target": "Other"}],
+           "prepared": {"built_at": "2026-01-01", "files": [{"path": "PrivateFile"}]}}
+    t = {"ref": "ABC", "id": "12", "items": [job, {"id": 8, "title": "OtherJob"}],
+         "events": [{"on": "2026-01-02", "what": "NewFinding"}],
+         "prep": {"script": "SpeakingLines"}}
+    b = {"tickets": [t], "script": {"for_date": "2026-01-03"}}
+    base = {"ref": "item:7", "draft": 1, "question": "UniqueQuestion",
+            "follow_up": "PreviousAnswer", "mode": "work", "target": "chatgpt"}
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        def patch(obj, key, **kwargs):
+            return stack.enter_context(mock.patch.object(obj, key, **kwargs))
+        stack.enter_context(mock.patch.object(ai.settings, "TMP_DIR", tmp))
+        loader = patch(ai.mcp_server.B, "load", return_value=b)
+        patch(scout, "load_seen", return_value={"pending_since": "now"})
+        run = patch(subprocess, "run")
+        patch(ai.ide, "find", return_value="/Mock/Grok.app")
+        patch(ai.ide, "info", return_value={"scheme": "cursor", "name": "Grok Build"})
+        patch(ai, "_find_claude_app", return_value="/Mock/Claude.app")
+        patch(ai, "_find_claude_cli", return_value="/Mock/claude")
+        patch(ai, "_find_codex_app", return_value="/Mock/Codex.app")
+        blocked = patch(ai, "_claude_links_blocked", return_value=False)
+        server = ai.mcp_server
+        rev = server._app_revision()
+        result = server._call_tool_full("dandori_app_state", {"revision":rev})
+        if not result["structuredContent"].get("unchanged") or loader.called:
+            bad.append("idle host refresh reloaded the board")
+        result = server._call_tool_full("dandori_board", {"focus":"7", "draft":1})
+        if loader.call_count != 1 or result["structuredContent"]["board"]["revision"] != rev:
+            bad.append("widget and focused context used different reads")
+        for action in ({"item_id":7}, {"item_id":7, "verb":"invalid"},
+                       {"item_id":7,"verb":"draft","number":-1}, {"verb":"done","item_id":"--rebuild"}):
+            try:
+                server._call_tool_full("dandori_tick", action)
+                bad.append("MCP accepted an invalid job action")
+            except ValueError:
+                pass
+        for override in ({"target": "oops"}, {"draft": 3}, {"draft": -1}, {"draft": True},
+                         {"draft": 1.2}, {"ref": "item:99"}, {"ref": ""}, {"mode": "unknown"}):
+            if ai.open_in_ai({**base, **override})[0] != 400:
+                bad.append("invalid handoff accepted: " + str(override))
+        for target in ai.PORTABLE:
+            loader.reset_mock()
+            code, result = ai.open_in_ai({**base, "target": target, "images": [{"data": "local-only"}]})
+            brief = result.get("brief", "")
+            if (code != 200 or result.get("opened") or not result.get("portable")
+                    or loader.call_count != 1 or brief.count("UniqueQuestion") != 1
+                    or any(word in brief for word in ("PrivateFile", "OtherDraft", "OtherJob", "local-only", str(ROOT)))
+                    or any(word not in brief for word in ("SelectedDraft", "PreviousAnswer", "NewFinding",
+                                                         "Recheck", "Sync pending", "Screenshots"))):
+                bad.append("wrong scope, stale signal, image or request in " + target)
+        _, script = ai.open_in_ai({**base, "draft": 0, "mode": "script", "ref": "ticket:ABC"})
+        if "SpeakingLines" not in script["brief"] or "2026-01-03" not in script["brief"]:
+            bad.append("speaking context omitted")
+        if run.called or list(tmp.iterdir()):
+            bad.append("portable or invalid request launched a process or saved data")
+
+        paths = set()
+        for target, prefix in (("cursor", "cursor://"), ("claude-desktop", "claude://"),
+                               ("codex", "codex://"), ("claude-code", "Terminal")):
+            run.reset_mock()
+            loader.reset_mock()
+            code, result = ai.open_in_ai({**base, "target": target})
+            ctx = Path(result["context_file"])
+            paths.add(ctx)
+            if (code != 200 or not result["opened"] or loader.call_count != 1 or
+                    stat.S_IMODE(ctx.stat().st_mode) != 0o600 or
+                    ctx.read_text().count("UniqueQuestion") != 1):
+                bad.append("invalid local context for " + target)
+            cmd = unquote(str(run.call_args))
+            if target == "claude-code":
+                script_file = next(tmp.glob("*.command"))
+                cmd += script_file.read_text()
+                if stat.S_IMODE(script_file.stat().st_mode) != 0o700:
+                    bad.append("Terminal script permissions")
+            if (prefix not in cmd or ctx.name not in cmd or
+                    any(x in cmd for x in ("SensitiveTitle", "UniqueQuestion", "SelectedDraft"))):
+                bad.append("unsafe or incorrectly routed launch " + target)
+        if len(paths) != 4 or (tmp / "ai-pending.json").exists():
+            bad.append("handoffs may overwrite one another")
+        blocked.return_value = True
+        run.reset_mock()
+        _, reply = ai.open_in_ai({**base, "target": "claude-desktop"})
+        if not reply["fallback_copy"] or "claude://" in str(run.call_args_list):
+            bad.append("managed deep link preference ignored")
+        run.side_effect = subprocess.CalledProcessError(1, ["open"])
+        _, reply = ai.open_in_ai({**base, "target": "codex"})
+        if reply["opened"] or not reply["fallback_copy"]:
+            bad.append("failed app launch reported success")
+        before = handoff_hook._recorded("item:7")
+        handoff_hook.remember_session("item:7", "../invalid", "terminal")
+        if not before or handoff_hook._recorded("item:7") != before:
+            bad.append("session registry accepted invalid ID")
+        old = next(iter(paths))
+        os.utime(old, (1, 1))
+        keep = tmp / "ai-personal.md"
+        keep.touch()
+        os.utime(keep, (1, 1))
+        ai._expire_handoffs(time.time())
+        if old.exists() or not keep.exists():
+            bad.append("handoff cleanup did not respect file scope")
+    return bad
+
+
 def main() -> int:
     problems = (
         _check_io_util()
+        + _check_bundled_files()
+        + _check_handoff()
         + _check_saved_file_boundaries()
         + _check_path_traversal_guards()
         + _check_quoting_and_secrets()

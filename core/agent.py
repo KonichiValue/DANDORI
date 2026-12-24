@@ -471,8 +471,6 @@ class Claude(Kind):
         ):
             env.pop(var, None)
         env.update(self.mcp_env)
-        # A headless run never claims an Open in Claude Code handoff
-        # (`handoff_hook.py`); that belongs to the session the owner opened.
         env["DANDORI_HEADLESS"] = "1"
         pypath = str(settings.CORE)
         if env.get("PYTHONPATH"):
@@ -743,10 +741,12 @@ class Claude(Kind):
             low = rest.lower()
             if "needs authentication" in low:
                 states[name.strip()] = "needs-auth"
-            elif "connected" in low:
-                states[name.strip()] = "connected"
-            elif "failed" in low or "error" in low:
+            elif re.search(r"\b(failed|error|disconnected|not connected|disabled)\b", low):
                 states[name.strip()] = "failed"
+            elif re.search(r"\bconnected\b", low):
+                states[name.strip()] = "connected"
+        if out.returncode and not states:
+            raise subprocess.SubprocessError("Connection check failed")
         return states
 
     def login_args(self, what: str) -> list[str]:

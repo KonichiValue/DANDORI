@@ -12,6 +12,7 @@
 #   DANDORI ask REF "..."    same thing about a whole ticket
 #   DANDORI ask day "..."    about the day rather than one job, answered in numbers
 #   DANDORI refresh          sweep every open ticket and thread, rebuild, open
+#   DANDORI sync             request an incremental check through the running desk
 #   DANDORI scout            run the fast Haiku delta scout (--status for watermarks)
 #   DANDORI targets          list all Refresh & Delta sync targets (--json)
 #   DANDORI prep             sweep, then write the next meeting's script
@@ -102,21 +103,19 @@ serve_url() {
   # The server renders the page on every load and gives the Refresh button
   # somewhere to send its click. Start it once, reuse it after that.
   local health
-  health="$(curl -fsS --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)" || {
+  health="$(curl -q --noproxy 127.0.0.1 -fsS --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)" || {
     mkdir -p "$LOGS_DIR"
     nohup python3 "$REPO/core/serve.py" --port "$PORT" >>"$LOGS_DIR/serve.log" 2>&1 &
     for _ in {1..25}; do
       sleep 0.2
-      health="$(curl -fsS --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)" && break
+      health="$(curl -q --noproxy 127.0.0.1 -fsS --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null)" && break
     done
   }
   [[ -n "$health" ]] || return 1
-  # The key is on disk, never in /health, so a page that rebinds its name to
-  # this Mac cannot ask the server for it.
-  local key
-  key="$(python3 -c 'import json, settings; print(json.load(open(settings.STATE_DIR / "serve.json"))["key"])' 2>/dev/null)"
-  [[ -n "$key" ]] || return 1
-  print -r -- "http://127.0.0.1:$PORT/?k=$key"
+  # The local page embeds its own session key. Keep it out of browser history,
+  # terminal output, shell variables, process arguments and the environment.
+  [[ -s "$STATE_DIR/serve.json" ]] || return 1
+  print -r -- "http://127.0.0.1:$PORT/"
 }
 
 page() {
@@ -149,7 +148,7 @@ ask() {
   # The same ask the page makes, from a terminal. It goes through the server so
   # both places share one lock and one record: whatever is asked here is on the
   # card next time the page is opened, and the other way round.
-  local what="${1:-}" question="${2:-}" ref url key
+  local what="${1:-}" question="${2:-}" ref
   [[ -n "$what" && -n "$question" ]] || {
     print -u2 "usage: $CMD ask <job number, ticket, or day> \"your question\""
     return 1
@@ -161,30 +160,26 @@ ask() {
     (day|desk|board|all) ref="board" ;;
     (*) ref="ticket:$what" ;;
   esac
-  url="$(serve_url)" || { print -u2 "DANDORI server would not start"; return 1 }
-  key="${url##*k=}"
+  serve_url >/dev/null || { print -u2 "DANDORI server would not start"; return 1 }
 
   local out
-  out="$(REF="$ref" Q="$question" PORT="$PORT" KEY="$key" ASKS="$ASKS" \
+  out="$(REF="$ref" Q="$question" ASKS="$ASKS" \
     python3 - <<'PY'
-import json, os, sys, time, urllib.error, urllib.request
+import json, os, sys, time
+from desk_client import desk_request
 
-base = "http://127.0.0.1:%s" % os.environ["PORT"]
-key = os.environ["KEY"]
-body = json.dumps({"ref": os.environ["REF"], "question": os.environ["Q"]}).encode()
-req = urllib.request.Request(
-    f"{base}/api/ask?k={key}", data=body,
-    headers={"Content-Type": "application/json"})
 try:
-    started = json.load(urllib.request.urlopen(req, timeout=10))
-except urllib.error.HTTPError as exc:
-    print(json.load(exc).get("error", exc.reason), file=sys.stderr)
-    raise SystemExit(1)
+    started = desk_request("ask", {"ref": os.environ["REF"], "question": os.environ["Q"]})
+except (OSError, ValueError) as exc:
+    raise SystemExit(str(exc))
 
 said = ""
 while True:
     time.sleep(3)
-    state = json.load(urllib.request.urlopen(f"{base}/api/status?k={key}", timeout=10))
+    try:
+        state = desk_request("status")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc))
     if state["state"] != "running":
         break
     if state["message"] != said:
@@ -214,9 +209,8 @@ run_agent() {
   # dropped stream was a dead morning brief.
   local job="${1:t:r}"   # core/prompts/refresh.md -> refresh, matching config.json
   job="${job#prompt-}"
-  local url
-  if url="$(serve_url)"; then
-    run_on_server "$job" "${url##*k=}" "$2"
+  if serve_url >/dev/null; then
+    run_on_server "$job" "$2"
     return $?
   fi
   print -u2 "DANDORI server would not start, so this runs without its retries"
@@ -224,26 +218,17 @@ run_agent() {
 }
 
 run_on_server() {
-  # $1 is refresh or prep, $2 the server key, $3 what to print while it works.
-  JOB="$1" KEY="$2" PORT="$PORT" LOGS="$LOGS_DIR" SAY="$3" python3 - <<'PY'
-import json, os, sys, time, urllib.error, urllib.request
+  # $1 is refresh or prep, $2 what to print while it works.
+  JOB="$1" LOGS="$LOGS_DIR" SAY="$2" python3 - <<'PY'
+import os, sys, time
 from datetime import datetime
+from desk_client import desk_request
 
-base = "http://127.0.0.1:%s" % os.environ["PORT"]
-key, kind = os.environ["KEY"], os.environ["JOB"]
-
-
-def status():
-    return json.load(urllib.request.urlopen(f"{base}/api/status?k={key}", timeout=10))
-
-
-req = urllib.request.Request(f"{base}/api/{kind}?k={key}", data=b"{}",
-                             headers={"Content-Type": "application/json"})
+kind = os.environ["JOB"]
 try:
-    urllib.request.urlopen(req, timeout=10)
-except urllib.error.HTTPError as exc:
-    print(json.load(exc).get("message") or exc.reason, file=sys.stderr)
-    raise SystemExit(1)
+    desk_request(kind, {})
+except (OSError, ValueError) as exc:
+    raise SystemExit(str(exc))
 print(os.environ["SAY"], flush=True)
 print("(Ctrl-C stops watching; the run carries on and the page shows it.)", file=sys.stderr)
 
@@ -255,7 +240,7 @@ while True:
         print("\nstopped watching; the run carries on, see the page", file=sys.stderr)
         raise SystemExit(130)
     try:
-        state = status()
+        state = desk_request("status")
     except (OSError, ValueError):
         quiet += 1
         if quiet > 20:
@@ -303,7 +288,7 @@ PY
 
 run_direct() {
   local job="${1:t:r}"
-  rm -f "$TMP_DIR"/*.json(N) tmp/*.json(N)  # a dead run's unapplied patch; see serve.run_agent
+  rm -f "$TMP_DIR/patch.json" tmp/patch.json  # preserve any pending scout handoff
   job="${job#prompt-}"
 
   local why
@@ -359,7 +344,24 @@ os.execvpe(cmd[0], cmd, kind.env())
 ' "$job"
 }
 
+# Older installed morning agents still invoke "refresh". Keep explicit
+# terminal refreshes full while routing the weekday job through the same queue.
+if [[ "${1:-}" == refresh && "${XPC_SERVICE_NAME:-}" == com.DANDORI.brief ]]; then
+  set -- sync
+fi
+
 case "${1:-}" in
+  sync)
+    serve_url >/dev/null || { print -u2 "DANDORI server would not start"; exit 1 }
+    python3 - <<'PY_SYNC'
+import json
+from desk_client import desk_request
+try:
+    print(json.dumps(desk_request("scout?force=1", {})))
+except (OSError, ValueError) as exc:
+    raise SystemExit(str(exc))
+PY_SYNC
+    ;;
   "")            python3 "$REPO/core/tick.py"; page ;;
   s|st|status)   python3 "$REPO/core/tick.py" ;;
   refresh|r)
@@ -412,7 +414,7 @@ case "${1:-}" in
       python3 "$REPO/core/setup.py"
     else
       url="$(serve_url)" || { python3 "$REPO/core/setup.py"; exit $? }
-      setup_url="${url%%/\?*}/setup"
+      setup_url="${url%/}/setup"
       print -r -- "Setup page: $setup_url"
       open_target "$setup_url"
     fi ;;

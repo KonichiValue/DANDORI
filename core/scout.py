@@ -115,7 +115,7 @@ def last_checked_at(board: dict | None = None) -> str:
                 b_at = m.group(1)
         except OSError:
             pass
-    s_at = str(load_seen().get("checked_at") or "")
+    s_at = str(load_seen().get("verified_clean_at") or "")
     return max(b_at, s_at) if (b_at and s_at) else (s_at or b_at)
 
 
@@ -261,7 +261,8 @@ def _sync_seen_with_board(b: dict, seen: dict) -> dict:
     swept_canvas = dict(seen.get("swept_canvas_hash") or {})
     swept_email = set(seen.get("swept_email_ids") or [])
 
-    if b_checked and b_checked != prev_b:
+    current, previous = _parse_iso(b_checked), _parse_iso(prev_b)
+    if current and (not previous or current > previous):
         swept_mod.update(seen.get("pending_asana_mod") or {})
         swept_slack.update(seen.get("pending_slack_keys") or [])
         swept_canvas.update(seen.get("pending_canvas_hash") or {})
@@ -271,6 +272,7 @@ def _sync_seen_with_board(b: dict, seen: dict) -> dict:
         seen["pending_canvas_hash"] = {}
         seen["pending_email_ids"] = []
         seen["board_checked_at"] = b_checked
+        seen.pop("pending_since", None)
 
     # Bound state size over months of running.
     if len(swept_mod) > 400:
@@ -596,6 +598,17 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
             "args": {"canvas_id": cid},
         })
 
+    # Busy channels otherwise keep repeating yesterday's first page. Bound
+    # every search with the actual board checkpoint, never a probe attempt.
+    # This includes the diff's entire four-minute overlap plus six minutes
+    # for clock skew. Thread reads retain their independent last_at cursors.
+    checkpoint = _parse_iso(checked)
+    if checkpoint and checkpoint <= settings.now():
+        after = str(int(checkpoint.timestamp()) - 600)
+        for q in queries:
+            if q["tool"] == "mcp__slack__slack_search_public_and_private":
+                q["args"]["after"] = after
+
     # 6. Email: lightweight read-only Gmail search for client-domain emails (1 call).
     mcps = targets.configured_mcps()
     gmail_q, _ = targets.email_query(gate_base, overlap_secs=overlap)
@@ -671,9 +684,19 @@ def _run_hook() -> int:
         if saved:
             disk_raw = compact.read_saved_file(saved.group(1))
             raw = disk_raw or ""
-        # Keep empty data/results arrays distinct from a malformed response.
-        if not tool.endswith(("__search_tasks", "__notion-query-meeting-notes")):
-            raw = compact.compact_text(raw, tool=tool, tool_input=tool_input)
+        # Compaction drops null assignees, empty memberships and empty result
+        # arrays. They distinguish a valid quiet read from an incomplete one.
+        if not tool.endswith(("__search_tasks", "__get_task", "__gmail_search_messages",
+                              "__notion-query-meeting-notes")):
+            compacted = compact.compact_text(raw, tool=tool, tool_input=tool_input)
+            # Keep explicit empty Slack collections distinguishable from an
+            # unrelated response. The model only receives "ok" in either case.
+            if tool.startswith("mcp__slack__"):
+                obj = _unwrap_json(raw)
+                if isinstance(obj, dict) and any(obj.get(k) in ([], "") for k in (
+                        "messages", "results", "markdown_content", "content")):
+                    compacted = raw
+            raw = compacted
         io_util.ensure_private_dir(out_dir)
         fname = f"{time.time_ns()}-{os.getpid()}.json"
         io_util.atomic_write_text(
@@ -697,7 +720,34 @@ def _query_sig(tool: str, args: dict) -> tuple[str, str]:
     # Keep every filter in the signature, especially the room and date.
     normalized = {k: str(v) if isinstance(v, int) and not isinstance(v, bool) else v
                   for k, v in args.items() if v is not None}
+    # Slack accepts a filter-only search as either the legacy query or the
+    # split filters field. A tool upgrade can change that spelling for every
+    # channel at once. Never collapse additional terms, dates or mixed forms.
+    if tool == "mcp__slack__slack_search_public_and_private":
+        filters = normalized.get("filters")
+        if isinstance(filters, str) and filters and "query" not in normalized:
+            normalized["query"] = normalized.pop("filters")
+            if normalized.get("keywords") == []:
+                normalized.pop("keywords")
+            if normalized.get("natural_language_query") == "":
+                normalized.pop("natural_language_query")
     return tool, json.dumps(normalized, sort_keys=True)
+
+
+def _match_call(index: dict, tool: str, args: dict) -> dict:
+    matches = index.get(_query_sig(tool, args))
+    # Older tools only expose date modifiers. A complete result for that
+    # wider period covers the interval too. Never accept a narrower time
+    # window, additional terms or a subsequent page in place of this one.
+    if not matches and tool == "mcp__slack__slack_search_public_and_private" and "after" not in args:
+        for candidates in index.values():
+            if not candidates or candidates[0]["tool"] != tool:
+                continue
+            expected = candidates[0]["args"]
+            if "after" in expected and _query_sig(tool, {**args, "after": expected["after"]}) == _query_sig(tool, expected):
+                matches = candidates
+                break
+    return matches.pop(0) if matches else {"tag": tool, "tool": tool, "args": args}
 
 
 def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None) -> tuple[list[tuple[dict, str]], dict]:
@@ -711,6 +761,7 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
     call_map: dict[str, dict] = {}
     paired: list[tuple[dict, str]] = []
     msg_usage: dict[str, dict] = {}
+    total_usage = None
     errors: list[str] = []
 
     for raw_line in stdout.splitlines():
@@ -722,6 +773,8 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
         except ValueError:
             continue
         rtype = row.get("type")
+        if rtype == "result" and isinstance(row.get("usage"), dict):
+            total_usage = row["usage"]
         if rtype == "assistant":
             msg = row.get("message") or {}
             mid = str(msg.get("id") or f"turn-{len(msg_usage)}")
@@ -740,9 +793,7 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
                 if not tname.startswith("mcp__"):
                     continue
                 inp = part.get("input") or {}
-                sig = _query_sig(tname, inp)
-                q_list = by_sig.get(sig)
-                q_meta = q_list.pop(0) if q_list else {"tag": tname, "tool": tname, "args": inp}
+                q_meta = _match_call(by_sig, tname, inp)
                 call_map[str(part.get("id") or "")] = q_meta
         elif rtype == "user" and hook_dir is None:
             for part in (row.get("message") or {}).get("content") or []:
@@ -781,9 +832,7 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
                 continue
             tname = str(rec.get("tool") or "")
             inp = rec.get("input") or {}
-            sig = _query_sig(tname, inp)
-            q_list = by_sig_hook.get(sig)
-            q_meta = q_list.pop(0) if q_list else {"tag": tname, "tool": tname, "args": inp}
+            q_meta = _match_call(by_sig_hook, tname, inp)
             paired.append((q_meta, str(rec.get("raw") or "")))
 
     usage = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 0}
@@ -791,6 +840,8 @@ def _parse_stream(stdout: str, queries: list[dict], hook_dir: Path | None = None
         for k in usage:
             usage[k] += u[k]
 
+    if total_usage:
+        usage.update({k: int(total_usage[k]) for k in usage if isinstance(total_usage.get(k), int)})
     return paired, {"usage": usage, "errors": errors, "calls": len(paired), "turns": len(msg_usage)}
 
 
@@ -861,7 +912,7 @@ def _task_proj_gids(task: dict) -> set[str]:
 
 def _parse_slack_search_blocks(results_text: str) -> list[dict]:
     """Parse Slack detailed search output into structured message dicts."""
-    if not results_text or "No results found" in results_text:
+    if not results_text or results_text.strip().startswith("No results found"):
         return []
     blocks = re.split(r"\n*### Result \d+ of \d+\n", results_text)
     out: list[dict] = []
@@ -900,7 +951,8 @@ def _parse_slack_search_blocks(results_text: str) -> list[dict]:
 def _parse_channel_messages(messages_text: str, channel_id: str) -> list[dict]:
     """Parse `slack_read_channel` output (detailed or concise) into message dicts."""
     text = str(messages_text or "").strip()
-    if not text or re.fullmatch(r"Channel:\s*[^\n]+", text):
+    if (not text or re.fullmatch(r"Channel:\s*[^\n]+", text)
+            or re.match(r"(?i)^no (?:channel )?messages\b", text)):
         return []
     out: list[dict] = []
     if "--- Message " in text or "Message TS:" in text:
@@ -935,6 +987,49 @@ def _parse_channel_messages(messages_text: str, channel_id: str) -> list[dict]:
     return out
 
 
+def _complete_slack(tool: str, raw: str, obj: dict | list | None) -> bool:
+    """Only count Slack payloads the diff can interpret, including explicit silence."""
+    data = obj if isinstance(obj, dict) else {}
+    if data.get("ok") is False:
+        return False
+    page = data.get("pagination_info")
+    if isinstance(page, dict):
+        if page and (page.get("has_more") is not False or page.get("next_cursor")):
+            return False
+    elif page and not re.search(r"no more (?:messages|results|pages)|^page 1 of 1\b", str(page), re.I):
+        return False
+    if tool.endswith("__slack_read_canvas"):
+        if obj is None:
+            return bool(re.search(r"(?m)^\s*(?:#{1,6}|[-*>])\s+\S", raw))
+        return any(isinstance(data.get(k), str) for k in ("markdown_content", "content"))
+    search = tool.endswith("__slack_search_public_and_private")
+    body = data.get("results" if search else "messages") if obj is not None else raw
+    if body == [] or body == "":
+        return True
+    if not isinstance(body, str):
+        return False
+    body = body.strip()
+    if search:
+        # Slack may retain a heading even if the query itself was redacted.
+        if re.fullmatch(r"(?i)(?:# Search Results for:[^\n]*\n\s*)?no (?:search )?results found\.?", body):
+            return True
+        # A clipped search can still have a valid first hit. The remaining
+        # results must be read before advancing the shared watermark.
+        rows = re.findall(r"(?m)^### Result (\d+) of (\d+)$", body)
+        return (bool(rows) and all(row == (str(n), str(len(rows))) for n, row in enumerate(rows, 1))
+                and len(_parse_slack_search_blocks(body)) == len(rows))
+    if tool.endswith("__slack_read_channel"):
+        return bool(re.match(r"(?i)^(?:channel:|no (?:channel )?messages\b|--- message )", body)
+                    or re.search(r"Message TS:\s*\d+\.\d+", body))
+    if tool.endswith("__slack_read_thread"):
+        count = re.match(r"^=== NEW THREAD REPLIES \((\d+)\) ===", body)
+        if count:
+            return int(count[1]) == len(re.findall(r"(?m)^Message TS:\s*\d+(?:\.\d+)?", body))
+        return bool(re.match(r"(?i)^(?:no new replies|no thread mess|thread:|=== (?:new )?thread )", body)
+                    or re.search(r"Message TS:\s*\d+\.\d+", body))
+    return False
+
+
 def _complete_read(query: dict, text: str) -> bool:
     """A missing hook, error or partial search cannot verify a source."""
     raw = text.strip()
@@ -950,11 +1045,25 @@ def _complete_read(query: dict, text: str) -> bool:
         row = obj.get("data", obj) if isinstance(obj, dict) else None
         return (isinstance(row, dict) and str(row.get("gid")) == query["tag"].split(":")[1]
                 and all(k in row for k in ("assignee", "completed", "memberships", "custom_fields")))
+    if query["tag"] == "gmail_client":
+        return isinstance(obj, list) or (isinstance(obj, dict)
+                and not any(obj.get(k) for k in ("nextPageToken", "next_page_token", "has_more"))
+                and (any(isinstance(obj.get(k), list) for k in ("messages", "items", "results"))
+                     or obj.get("resultSizeEstimate") == 0))
+    if isinstance(obj, dict):
+        metadata = obj.get("response_metadata")
+        if (obj.get("has_more") or obj.get("next_cursor")
+                or (isinstance(metadata, dict) and metadata.get("next_cursor"))):
+            return False
+    if query["tool"].startswith("mcp__slack__"):
+        return _complete_slack(query["tool"], raw, obj)
     if query["tag"].startswith("notion_notes:"):
         return isinstance(obj, dict) and isinstance(obj.get("results"), list)
-    if query["tag"].startswith("thread:") and isinstance(obj, dict):
-        return "messages" in obj
-    return True
+    if query["tag"].startswith("internal:"):
+        row = obj.get("data", obj) if isinstance(obj, dict) else None
+        return (isinstance(row, dict) and str(row.get("gid")) == query["tag"].rsplit(":", 1)[1]
+                and bool(row.get("modified_at")))
+    return False
 
 
 def posted_since_sweep(b: dict) -> list[dict]:
@@ -1293,8 +1402,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
             msg_text = str((obj.get("messages") or "") if isinstance(obj, dict) else raw_text).strip()
             if (
                 msg_text
-                and not msg_text.startswith("no new replies")
-                and "No thread mess" not in msg_text
+                and not re.match(r"(?i)^(?:no new replies|no thread mess)", msg_text)
                 and "=== THREAD REPLIES (0 total) ===" not in msg_text
             ):
                 tmeta = meta["thread_meta"].get(tag, {})
@@ -1371,7 +1479,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                 slack_messages.append({"source": tag, **h})
 
         elif tag == "slack_lead_dm":
-            msg_text = str(obj.get("messages") if isinstance(obj, dict) else raw_text)
+            msg_text = str((obj.get("messages") or "") if isinstance(obj, dict) else raw_text)
             ch_id = str(q_meta["args"].get("channel_id") or "")
             for m_item in _parse_channel_messages(msg_text, ch_id):
                 if m_item["key"] in swept_slack:
@@ -1475,7 +1583,6 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
         now.weekday() < 5
         and now.hour >= 8
         and str((b.get("brief") or {}).get("for_date") or "") != today
-        and seen.get("brief_triggered_for") != today
     )
 
     posted = posted_since_sweep(b)
@@ -1549,7 +1656,6 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
             "swept_slack": _recent_slack(swept_slack),
             "swept_canvas": swept_canvas,
             "swept_email": sorted(swept_email)[-200:],
-            "brief_date": today if brief_missing else seen.get("brief_triggered_for", ""),
         },
     }
 
@@ -1562,22 +1668,53 @@ def _log_run(outcome: str, took: float, stats: dict) -> None:
             fh.write(
                 f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{outcome}\t{took:.1f}s\t"
                 f"calls={stats.get('calls', 0)}\tin={u.get('input_tokens', 0)}\t"
-                f"cache={u.get('cache_read_input_tokens', 0)}\tout={u.get('output_tokens', 0)}\n"
+                f"write={u.get('cache_creation_input_tokens', 0)}\tcache={u.get('cache_read_input_tokens', 0)}\tout={u.get('output_tokens', 0)}\n"
             )
     except OSError:
         pass
+
+
+def call_prompt(queries: list[dict]) -> str:
+    """Send each full argument set once, without repeating long tool names."""
+    groups: dict[str, list[dict]] = {}
+    for q in queries:
+        groups.setdefault(q["tool"], []).append(q["args"])
+    return (
+        "Load the listed read-only MCP tools via one ToolSearch select. In one parallel "
+        "turn execute EVERY call, one per argument object in each tool's array. "
+        "Use the exact arguments. No extra queries, file reads or summaries. Reply DONE.\n"
+        + json.dumps(groups, ensure_ascii=False, separators=(",", ":")) + "\n"
+    )
+
+
+# A full review requested immediately after a quiet scout may reuse its exact
+# coverage, but must never move the read boundary forward or reuse partial data.
+_recent: tuple = ()
+
+
+def _inputs() -> tuple:
+    def sig(path):
+        try:
+            st = path.stat()
+            return path, st.st_mtime_ns, st.st_size
+        except OSError:
+            return path, None
+    return (settings.now().date(), sig(B.BOARD), sig(settings.CONFIG),
+            sig(calendar_sync.STORE), sig(Path.home() / ".claude.json"))
 
 
 def check(
     timeout: int = 180,
     on_proc: Callable[[subprocess.Popen | None], None] | None = None,
     always_write_delta: bool = False,
+    check_calendar: bool = True,
 ) -> dict:
     """Run Stage 1 scout now. Writes `scout-seen.json` (quiet) or `tmp/delta.json` (changed).
 
     When `always_write_delta` is true (used by scout-backed Full Refresh), `tmp/delta.json`
     is written even on a quiet pass so Stage 2 receives the verified-clean watermarks and
     checked thread URLs without repeating ~60 read-only MCP polling calls."""
+    global _recent
     import agent  # noqa: E402
 
     if not B.BOARD.exists():
@@ -1601,9 +1738,17 @@ def check(
         if kind is None or kind.name != "claude":
             return {"error": "Claude Code is not available"}
 
-        if calendar_sync.due() or calendar_sync.stale_for_sweep():
+        if check_calendar and (calendar_sync.due() or calendar_sync.stale_for_sweep()):
             calendar_sync.fetch()
 
+        inputs = _inputs()
+        if (always_write_delta and _recent and _recent[0] == inputs and not DELTA.exists()
+                and 0 <= began - _recent[1] <= 120
+                and load_seen().get("verified_clean_at") == _recent[2]["started_at"]):
+            io_util.ensure_private_dir(DELTA.parent)
+            io_util.atomic_write_text(DELTA, json.dumps(_recent[2], ensure_ascii=False), mode=0o600)
+            return {"changed": False, "reused": True, "calls": 0, "delta_path": str(DELTA)}
+        _recent = ()
         calendar_at = calendar_sync.load_raw().get("fetched_at", "")
         b = B.load(track_base=False)
         seen = _sync_seen_with_board(b, load_seen())
@@ -1689,18 +1834,7 @@ def check(
             for gone in disallowed:
                 cmd += ["--disallowedTools", gone]
 
-            call_lines = "\n".join(
-                f"{idx}. {q['tool']} with {json.dumps(q['args'], ensure_ascii=False)}"
-                for idx, q in enumerate(queries, 1)
-            )
-            prompt = (
-                "Execute ALL of the following read-only MCP tool calls in parallel in a single turn "
-                "(load them first via ToolSearch in one select call). "
-                "Do NOT read any saved files, do NOT run extra queries, and do NOT summarize the results. "
-                "As soon as the tool calls return, reply with only the single word DONE.\n\n"
-                f"{call_lines}\n"
-            )
-
+            prompt = call_prompt(queries)
             proc = subprocess.Popen(
                 cmd,
                 cwd="/tmp",
@@ -1722,7 +1856,7 @@ def check(
                 if on_proc:
                     on_proc(None)
 
-            if proc.returncode != 0 and not stdout.strip():
+            if proc.returncode != 0:
                 if agent.KEY_REFUSED_RE.search(f"{stdout}\n{stderr}"):
                     kind.forget_credential()
                 return {"error": f"scout exited {proc.returncode}: {(stderr or '')[-200:].strip()}"}
@@ -1741,6 +1875,7 @@ def check(
         retries = [q for q in queries if q["tag"] not in covered]
         analysis = analyze_results(b, seen, meta, complete)
         analysis["started_at"] = started_iso
+        retry_only = not analysis["changed"] and bool(retries)
         if retries:
             # Let the delta fetch missing sources alongside new notes. Never infer
             # reassignments from a failed census or mark an unread thread checked.
@@ -1761,6 +1896,7 @@ def check(
         seen["last_stats"] = {"took_secs": took, **stats["usage"], "calls": stats["calls"]}
 
         if not analysis["changed"]:
+            seen.pop("pending_since", None)
             seen["verified_clean_at"] = started_iso
             save_seen(seen)
             if always_write_delta:
@@ -1772,6 +1908,8 @@ def check(
                 )
             else:
                 DELTA.unlink(missing_ok=True)
+            if not always_write_delta and inputs == _inputs():
+                _recent = (inputs, began, analysis)
             _log_run("quiet", took, stats)
             return {
                 "changed": False,
@@ -1788,8 +1926,7 @@ def check(
         seen["pending_slack_keys"] = sorted(set(seen.get("pending_slack_keys") or []) | set(pending["slack_keys"]))
         seen["pending_canvas_hash"] = {**(seen.get("pending_canvas_hash") or {}), **pending["canvas_hash"]}
         seen["pending_email_ids"] = sorted(set(seen.get("pending_email_ids") or []) | set(pending["email_ids"]))
-        if pending["brief_date"]:
-            seen["brief_triggered_for"] = pending["brief_date"]
+        seen["pending_since"] = started_iso
         save_seen(seen)
 
         io_util.ensure_private_dir(DELTA.parent)
@@ -1837,6 +1974,7 @@ def check(
         return {
             "changed": True,
             "summary": summary,
+            "retry_only": sorted({q["tool"].split("__")[1] for q in retries}) if retry_only else [],
             "delta_path": str(DELTA),
             "checked_at": analysis["checked_at"],
             "took_secs": took,
@@ -1862,7 +2000,7 @@ def record_self_asana_mod(mods: dict[str, str]) -> None:
 
 
 def record_full_refresh(when_iso: str = "") -> None:
-    """Record a completed Full Refresh so `daily_full_refresh_due` knows today is covered."""
+    """Record a completed full reconciliation."""
     seen = load_seen()
     seen["last_full_refresh_at"] = when_iso or settings.now().isoformat(timespec="seconds")
     seen.pop("last_full_attempt_at", None)
@@ -1877,71 +2015,62 @@ def record_full_attempt(when_iso: str = "") -> None:
 
 
 def last_full_refresh_at() -> str:
-    """ISO timestamp of the newest completed Full Refresh (`refresh`), falling back
-    to `logs/refresh-YYYY-MM-DD.log` modification time when upgrading."""
-    seen = load_seen()
-    stamp = str(seen.get("last_full_refresh_at") or "").strip()
-    if stamp:
-        return stamp
-    logs_dir = settings.LOGS_DIR
-    if logs_dir.exists():
-        files = sorted(logs_dir.glob("refresh-20*.log"))
-        if files:
-            try:
-                mtime = files[-1].stat().st_mtime
-                return datetime.fromtimestamp(mtime, tz=settings.tz()).isoformat(timespec="seconds")
-            except OSError:
-                pass
-    return ""
+    # A log is created even for an aborted or partial run.
+    return str(load_seen().get("last_full_refresh_at") or "").strip()
+
+
+def pending_sync(checked: str, seen: dict) -> bool:
+    """A scout attempt is not a receipt for applying the changes."""
+    if DELTA.exists():
+        return True
+    old = _parse_iso(seen.get("board_checked_at"))
+    current = _parse_iso(checked)
+    if current and old and current > old:
+        return False
+    return bool(seen.get("pending_since") or any(seen.get(k) for k in (
+        "pending_asana_mod", "pending_slack_keys", "pending_canvas_hash", "pending_email_ids"
+    )))
 
 
 def daily_full_refresh_due(now: datetime | None = None) -> bool:
-    """True when a weekday morning has arrived (or >=22h have passed) without a
-    completed Full Refresh today.
-
-    A Delta Refresh collapses unchanged tickets to one line, so time-driven
-    checks (7-day client status comments, stalled CE builds, stale news pruning)
-    depend on one Full Refresh per workday even when the Mac was powered off at
-    `08:15` and booted later in the morning.
-    """
+    """Check daily for bootstrap, a long coverage gap or weekly board hygiene."""
     if settings.auto_sweep_mins() <= 0 or not B.BOARD.exists():
         return False
     now = now or settings.now()
     if now.weekday() >= 5 or not (8 <= now.hour < 20):
         return False
-    m_mins = _hhmm_mins(settings.morning_sweep() or "08:15")
-    if m_mins is None:
-        m_mins = 8 * 60 + 15
-    now_mins = now.hour * 60 + now.minute
-    last_dt = _parse_iso(last_full_refresh_at())
-    needs_today = now_mins >= m_mins and (last_dt is None or last_dt.date() < now.date())
-    needs_22h = last_dt is not None and (now - last_dt) >= timedelta(hours=22)
-    if not (needs_today or needs_22h):
+    start = _hhmm_mins(settings.morning_sweep() or "08:15")
+    if start is not None and now.hour * 60 + now.minute < start:
         return False
-    attempt_dt = _parse_iso(str(load_seen().get("last_full_attempt_at") or ""))
-    if attempt_dt is not None and (now - attempt_dt) < timedelta(minutes=30):
+    seen = load_seen()
+    attempt = _parse_iso(str(seen.get("last_full_attempt_at") or ""))
+    if attempt and now - attempt < timedelta(minutes=30):
         return False
-    return True
+    last = _parse_iso(last_full_refresh_at())
+    verified = _parse_iso(last_checked_at())
+    return (not last or not verified or (now.date() - last.date()).days >= 7
+            or now - verified >= timedelta(days=3))
 
 
-def due(now: datetime | None = None) -> bool:
-    """Whether the background server loop should run a scout or daily full refresh now."""
+def due(now: datetime | None = None, *, allow_full: bool = True) -> bool:
+    """Is a scheduled check, board reconciliation or early notes check due?"""
     mins = settings.auto_sweep_mins()
     if mins <= 0 or not B.BOARD.exists():
         return False
     now = now or settings.now()
     if now.weekday() >= 5 or not (8 <= now.hour < 20):
         return False
-    if daily_full_refresh_due(now):
+    if allow_full and daily_full_refresh_due(now):
         return True
-    last_dt = _parse_iso(last_checked_at())
+    # Space out probes by attempt time, but never present it as coverage.
+    seen = load_seen()
+    last_dt = _parse_iso(max(last_checked_at(), str(seen.get("checked_at") or "")))
     if last_dt is None:
         return True
     if now - last_dt >= timedelta(minutes=mins):
         return True
     # The independent calendar poll can land a doc just after a quiet scout.
     # Wake once for that snapshot, then leave retries to the normal interval.
-    seen = load_seen()
     fetched = calendar_sync.load_raw().get("fetched_at")
     started = _parse_iso(seen.get("started_at") or "") or last_dt
     calendar_changed = fetched and fetched != seen.get("calendar_at")

@@ -590,6 +590,15 @@ def check_milestones(b: dict, rep: Report) -> None:
                             f"{where} was due {p['due']} and is still {p['state']}.")
 
 
+def prepared_outdated(ticket: dict, item: dict) -> date | None:
+    """Use the same evidence date on the card and in the sweep audit."""
+    built = as_date((item.get("prepared") or {}).get("built_at"))
+    if not built or not B.is_open(item):
+        return None
+    return max((d for e in ticket.get("events") or []
+                if (d := as_date(e.get("on"))) and d > built), default=None)
+
+
 def check_prepared(b: dict, rep: Report) -> None:
     """Prepared work built before the ticket last moved.
 
@@ -601,12 +610,8 @@ def check_prepared(b: dict, rep: Report) -> None:
         if not B.is_open(item):
             continue
         prepared = item.get("prepared") or {}
-        built = as_date(prepared.get("built_at"))
-        if built is None:
-            continue
-        events = ticket.get("events") or []
-        newest = max((as_date(e.get("on")) for e in events if as_date(e.get("on"))), default=None)
-        if newest is not None and newest > built:
+        newest = prepared_outdated(ticket, item)
+        if newest:
             rep.add(
                 "Prepared work older than the ticket",
                 f"  {item.get('id')} ({ticket.get('ref')}): prepared "

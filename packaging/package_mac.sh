@@ -10,7 +10,7 @@
 #   - DANDORI-<ver>.pkg        Standard macOS Installer package (.pkg)
 #   - DANDORI-<ver>.zip        Compressed app bundle for Slack or GitHub Releases
 #
-# Privacy guarantee: only git-tracked core files are staged into the app bundle.
+# Privacy guarantee: only privacy-checked release files are staged into the app bundle.
 # Client workspaces (`clients/<client>/`), configs, profiles, boards, docs and
 # logs are never included, and this script verifies their absence before building.
 
@@ -23,7 +23,13 @@ export PYTHONPATH="$REPO/core${PYTHONPATH:+:$PYTHONPATH}"
 VER="$(python3 -c 'import settings; print(settings.version())')"
 VER_LABEL="$(python3 -c 'import settings; print(settings.version_label())')"
 APP_NAME="DANDORI"
-DIST="$REPO/dist"
+DIST="${DANDORI_PACKAGE_DIST:-$REPO/dist}"
+APP_ONLY=0
+case "${1:-}" in
+  "") ;;
+  --app-only) APP_ONLY=1 ;;
+  *) print -u2 "Usage: $0 [--app-only]"; exit 2 ;;
+esac
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/dandori-pkg.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 
@@ -35,7 +41,9 @@ python3 "$REPO/core/check.py" --quiet
 
 # 2. Build icons if needed.
 print -r -- "2. Building application icons..."
-python3 "$REPO/packaging/make_icon.py" "$REPO/packaging/icon.png" >/dev/null
+if [[ ! -f "$REPO/packaging/icon.png" || "$REPO/packaging/make_icon.py" -nt "$REPO/packaging/icon.png" ]]; then
+  python3 "$REPO/packaging/make_icon.py" "$REPO/packaging/icon.png" >/dev/null
+fi
 ICONSET="$STAGE/icon.iconset"
 mkdir -p "$ICONSET"
 for s in 16 32 64 128 256 512 1024; do
@@ -44,7 +52,18 @@ done
 for s in 16 32 128 256 512; do
   cp "$ICONSET/icon_$((s * 2))x$((s * 2)).png" "$ICONSET/icon_${s}x${s}@2x.png" 2>/dev/null || true
 done
-iconutil -c icns "$ICONSET" -o "$REPO/packaging/icon.icns" 2>/dev/null || true
+if ! iconutil -c icns "$ICONSET" -o "$REPO/packaging/icon.icns" 2>/dev/null; then
+  python3 - "$ICONSET" "$REPO/packaging/icon.icns" <<'PY'
+import struct, sys
+from pathlib import Path
+chunks = []
+for size, tag in [(16,b"icp4"),(32,b"icp5"),(64,b"icp6"),(128,b"ic07"),(256,b"ic08"),(512,b"ic09"),(1024,b"ic10")]:
+    raw = (Path(sys.argv[1]) / f"icon_{size}x{size}.png").read_bytes()
+    chunks.append(tag + struct.pack(">I", 8+len(raw)) + raw)
+data = b"".join(chunks)
+Path(sys.argv[2]).write_bytes(b"icns" + struct.pack(">I", 8+len(data)) + data)
+PY
+fi
 for s in 192 512; do
   sips -z $s $s "$REPO/packaging/icon.png" --out "$REPO/packaging/icon-$s.png" >/dev/null 2>&1
 done
@@ -53,83 +72,64 @@ done
 print -r -- "3. Assembling standalone $APP_NAME.app..."
 mkdir -p "$DIST"
 APP_BUNDLE="$DIST/$APP_NAME.app"
+if [[ -e "$APP_BUNDLE" && ! -f "$APP_BUNDLE/Contents/Info.plist" ]]; then
+  print -u2 "Unexpected output directory $APP_BUNDLE"
+  exit 1
+fi
 rm -rf "$APP_BUNDLE"
 
-# Compile the macOS launcher applet so LaunchServices opens it natively.
-osacompile -o "$APP_BUNDLE" -e '
-set bundlePath to POSIX path of (path to me)
-set launcherPath to bundlePath & "Contents/Resources/launch_dandori.sh"
-do shell script quoted form of launcherPath
-'
+# A native universal launcher avoids AppleScript compilation, quoting paths
+# through a command string and the need for automation permissions on launch.
+RESOURCES="$APP_BUNDLE/Contents/Resources"
+mkdir -p "$RESOURCES" "$APP_BUNDLE/Contents/MacOS"
+cat > "$STAGE/launcher.c" <<'C'
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <string.h>
+#include <unistd.h>
 
-[[ -f "$REPO/packaging/icon.icns" ]] && cp "$REPO/packaging/icon.icns" "$APP_BUNDLE/Contents/Resources/applet.icns"
+int main(void) {
+    char path[PATH_MAX];
+    uint32_t capacity = sizeof(path);
+    if (_NSGetExecutablePath(path, &capacity) != 0) return 1;
+    char *name = strrchr(path, '/');
+    if (!name) return 1;
+    *name = '\0';
+    if (strlcat(path, "/../Resources/launch_dandori.sh", sizeof(path)) >= sizeof(path)) return 1;
+    execl("/bin/zsh", "zsh", "-f", path, (char *)0);
+    return 1;
+}
+C
+clang -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 -Os -Wall -Werror \
+  "$STAGE/launcher.c" -o "$APP_BUNDLE/Contents/MacOS/DANDORI"
+cp "$REPO/packaging/icon.icns" "$RESOURCES/DANDORI.icns"
+python3 "$REPO/packaging/stage_runtime.py" "$RESOURCES/runtime" "$VER"
+cp "$RESOURCES/runtime/packaging/launch_dandori.sh" "$RESOURCES/launch_dandori.sh"
+chmod +x "$RESOURCES/launch_dandori.sh"
+python3 - "$APP_BUNDLE/Contents/Info.plist" "$VER" <<'PY'
+import os, plistlib, re, sys
+from pathlib import Path
+build = os.environ.get("DANDORI_BUILD_NUMBER") or sys.argv[2]
+if not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,2}){0,2}", build):
+    raise SystemExit("Invalid DANDORI_BUILD_NUMBER")
+Path(sys.argv[1]).write_bytes(plistlib.dumps(dict(
+    CFBundleIdentifier="local.dandori.app", CFBundleName="DANDORI",
+    CFBundleExecutable="DANDORI", CFBundleIconFile="DANDORI.icns",
+    CFBundlePackageType="APPL", CFBundleShortVersionString=sys.argv[2],
+    CFBundleVersion=build, LSMinimumSystemVersion="11.0",
+    LSUIElement=True, NSHighResolutionCapable=True,
+)))
+PY
 
-# Stage only git-tracked files into Contents/Resources/runtime/ so no personal
-# client workspace or state can ever be bundled.
-RUNTIME="$APP_BUNDLE/Contents/Resources/runtime"
-mkdir -p "$RUNTIME"
-while IFS= read -r rel; do
-  [[ -z "$rel" ]] && continue
-  mkdir -p "$RUNTIME/${rel:h}"
-  cp -RP "$REPO/$rel" "$RUNTIME/$rel"
-done < <(git -C "$REPO" ls-files)
+# Keep the parent scratch directory private. A root-installed app must be readable
+# by the person launching it. Only the validated, client-free bundle is shared.
+chmod -R go+rX,go-w "$APP_BUNDLE"
 
-mkdir -p "$RUNTIME/clients" "$RUNTIME/packaging"
-[[ -f "$REPO/packaging/icon.png" ]] && cp "$REPO/packaging/icon.png" "$RUNTIME/packaging/icon.png"
-[[ -f "$REPO/packaging/icon.icns" ]] && cp "$REPO/packaging/icon.icns" "$RUNTIME/packaging/icon.icns"
-
-# Verify zero personal files exist inside the staged bundle.
-for forbidden in config.json board.json asks.json profile.md; do
-  found="$(find "$RUNTIME" -name "$forbidden" 2>/dev/null || true)"
-  if [[ -n "$found" ]]; then
-    print -u2 "ABORT: personal file found in staged bundle: $found"
-    exit 1
-  fi
-done
-
-# Write the first-run / open launcher inside the bundle.
-print -r -- "$VER" >"$RUNTIME/core/.bundle-version"
-cat >"$APP_BUNDLE/Contents/Resources/launch_dandori.sh" <<'LAUNCH'
-#!/bin/zsh
-set -euo pipefail
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-
-BUNDLE_RES="${0:A:h}"
-RUNTIME="$BUNDLE_RES/runtime"
-TARGET="${DANDORI_DIR:-$HOME/Projects/DANDORI}"
-
-if ! command -v python3 >/dev/null 2>&1; then
-  osascript -e 'display dialog "DANDORI needs Apple Command Line Developer Tools (Python 3). Click OK to open the Apple installer, then open DANDORI again when it finishes." buttons {"OK"} default button "OK" with title "DANDORI Setup"' >/dev/null 2>&1 || true
-  xcode-select --install >/dev/null 2>&1 || true
-  exit 0
-fi
-
-# First launch on a new Mac (or upgrade from a newer .dmg/.pkg): unpack or sync
-# the embedded core runtime into ~/Projects/DANDORI without touching clients/.
-if [[ ! -d "$TARGET/core" ]]; then
-  mkdir -p "${TARGET:h}"
-  cp -R "$RUNTIME" "$TARGET"
-  chmod +x "$TARGET/install.sh" "$TARGET/bootstrap.sh" "$TARGET/bin/DANDORI" "$TARGET/core/"*.py "$TARGET/core/scripts/"*.sh
-  exec "$TARGET/install.sh"
-elif [[ -f "$RUNTIME/core/.bundle-version" ]] && [[ "$(cat "$RUNTIME/core/.bundle-version" 2>/dev/null)" != "$(cat "$TARGET/core/.bundle-version" 2>/dev/null)" ]]; then
-  for item in core bin packaging tests .claude .github install.sh bootstrap.sh AGENTS.md CLAUDE.md GEMINI.md GUIDE.md README.md; do
-    [[ -e "$RUNTIME/$item" || -L "$RUNTIME/$item" ]] && cp -RfP "$RUNTIME/$item" "$TARGET/"
-  done
-  mkdir -p "$TARGET/clients"
-  [[ -f "$RUNTIME/clients/README.md" ]] && cp -f "$RUNTIME/clients/README.md" "$TARGET/clients/README.md"
-  chmod +x "$TARGET/install.sh" "$TARGET/bootstrap.sh" "$TARGET/bin/DANDORI" "$TARGET/core/"*.py "$TARGET/core/scripts/"*.sh
-  DANDORI_NO_OPEN=1 "$TARGET/install.sh" >/dev/null 2>&1 || true
-fi
-
-exec "$TARGET/bin/DANDORI" open
-LAUNCH
-chmod +x "$APP_BUNDLE/Contents/Resources/launch_dandori.sh"
-
-# Local build only. Direct distribution requires a separate Developer ID export.
+# Local staging only. An ad-hoc signature is not trusted for distribution.
 codesign --force --sign - --options runtime "$APP_BUNDLE"
-codesign --verify --strict --deep "$APP_BUNDLE"
-if [[ "${1:-}" == "--app-only" ]]; then
-  print -r -- "Staged local app for signing."
+codesign --verify --deep --strict "$APP_BUNDLE"
+if (( APP_ONLY )); then
+  print -r -- "Staged $APP_BUNDLE (not for distribution)"
   exit 0
 fi
 
@@ -141,49 +141,20 @@ cp -R "$APP_BUNDLE" "$DMG_DIR/$APP_NAME.app"
 ln -s /Applications "$DMG_DIR/Applications"
 rm -f "$DMG_PATH"
 print -r -- "4. Building disk image: ${DMG_PATH#$REPO/}..."
-hdiutil create -volname "$APP_NAME $VER" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+if ! hdiutil create -volname "$APP_NAME $VER" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null; then
+  print -u2 "Disk image unavailable. Continuing with Installer and ZIP."
+fi
 
 # 5. Build the macOS Installer Package (.pkg)
 PKG_PATH="$DIST/$APP_NAME-$VER.pkg"
 PKG_ROOT="$STAGE/pkgroot"
-PKG_SCRIPTS="$STAGE/pkgscripts"
-mkdir -p "$PKG_ROOT/Applications" "$PKG_SCRIPTS"
+# The package only places the app in Applications. Its first launch owns
+# per-user setup, even on managed Macs with no console user at install time.
+mkdir -p "$PKG_ROOT/Applications"
 cp -R "$APP_BUNDLE" "$PKG_ROOT/Applications/$APP_NAME.app"
-cat >"$PKG_SCRIPTS/postinstall" <<'POST'
-#!/bin/zsh
-set -euo pipefail
-USER_NAME="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
-if [[ -n "$USER_NAME" && "$USER_NAME" != "root" && "$USER_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-  if [[ -n "$USER_HOME" && -d "$USER_HOME" && -d "/Applications/DANDORI.app/Contents/Resources/runtime" ]]; then
-    # Run as the console user via stdin script so USER_HOME is never interpolated into shell syntax.
-    su -l "$USER_NAME" -c '/bin/zsh -s --' <<'USER_RUN' >/dev/null 2>&1 || true
-set -euo pipefail
-RUNTIME="/Applications/DANDORI.app/Contents/Resources/runtime"
-TARGET="$HOME/Projects/DANDORI"
-if [[ ! -d "$TARGET/core" ]]; then
-  mkdir -p "$HOME/Projects"
-  cp -RP "$RUNTIME" "$TARGET"
-  chmod +x "$TARGET/install.sh" "$TARGET/bootstrap.sh" "$TARGET/bin/DANDORI" "$TARGET/core/"*.py "$TARGET/core/scripts/"*.sh
-  DANDORI_NO_OPEN=1 "$TARGET/install.sh"
-else
-  for item in core bin packaging tests .claude .github install.sh bootstrap.sh AGENTS.md CLAUDE.md GEMINI.md GUIDE.md README.md; do
-    [[ -e "$RUNTIME/$item" || -L "$RUNTIME/$item" ]] && cp -RfP "$RUNTIME/$item" "$TARGET/"
-  done
-  mkdir -p "$TARGET/clients"
-  [[ -f "$RUNTIME/clients/README.md" ]] && cp -f "$RUNTIME/clients/README.md" "$TARGET/clients/README.md"
-  chmod +x "$TARGET/install.sh" "$TARGET/bootstrap.sh" "$TARGET/bin/DANDORI" "$TARGET/core/"*.py "$TARGET/core/scripts/"*.sh
-  DANDORI_NO_OPEN=1 "$TARGET/install.sh"
-fi
-USER_RUN
-  fi
-fi
-exit 0
-POST
-chmod +x "$PKG_SCRIPTS/postinstall"
 rm -f "$PKG_PATH"
 print -r -- "5. Building macOS installer package: ${PKG_PATH#$REPO/}..."
-pkgbuild --root "$PKG_ROOT" --scripts "$PKG_SCRIPTS" --identifier "com.DANDORI.app" --version "$VER" --install-location "/" "$PKG_PATH" >/dev/null
+pkgbuild --root "$PKG_ROOT" --identifier "com.DANDORI.app" --version "$VER" --install-location "/" "$PKG_PATH" >/dev/null
 
 # 6. Build the compressed .zip archive
 ZIP_PATH="$DIST/$APP_NAME-$VER.zip"
@@ -193,7 +164,7 @@ ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 
 print -r -- ""
 print -r -- "Local test builds only. For distribution, follow packaging/RELEASE.md:"
-print -r -- "  • dist/$APP_NAME-$VER.dmg   (drag DANDORI.app to Applications)"
+[[ -f "$DMG_PATH" ]] && print -r -- "  • dist/$APP_NAME-$VER.dmg   (drag DANDORI.app to Applications)"
 print -r -- "  • dist/$APP_NAME-$VER.pkg   (double-click macOS Installer wizard)"
 print -r -- "  • dist/$APP_NAME-$VER.zip   (local testing only)"
 print -r -- "  • dist/$APP_NAME.app        (self-bootstrapping application bundle)"

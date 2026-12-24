@@ -34,7 +34,11 @@
   }
 
   function say(text, tone) {
-    note.textContent = text || "";
+    var signature = JSON.stringify(["idle", text, tone, autoMins]);
+    if (signature === noteSignature) return;
+    noteSignature = signature;
+    updateText(note, text || "");
+    note.title = "";
     note.className = "refresh-note" + (tone === "bad" ? " bad" : "");
     var dotTone = tone === "bad" ? "bad" : tone === "warn" ? "warn"
       : (typeof autoMins === "number" && autoMins <= 0 ? "warn" : "ok");
@@ -47,10 +51,17 @@
   // narration, so it reads "Reading the Slack thread" rather than half of
   // "Now let me check whether the".
   function progress(s) {
+    if (s.background && !s.queued) {
+      chip("Syncing", s.last || s.message || "", []);
+      ready();
+      var full = document.getElementById("refresh");
+      if (full) full.disabled = true;
+      return;
+    }
     var secs = s.seconds || 0;
     var clock = Math.floor(secs / 60) + ":" + ("0" + (secs % 60)).slice(-2);
     var title = { refresh: "Refresh", delta: "Delta", prep: "Prep" }[s.job] || "Working";
-    if (s.queued === "prep" && s.job !== "prep") title += " -> Prep";
+    if (s.queued) title += s.queued === "prep" ? " → Prep" : " → Refresh";
     var doing = s.last || s.message || "Starting";
     var parts = [["rn-time", clock], ["rn-doing", doing.slice(0, 70)]];
     if (s.steps) parts.push(["rn-n", s.steps + " step" + (s.steps > 1 ? "s" : "")]);
@@ -61,7 +72,7 @@
       var activeRun = "/api/" + (s.queued || s.job);
       runners.forEach(function (b) {
         b.disabled = true;
-        b.textContent = b.dataset.run === activeRun ? b.dataset.busy : (b.dataset.label || b.textContent);
+        updateText(b, b.dataset.run === activeRun ? b.dataset.busy : (b.dataset.label || b.textContent));
       });
     }
   }
@@ -73,7 +84,11 @@
 
   // Built from nodes and textContent rather than an HTML string: what it shows
   // is the server's and the CLI's words, which are never markup.
+  var noteSignature = "";
   function chip(title, hover, parts) {
+    var signature = JSON.stringify([title, hover, parts]);
+    if (noteSignature === signature) return;
+    noteSignature = signature;
     setSyncTone("run");
     note.className = "refresh-note run";
     note.title = hover;
@@ -97,7 +112,7 @@
   function ready() {
     runners.forEach(function (b) {
       b.disabled = false;
-      b.textContent = b.dataset.label || b.textContent;
+      updateText(b, b.dataset.label || b.textContent);
     });
   }
 
@@ -242,9 +257,137 @@
   // reload for that is what used to put the owner somewhere else on the board.
   var drawnBoard = document.body.dataset.board || "";
 
+  // Compare the fragments actually on screen, so even a missed poll or a
+  // suspended tab can reconcile in one round trip. Never replace a live editor.
+  var updating = false, held = null, patchFailures = 0, displayError = "";
+  function protectedPart(el) {
+    return el && (el.querySelector(".ask-box:not([hidden]),.qe-slot:not([hidden]),.ask-imgs:not([hidden]),.ai-menu") ||
+      [].some.call(el.querySelectorAll("textarea"), function (t) { return t.value.trim() || t === document.activeElement; }));
+  }
+  function applyParts(data) {
+    var desk = document.getElementById("view-desk"), speech = document.getElementById("view-standup");
+    var current = new Map(), waiting = [];
+    document.querySelectorAll("[data-part]").forEach(function (el) { current.set(el.dataset.part, el); });
+    var place = window.deskPlace && window.deskPlace.take();
+    var wanted = new Set(data.order);
+    current.forEach(function (el, name) {
+      if (wanted.has(name)) return;
+      if (protectedPart(el)) waiting.push(el);
+      else el.remove();
+    });
+    var cursor = desk.firstElementChild;
+    data.order.forEach(function (name) {
+      var el = current.get(name), pair = data.parts[name], speaking = name === "speaking";
+      if (!el) {
+        if (!pair) throw new Error("Missing board section");
+        el = document.createElement("div");
+        el.dataset.part = name;
+      }
+      var replace = pair && el.dataset.rev !== pair[0];
+      if ((replace || (!speaking && cursor !== el)) && protectedPart(el)) {
+        waiting.push(el);
+      } else {
+        if (speaking && !el.parentNode) speech.appendChild(el);
+        if (!speaking && cursor !== el) desk.insertBefore(el, cursor);
+        if (replace) {
+          var week = name === "week" && document.getElementById("week");
+          var offset = week && Number(week.dataset.offset);
+          el.innerHTML = pair[1];
+          el.dataset.rev = pair[0];
+          if (window.deskRememberFolds) window.deskRememberFolds(el);
+          wireCopyButtons(el);
+          syncAiButtons(currentAiTarget(), el);
+          showFeet(el);
+          showSends(el);
+          if (offset && data.weekOffset !== offset) weekTo(offset, true);
+        }
+      }
+      if (!speaking) cursor = el.nextElementSibling;
+    });
+    if (data.parts.directory) PEOPLE = null;
+    if (data.meets) meets = JSON.parse(data.meets);
+    if (data.tabs) {
+      var nav = document.createElement("div");
+      nav.innerHTML = data.tabs;
+      nav.querySelectorAll("button").forEach(function (tab) {
+        var old = document.querySelector('.views [data-view="' + tab.dataset.view + '"]');
+        if (old && old.innerHTML !== tab.innerHTML) old.innerHTML = tab.innerHTML;
+      });
+    }
+    var prep = document.getElementById("prep");
+    if (prep) {
+      prep.dataset.label = data.prep;
+      if (!prep.disabled) updateText(prep, data.prep);
+      prep.classList.toggle("primary", data.needsPrep);
+    }
+    updateText(document.querySelector(".acts .date"), data.date);
+    ["meeting", "meetingLabel", "closed"].forEach(function (k) { document.body.dataset[k] = data[k]; });
+    document.body.dataset.board = data.board;
+    document.body.dataset.stamp = data.stamp;
+    drawnBoard = data.board;
+    drawnFrom = data.stamp;
+    held = waiting.length ? {data: data, nodes: waiting} : null;
+    if (window.deskUpdated) window.deskUpdated(data.parts);
+    meetMark();
+    if (window.deskPlace) window.deskPlace.put(place);
+    if (changed) changed.hidden = true;
+  }
+  function requestParts() {
+    if (updating || ticking() || navigatingWeek) return;
+    updating = true;
+    var known = {}, base = drawnFrom, navigation = weekRequest, generation = localEdits;
+    var week = document.getElementById("week");
+    if (week && Number(week.dataset.offset)) known._weekOffset = Number(week.dataset.offset);
+    document.querySelectorAll("[data-part]").forEach(function (el) { known[el.dataset.part] = el.dataset.rev; });
+    fetch("/api/changes", {
+      method: "POST", headers: authHeaders({"Content-Type": "application/json"}),
+      body: JSON.stringify(known), signal: requestDeadline(15000)
+    }).then(function (r) {
+      if (!r.ok) throw new Error("Board unavailable");
+      return r.json();
+    }).then(async function (data) {
+      if (!data.retry && window.deskPlace && window.deskPlace.whenStill) await window.deskPlace.whenStill();
+      updating = false;
+      if (ticking() || base !== drawnFrom || data.retry || navigation !== weekRequest ||
+          generation !== localEdits) { later(500); return; }
+      applyParts(data);
+      verifiedEdits = generation;
+      patchFailures = 0;
+      displayError = "";
+      later(100);
+    }).catch(function () {
+      updating = false;
+      displayError = "Board behind · retrying";
+      say(displayError, "warn");
+      if (++patchFailures >= 3 && safeToReload()) {
+        try {
+          var last = Number(sessionStorage.getItem("desk-recovery")) || 0;
+          if (Date.now() - last > 60000) {
+            sessionStorage.setItem("desk-recovery", String(Date.now()));
+            reloadKeepingPlace();
+            return;
+          }
+        } catch (err) { /* continue polling without storage */ }
+      }
+      later(3000);
+    });
+  }
+  function requestDeadline(ms) {
+    return typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined;
+  }
+
+
   function boardMoved(s) {
-    var restarted = s.boot && boot.indexOf("DESK_BOOT") < 0 && s.boot !== boot;
+    var shellChanged = s.shell && document.body.dataset.shell && s.shell !== document.body.dataset.shell;
+    var restarted = shellChanged || (s.boot && boot.indexOf("DESK_BOOT") < 0 && s.boot !== boot);
     var moved = s.stamp && drawnFrom && s.stamp !== drawnFrom;
+    if (!restarted && s.live_parts && document.readyState === "loading") return false;
+    if (!restarted && s.live_parts && document.getElementById("view-desk")) {
+      if (moved || localEdits !== verifiedEdits) requestParts();
+      else if (held && !ticking() && held.data.stamp === drawnFrom &&
+               held.nodes.some(function (el) { return !protectedPart(el); })) applyParts(held.data);
+      return false;
+    }
     if (!restarted && !moved) return false;
     var talkOnly = !restarted && s.board && drawnBoard && s.board === drawnBoard;
     if (talkOnly && pending()) {
@@ -266,7 +409,7 @@
     // the moment the toast goes.
     if (!restarted && ticking()) return false;
     if (safeToReload()) {
-      say(restarted ? "The desk server restarted, reloading" : "The board changed, reloading");
+      say(restarted ? "Updating the desk" : "The board changed, reloading");
       reloadKeepingPlace();
       return true;
     }
@@ -275,9 +418,33 @@
     return false;
   }
 
+  var polling = false;
+  var pollErrors = 0;
   function poll() {
+    if (timer) clearTimeout(timer);
     timer = null;
-    fetch("/api/status").then(function (r) { return r.json(); }).then(function (s) {
+    if (polling) return;
+    polling = true;
+    fetch("/api/status", {headers: authHeaders(), signal: requestDeadline(10000)}).then(function (r) {
+      if (!r.ok) throw new Error("Status unavailable");
+      return r.json();
+    }).then(function (s) {
+      polling = false;
+      pollErrors = 0;
+      connections(s);
+      if (typeof s.auto_mins === "number") autoMins = s.auto_mins;
+      if (s.checked_epoch) lastCheckedEpoch = s.checked_epoch;
+      paintCalendar(s);
+      // A sync can finish while the activity menu stays open.
+      var finished = lastStatusSnap && lastStatusSnap.state === "running" && s.state !== "running";
+      var newCheck = lastStatusSnap && s.checked_epoch && s.checked_epoch !== lastStatusSnap.checked_epoch;
+      syncPopoverConnections(s);
+      if (syncPop && !syncPop.hidden && (finished || (newCheck && s.state !== "running"))) loadActivity();
+      if (s.state === "idle" && s.sync_label) s.message = s.sync_label;
+      if (s.state !== "signing_in" && s.state !== "needs_login") {
+        login.hidden = true;
+        link.hidden = true;
+      }
       // My own questions first, found by their ids. Watching the one global job
       // state is wrong as soon as two things are in flight: an ask that finished
       // while something else was starting left a card spinning on "Sending"
@@ -299,6 +466,7 @@
         return;
       }
       if (s.state === "running") {
+        if (s.live_parts && boardMoved(s)) return;
         // A sweep reads every ticket and every thread behind it, so minutes are
         // normal. Saying how long it has been and what it last said is the
         // difference between a slow job and a job that looks stuck.
@@ -307,67 +475,73 @@
         return;
       }
       if (s.state === "done") {
-        // Only reload for something this page started. The job state survives the
-        // job, so a plain page load finding an old "done" would reload forever.
-        if (!started) { ready(); if (!boardMoved(s)) { say(s.message); later(2500); } return; }
         started = false;
-        say("Done, reloading");
-        reloadKeepingPlace();
-        return;
+        s.message = s.sync_label || s.message;
       }
       // A sign-in walk in progress: fetching the credential, waiting on a
       // browser approval, checking the tools. It is work, not a fault, so it
       // reads as progress, and the buttons wait for it rather than starting a
       // run the server would refuse.
       if (s.state === "signing_in") {
+        if (s.live_parts && boardMoved(s)) return;
         runners.forEach(function (o) { o.disabled = true; });
         login.hidden = false;
         login.disabled = true;
-        login.textContent = "Signing in\u2026";
+        updateText(login, "Signing in\u2026");
         if (safeUrl(s.url)) { link.href = safeUrl(s.url); link.hidden = false; }
         else link.hidden = true;
         signingChip(s.message || "Signing in");
-        syncPopoverConnections(s);
         later(1500);
         return;
       }
       login.disabled = false;
-      login.textContent = "Sign in";
+      updateText(login, "Sign in");
       // Signed out is not a failure, it is one click. Offer the click, and the
       // link the CLI printed once it has one. Keep polling so the moment the
       // browser approval lands the buttons come back on their own.
       if (s.state === "needs_login") {
+        started = false;
+        if (boardMoved(s)) return;
         ready();
         login.hidden = false;
         if (safeUrl(s.url)) { link.href = safeUrl(s.url); link.hidden = false; }
         say(s.message, "bad");
-        syncPopoverConnections(s);
         later(3000);
         return;
       }
-      if (s.state === "failed") {
+      var health = s.health || {}, rows = health.rows || [];
+      var problem = rows.find(function (r) {
+        return r.target && r.action && r.target !== "database";
+      });
+      var unknown = s.live_parts && (health.state === "failed" ||
+        rows.some(function (r) { return r.target && r.ok === null; }));
+      if ((problem || unknown) && !(s.scout && s.scout.state === "running")) {
         started = false;
+        ready();
+        if (boardMoved(s)) return;
+        say(displayError || (held ? "Finish editing to update this card" :
+          problem ? problem.name + " · " + problem.action :
+          "Connections unverified · retrying"), "warn");
+        later(2500);
+        return;
+      }
+      if (s.state === "failed" && !(s.scout && s.scout.state === "running")) {
+        started = false;
+        if (boardMoved(s)) return;
         ready(); say(s.message, "bad");
-        syncPopoverConnections(s);
         later(2500);
         return;
       }
       login.hidden = true;
       link.hidden = true;
       ready();
-      if (typeof s.auto_mins === "number") autoMins = s.auto_mins;
-      if (s.checked_epoch) lastCheckedEpoch = s.checked_epoch;
-      if (s.cal_ago && document.querySelectorAll) {
-        [].forEach.call(document.querySelectorAll("[data-cal-sync]"), function (cb) {
-          cb.textContent = "Calendar " + s.cal_ago;
-        });
-      }
-      syncPopoverConnections(s);
       // Idle, which is where the page spends nearly all of its life and where it
       // used to stop looking. Keep a slow heartbeat so a change made anywhere
       // else arrives on its own.
       if (boardMoved(s)) return;
       if (s.scout && s.scout.state === "running") {
+        var full = document.getElementById("refresh");
+        if (full) full.disabled = true;
         bootChecked = true;
         chip("Checking", s.scout.said || "Checking tickets, Slack and meeting notes\u2026",
           [["rn-doing", "Tickets, Slack & notes\u2026"]]);
@@ -375,7 +549,7 @@
         return;
       }
       if (s.scout && s.scout.state === "failed" && autoMins > 0) {
-        say("Delta check failed at " + s.scout.at + ": " + s.scout.said, "warn");
+        say("Check failed at " + s.scout.at + " · retrying", "warn");
         later(2500);
         return;
       }
@@ -383,22 +557,30 @@
         bootChecked = true;
         var isStale = s.sync_tone === "warn"
           || (lastCheckedEpoch > 0 && autoMins > 0 && (Date.now() / 1000 - lastCheckedEpoch) >= autoMins * 60);
-        if (isStale && autoMins > 0) {
+        if (!s.live_parts && isStale && autoMins > 0) {
           var nowD = new Date(), wd0 = nowD.getDay(), hr0 = nowD.getHours();
           if (wd0 >= 1 && wd0 <= 5 && hr0 >= 8 && hr0 < 20) {
             say(s.message || "Stale", "warn");
             triggerScout();
+            later(2500);
             return;
           }
         }
       }
-      say(s.message || "Up to date", s.sync_tone === "warn" ? "warn" : "");
+      if (updating && !displayError && !held) { later(1000); return; }
+      if (displayError || held || (s.calendar || {}).state === "failed" || s.calendar_late) {
+        say(displayError || (held ? "Finish editing to update this card" :
+          "Calendar behind · retrying"), "warn");
+      } else {
+        say(s.sync_label || s.message || "Waiting for first check", s.sync_tone === "warn" ? "warn" : "");
+      }
       later(2500);
     }).catch(function () {
+      polling = false;
+      if (++pollErrors < 3) { later(2000); return; }
       // One dropped poll is not a finished job. This used to have no catch at
       // all, so a single blip killed the loop and the card span until reload.
-      if (pending() || started) { later(3000); return; }
-      say("lost the desk server, retrying", "bad");
+      say("Offline · showing saved board · retrying", "bad");
       later(5000);
     });
   }
@@ -408,7 +590,7 @@
     b.addEventListener("click", function () {
       closeSyncPop();
       runners.forEach(function (o) { o.disabled = true; });
-      b.textContent = b.dataset.busy;
+      updateText(b, b.dataset.busy);
       started = true;
       say("Starting\u2026");
       fetch(b.dataset.run, { method: "POST", headers: authHeaders() })
@@ -431,7 +613,7 @@
   function startMcpSignIn(keepPopoverOpen) {
     if (!keepPopoverOpen) closeSyncPop();
     login.disabled = true;
-    login.textContent = "Signing in\u2026";
+    updateText(login, "Signing in\u2026");
     runners.forEach(function (o) { o.disabled = true; });
     signingChip("Starting the sign-in");
     syncPopoverConnections({
@@ -443,7 +625,7 @@
       .then(function () { later(300); })
       .catch(function () {
         login.disabled = false;
-        login.textContent = "Sign in";
+        updateText(login, "Sign in");
         ready();
         say("could not reach the desk server", "bad");
       });
@@ -466,11 +648,37 @@
     var spTitle = document.getElementById("sp-title");
     var spSub = document.getElementById("sp-sub");
     if (spTitle && spSub) {
+      var active = s.state === "running" || (s.scout || {}).state === "running";
+      var next = Math.max(0, Math.ceil(((s.next_epoch || 0) - Date.now() / 1000) / 60));
+      var required = ((s.health || {}).rows || []).find(function (row) {
+        return row.action && ["account", "asana", "slack"].indexOf(row.target) !== -1;
+      });
+      var eta = active ? "Checking now" : required ? required.name + " needs approval" :
+        s.in_hours === false ? "Resumes at 08:00 on workdays" :
+        next ? "Next check in " + next + " min" : "Next check due";
+      var verified = s.checked_epoch ? new Date(s.checked_epoch * 1000).toLocaleString([], {
+        month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "";
+      var info = document.getElementById("sp-coverage");
+      var coverage = (verified ? "Last verified " + verified : "No complete check yet") +
+        (s.watching_notes && autoMins && s.in_hours ? " · Watching for meeting notes" : "");
+      if (info && s.cal_checked_at) {
+        var verifiedCal = new Date(s.cal_checked_at);
+        if (!isNaN(verifiedCal)) coverage += " · Calendar checked " +
+          verifiedCal.toLocaleString([], {hour:"2-digit",minute:"2-digit"});
+      }
+      updateText(info, coverage);
+      var change = document.getElementById("sp-change");
+      if (change) {
+        change.hidden = !(s.change && s.change.text);
+        if (!change.hidden) updateText(change, s.change.text + " · " +
+          new Date(s.change.at).toLocaleString([], {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"}));
+      }
+      if (scoutNowBtn) scoutNowBtn.disabled = active;
       if (autoMins > 0) {
-        spTitle.textContent = "Auto-sync active";
-        spSub.textContent = "Checks Asana, Slack, Meetings & Email every " + autoMins + "m on weekdays";
+        updateText(spTitle, eta);
+        updateText(spSub, "Every " + autoMins + " min on weekdays · 08:00–20:00");
       } else {
-        spTitle.textContent = "Manual sync mode";
+        updateText(spTitle, "Manual sync mode");
         spSub.textContent = "Auto-sync is off in Settings; use Check now or Full refresh";
       }
     }
@@ -479,17 +687,20 @@
     var mcpBtn = document.getElementById("sp-mcp-btn");
     var mcpUrl = document.getElementById("sp-mcp-url");
     if (mcpDot && mcpSaid && mcpBtn) {
-      var isSigning = s.state === "signing_in";
-      var needMcp = s.state === "needs_login";
-      mcpDot.className = "sp-cdot " + (isSigning ? "is-run" : needMcp ? "is-bad" : "is-ok");
-      var mcpText = isSigning ? (s.message || "Signing in\u2026") : (needMcp ? "Needs sign-in" : "Connected");
-      mcpSaid.textContent = mcpText;
+      var isSigning = s.state === "signing_in" || (s.repair || {}).state === "signing_in";
+      var rows = (s.health || {}).rows || [];
+      var core = rows.filter(function (r) { return r.target === "asana" || r.target === "slack"; });
+      var needMcp = s.state === "needs_login" || core.some(function (r) { return r.ok === false; });
+      var known = core.length === 2 && core.every(function (r) { return r.ok === true; });
+      mcpDot.className = "sp-cdot " + (isSigning ? "is-run" : needMcp ? "is-bad" : known ? "is-ok" : "is-warn");
+      var mcpText = isSigning ? ((s.repair || {}).message || s.message || "Signing in\u2026") : (needMcp ? "Needs sign-in" : known ? "Connected" : "Unverified");
+      updateText(mcpSaid, mcpText);
       mcpSaid.title = mcpText;
       mcpBtn.hidden = !(needMcp || isSigning);
       mcpBtn.disabled = isSigning;
-      mcpBtn.textContent = isSigning ? "Signing in\u2026" : "Sign in";
+      updateText(mcpBtn, isSigning ? "Signing in\u2026" : "Sign in");
       if (mcpUrl) {
-        var u = isSigning ? safeUrl(s.url) : "";
+        var u = isSigning ? safeUrl((s.repair || {}).url || s.url) : "";
         if (u) { mcpUrl.href = u; mcpUrl.hidden = false; }
         else mcpUrl.hidden = true;
       }
@@ -506,32 +717,49 @@
         var dbRun = db.state === "running";
         dbDot.className = "sp-cdot " + (dbOk ? "is-ok" : dbRun ? "is-run" : "is-warn");
         var dbText = db.said || (dbOk ? "Connected" : "Session expired");
-        dbSaid.textContent = dbText;
+        updateText(dbSaid, dbText);
         dbSaid.title = dbText;
         dbBtn.hidden = dbOk;
         dbBtn.disabled = dbRun;
-        dbBtn.textContent = dbRun ? "Checking\u2026" : "Log in";
+        updateText(dbBtn, dbRun ? "Checking\u2026" : "Log in");
       }
     }
-    if (s.calendar && s.calendar.said) {
-      var calSaid = document.getElementById("sp-cal-said");
-      if (calSaid && s.calendar.state === "running") calSaid.textContent = "Syncing\u2026";
+    var google = ((s.health || {}).rows || []).find(function (r) { return r.target === "google"; });
+    var calendar = s.calendar || {};
+    var calDot = document.getElementById("sp-cal-dot");
+    var calBtn = document.getElementById("sp-cal-btn");
+    var reconnect = google && google.action;
+    if (calBtn) {
+      calBtn.dataset.repair = reconnect ? "google" : "";
+      calBtn.disabled = calendarPosting || calendar.state === "running" || (s.repair || {}).state === "signing_in";
+      updateText(calBtn, reconnect || "Sync");
     }
+    if (calDot) calDot.className = "sp-cdot " + (reconnect || calendar.state === "failed"
+      ? "is-bad" : s.cal_ago ? "is-ok" : "is-warn");
+    updateText(document.getElementById("sp-cal-said"), reconnect ? google.said :
+      calendarPosting || calendar.state === "running" ? "Syncing…" : calendar.state === "failed" ? "Sync failed" :
+      s.cal_ago || "Not synced yet");
   }
 
+  var activityRequest = 0;
   function loadActivity() {
     var listEl = document.getElementById("sp-runs");
     if (!listEl) return;
-    fetch("/api/activity").then(function (r) { return r.json(); }).then(function (j) {
+    var request = ++activityRequest;
+    fetch("/api/activity", {headers:authHeaders(), signal:requestDeadline(10000)}).then(function (r) {
+      if (!r.ok) throw new Error("Activity unavailable");
+      return r.json();
+    }).then(function (j) {
+      if (request !== activityRequest) return;
       var spLast = document.getElementById("sp-last");
       if (spLast) spLast.textContent = j.last_full ? "Full sweep " + j.last_full : "No full sweep yet today";
-      if (j.cal_ago) {
+      if (j.cal_ago && !lastStatusSnap) {
         var calSaid = document.getElementById("sp-cal-said");
         if (calSaid) calSaid.textContent = j.cal_ago;
       }
       if (j.db) {
         var cur = lastStatusSnap || { state: login && !login.hidden ? "needs_login" : "idle" };
-        syncPopoverConnections({ state: cur.state, message: cur.message, url: cur.url, db: j.db });
+        syncPopoverConnections(Object.assign({}, cur, {db: j.db}));
       }
       var runs = j.runs || [];
       if (!runs.length) {
@@ -540,16 +768,20 @@
       }
       listEl.innerHTML = runs.map(function (r) {
         var took = r.took >= 60 ? Math.floor(r.took / 60) + "m " + (r.took % 60) + "s" : r.took + "s";
+        // Historical run logs can begin with an internal patch, truncated to 160 characters.
+        var lead = /^\s*(?:\{\s*"|\[\s*\{|`{3})/.test(r.lead || "") ? "" : r.lead;
         var bul = (r.bullets || []).map(function (b) { return "<li>" + esc(b) + "</li>"; }).join("");
         return '<li class="sp-run">'
           + '<div class="sp-rmeta"><span class="sp-rkind">' + esc(r.kind) + '</span>'
           + '<span class="sp-rwhen">' + esc(r.when) + '</span>'
           + '<span class="sp-rtook">' + esc(took) + " \u00b7 " + esc(r.calls) + " calls</span></div>"
-          + (r.lead ? '<p class="sp-rtxt">' + esc(r.lead) + "</p>" : "")
+          + (lead ? '<p class="sp-rtxt">' + esc(lead) + "</p>" : "")
           + (bul ? '<ul class="sp-rbul">' + bul + "</ul>" : "")
           + "</li>";
       }).join("");
-    }).catch(function () {});
+    }).catch(function () {
+      if (request === activityRequest) listEl.textContent = "Couldn’t load recent updates. Reopen to retry.";
+    });
   }
 
   if (syncBtn && syncPop) {
@@ -558,7 +790,7 @@
       var opening = syncPop.hidden;
       syncPop.hidden = !opening;
       syncBtn.setAttribute("aria-expanded", String(opening));
-      if (opening) loadActivity();
+      if (opening) { loadActivity(); connectionRequest("/api/check?quiet=1"); }
     });
   }
   if (scoutNowBtn) {
@@ -575,29 +807,23 @@
       startMcpSignIn(true);
       return;
     }
-    var dbLoginBtn = e.target.closest && e.target.closest("#sp-db-btn,[data-db-login]");
+    var dbLoginBtn = e.target.closest && e.target.closest("#sp-db-btn");
     if (dbLoginBtn) {
       dbLoginBtn.disabled = true;
       dbLoginBtn.textContent = "Opening browser\u2026";
       var dbSaid = document.getElementById("sp-db-said");
       if (dbSaid) dbSaid.textContent = "Approve Okta in browser\u2026";
-      var chkWhen = document.querySelector(".chk-when");
-      if (chkWhen && dbLoginBtn.hasAttribute("data-db-login")) {
-        chkWhen.textContent = "Approve Okta login in your browser\u2026";
-      }
-      fetch("/api/db-login", { method: "POST", headers: authHeaders() })
-        .then(function () { later(1000); setTimeout(function () { dbLoginBtn.disabled = false; }, 6000); })
-        .catch(function () { dbLoginBtn.disabled = false; dbLoginBtn.textContent = "Log in"; });
+      connectionRequest("/api/db-login");
       return;
     }
     var calBtn = e.target.closest && e.target.closest("#sp-cal-btn");
     if (calBtn) {
-      calBtn.disabled = true;
-      var calSaid = document.getElementById("sp-cal-said");
-      if (calSaid) calSaid.textContent = "Syncing\u2026";
-      fetch("/api/calendar", { method: "POST", headers: authHeaders() })
-        .then(function () { setTimeout(function () { calBtn.disabled = false; loadActivity(); }, 4000); })
-        .catch(function () { calBtn.disabled = false; });
+      if (calBtn.dataset.repair) {
+        calBtn.disabled = true;
+        connectionRequest("/api/login?target=google");
+        return;
+      }
+      syncCalendar();
       return;
     }
     if (e.target.closest && e.target.closest("[data-open-targets]")) {
@@ -614,6 +840,7 @@
       closeSyncPop();
       var setDlg = document.getElementById("settings");
       if (setDlg && !setDlg.open) setDlg.showModal();
+      if (window.deskConnections) window.deskConnections();
       return;
     }
     if (syncPop && !syncPop.hidden && !(e.target.closest && e.target.closest(".sync-wrap"))) {
@@ -649,7 +876,7 @@
     }).then(function (j) {
       var stats = '<div class="tgt-stats">' +
         '<span class="tgt-pill"><b>Stage 1 Scout:</b> ' + esc(j.scout_calls || 0) + ' parallel calls every ' + esc(j.auto_sweep_mins || "off") + 'm</span>' +
-        '<span class="tgt-pill"><b>Daily Full Sweep:</b> ' + esc(j.morning_sweep || "08:15") + '</span>' +
+        '<span class="tgt-pill"><b>Full check</b> Weekly or after a long gap</span>' +
         (j.last_scout && j.last_scout.took_secs ? '<span class="tgt-pill"><b>Last scout:</b> ' + esc(j.last_scout.took_secs) + 's (' + esc(j.last_scout.output_tokens || 0) + ' out tokens)</span>' : '') +
         (j.gate_watermark ? '<span class="tgt-pill"><b>Watermark:</b> ' + esc(String(j.gate_watermark).slice(0, 16).replace("T", " ")) + '</span>' : '') +
       '</div>';
@@ -677,105 +904,138 @@
   // it needs the server key, and base.js is the half of the front end that runs
   // on a page opened from disk with no server behind it.
   //
-  // The check takes about twenty seconds (most of it starting a headless run to
-  // count its tools), so the server does it in a thread and this polls
-  // /api/status for the rows as they land. Every row arrives as it is decided,
-  // rather than all six at the end, because a panel that shows the credential
-  // result in one second has already answered the usual question.
-  //
-  // Bound on the document rather than on the button, because this script runs
-  // inline in the header while the page is still parsing: the Settings dialog
-  // is at the end of the body and does not exist yet. The same reason the ask
-  // sends are delegated a few lines down.
-  (function () {
-    var list, when, note, go;
-    var watching = null;
-    var sawRunning = false;
-    var emptyPolls = 0;
-    function parts() {
-      go = document.querySelector("[data-check]");
-      list = document.querySelector(".chk-rows");
-      when = document.querySelector(".chk-when");
-      note = document.querySelector(".chk-note");
-      return !!(go && list && when && note);
+  // The main status heartbeat owns this panel too. Keep row nodes and focus
+  // stable through passive probes, and keep the last result during a retest.
+  var renderedRows = "";
+  var restarting = false;
+  function restartDesk(btn) {
+    if (restarting || btn.disabled) return;
+    restarting = true;
+    btn.disabled = true;
+    var msg = document.querySelector("[data-upgrade-note]");
+    updateText(msg, "Restarting DANDORI…");
+    function failed() {
+      restarting = false;
+      btn.disabled = false;
+      updateText(msg, "Could not restart this copy. Restart the desk from the Mac that runs it.");
     }
+    fetch("/api/setup/run", {
+      method: "POST", headers: authHeaders({"Content-Type": "application/json"}),
+      body: JSON.stringify({action: "restart"})
+    }).then(function (r) {
+      if (r.status !== 202) { failed(); return; }
+      later(800);
+      setTimeout(function () { if (restarting) failed(); }, 30000);
+    }).catch(failed);
+  }
 
-    function stopWatching(label, msg) {
-      if (watching) { clearInterval(watching); watching = null; }
-      sawRunning = false;
-      emptyPolls = 0;
-      if (parts()) {
-        go.disabled = false;
-        if (label) go.textContent = label;
-        if (msg !== undefined) when.textContent = msg;
+  function updateText(el, text) {
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+
+  function connections(s) {
+    var go = document.querySelector("[data-check]");
+    var list = document.querySelector(".chk-rows");
+    if (!go || !list) return;
+    // Static assets can hot-reload while the old Python service is still live.
+    // Only offer its built-in restart when there is no work to interrupt.
+    var upgrade = document.querySelector("[data-sync-upgrade]");
+    if (upgrade) {
+      upgrade.hidden = !!s.ai_targets && s.service_api >= 4;
+      var restart = document.querySelector("[data-restart-desk]");
+      if (restart && !restarting) {
+        restart.disabled = s.state === "running" || s.state === "signing_in" ||
+          (s.scout || {}).state === "running" || (s.calendar || {}).state === "running" ||
+          Object.keys(s.asks || {}).length > 0;
+      }
+      if (restarting && s.boot && s.boot !== boot) {
+        restarting = false;
+        var dlg = document.getElementById("settings");
+        if (dlg && dlg.open) dlg.close();
       }
     }
-
-    function draw(h) {
-      if (!parts()) return;
-      var rows = h.rows || [];
+    var h = s.health || {};
+    var fix = s.repair || {};
+    var signing = s.state === "signing_in" || fix.state === "signing_in";
+    var busy = h.state === "running";
+    var db = s.db || {};
+    var rows = (h.rows || []).map(function (r) {
+      if (!s.repair && !r.target && r.ok !== true) {
+        if (r.name === "Database session") return Object.assign({}, r, {target:"database", action:"Log in"});
+        if (["asana", "slack", "google", "notion", "Model credential"].indexOf(r.name) >= 0)
+          return Object.assign({}, r, {target:"all", action:"Sign in"});
+      }
+      if (r.target === "database" && db.configured) {
+        return Object.assign({}, r, {ok: db.state === "ok", said: db.said,
+          action: db.state === "ok" ? "" : "Log in"});
+      }
+      return r;
+    });
+    // Stable order within each group, with the action visible even on a phone.
+    rows.sort(function (a, b) { return Number(!!b.action) - Number(!!a.action); });
+    var verified = rows.filter(function (r) { return r.ok === true; }).length;
+    updateText(document.querySelector(".chk-summary"), rows.length ?
+      verified + " of " + rows.length + " ready" : h.state === "failed" ? "Check failed" : "Checking connections…");
+    var signature = JSON.stringify(rows);
+    if (renderedRows !== signature) {
+      renderedRows = signature;
       list.innerHTML = rows.map(function (r) {
         var mark = r.ok === true ? "ok" : r.ok === false ? "bad" : "unsure";
-        var glyph = r.ok === true ? "\u2713" : r.ok === false ? "\u2715" : "?";
-        return '<li class="chk ' + mark + '"><span class="chk-m">' + glyph + "</span>"
-          + '<span class="chk-b"><b>' + esc(r.name) + "</b>" + esc(r.said || "")
-          + (r.fix ? '<i>' + esc(r.fix) + "</i>" : "")
-          + "</span></li>";
+        var glyph = r.ok === true ? "✓" : r.ok === false ? "×" : "?";
+        var action = r.target && r.action ? '<button type="button" class="btn" data-connect="'
+          + esc(r.target) + '" aria-label="' + esc(r.action + " " + r.name) + '">'
+          + esc(r.action) + "</button>" : "";
+        return '<li class="chk ' + mark + '"><span class="chk-m" aria-hidden="true">' + glyph + "</span>"
+          + '<span class="chk-b"><b>' + esc(r.name) + "</b><span>" + esc(r.said) + "</span></span>" + action + "</li>";
       }).join("");
-      note.textContent = h.note || "";
-      if (h.state === "running") {
-        sawRunning = true;
-        emptyPolls = 0;
-        when.textContent = "Checking\u2026 " + rows.length + " of about 6";
-      } else if (h.state === "done") {
-        stopWatching("Test again", "Checked at " + (h.at || ""));
-      } else {
-        stopWatching("Test connections", h.state === "idle" ? "Check stopped" : "");
-      }
     }
-
-    function esc(s) {
-      return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
-        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
-      });
-    }
-
-    function follow() {
-      fetch("/api/status").then(function (r) { return r.json(); }).then(function (s) {
-        if (s.health) {
-          draw(s.health);
-          return;
-        }
-        emptyPolls += 1;
-        if (sawRunning || emptyPolls >= 5) {
-          stopWatching("Test connections", "Check interrupted");
-        }
-      }).catch(function () {
-        stopWatching("Test connections", "lost the desk server");
-      });
-    }
-
-    document.addEventListener("click", function (e) {
-      if (!e.target.closest("[data-check]")) return;
-      if (!parts()) return;
-      if (watching) { clearInterval(watching); watching = null; }
-      sawRunning = false;
-      emptyPolls = 0;
-      go.disabled = true;
-      go.textContent = "Checking";
-      note.textContent = "";
-      list.innerHTML = "";
-      when.textContent = "Starting\u2026";
-      fetch("/api/check", { method: "POST", headers: authHeaders() })
-        .then(function () {
-          if (!watching) watching = setInterval(follow, 900);
-          follow();
-        })
-        .catch(function () {
-          stopWatching("Test connections", "could not reach the desk server");
-        });
+    [].forEach.call(list.querySelectorAll("[data-connect]"), function (btn) {
+      btn.disabled = signing || (btn.dataset.connect === "database" && db.state === "running");
     });
-  })();
+    go.disabled = busy || signing;
+    updateText(go, busy ? "Checking…" : "Test connections");
+    updateText(document.querySelector(".chk-when"), h.at ? "Last checked at " + h.at : "");
+    updateText(document.querySelector(".chk-note"), h.state === "failed" ? h.note : "");
+    var progress = s.state === "signing_in" ? s : fix;
+    updateText(document.querySelector("[data-connect-message]"),
+      progress.state === "signing_in" || progress.state === "failed" ? progress.message : "");
+    var anchor = document.querySelector("[data-connect-link]");
+    if (anchor) {
+      var url = signing && safeUrl(progress.url);
+      anchor.hidden = !url;
+      if (url) anchor.href = url;
+      else anchor.removeAttribute("href");
+    }
+  }
+
+  function connectionRequest(url) {
+    if (url === "/api/check?quiet=1" && lastStatusSnap && !lastStatusSnap.repair) return;
+    fetch(url, { method: "POST", headers: authHeaders() })
+      .then(function (r) {
+        if (!r.ok) throw new Error("Connection request failed");
+        later(200);
+      }).catch(function () {
+        updateText(document.querySelector(".chk-when"), "Could not start. Try again.");
+        later(2000);
+      });
+  }
+  document.addEventListener("click", function (e) {
+    if (!e.target.closest) return;
+    var restart = e.target.closest("[data-restart-desk]");
+    if (restart) { restartDesk(restart); return; }
+    var btn = e.target.closest("[data-connect]");
+    if (btn) {
+      btn.disabled = true;
+      var target = btn.dataset.connect;
+      if (target === "all") { startMcpSignIn(false); return; }
+      connectionRequest(target === "database" ? "/api/db-login" : "/api/login?target=" + encodeURIComponent(target));
+    } else if (e.target.closest("[data-check]")) {
+      e.target.closest("[data-check]").disabled = true;
+      connectionRequest("/api/check");
+    } else if (e.target.closest("[data-settings],[data-open-conn]")) {
+      connectionRequest("/api/check?quiet=1");
+    }
+  });
 
   // Asking from a card. The question travels with the job it was asked about,
   // so the server can hand the agent the ticket, the item and its draft, and
@@ -785,27 +1045,23 @@
   // from the header while the page is still parsing, so the jobs below it are
   // not in the document yet: reaching for them here found nothing, which left
   // every card with the clipboard fallback and no way to actually send.
-  function showSends() {
-    [].forEach.call(document.querySelectorAll("[data-ask-send]"), function (b) {
+  function showSends(root) {
+    root = root || document;
+    [].forEach.call(root.querySelectorAll("[data-ask-send]"), function (b) {
       b.hidden = false;
     });
-    [].forEach.call(document.querySelectorAll(".ask-copy"), function (b) {
-      b.dataset.liveCursor = "1";
-      var ideName = (document.body && document.body.dataset.ideName) || "Cursor";
-      b.textContent = "Open in " + ideName + " \u2197";
-      b.title = "Open " + ideName + " in DANDORI with this job and your typed prompt preloaded (Option-click to copy instead)";
-    });
+    if (AI_META) syncAskButtons(currentAiTarget(), root);
     // A question still running when the page was drawn, from before a reload
     // or from another tab. Watch it like one asked here, so its answer lands in
     // place rather than the bubble sitting on "Thinking" until the next reload.
-    [].forEach.call(document.querySelectorAll(".qa[data-live]"), function (li) {
+    [].forEach.call(root.querySelectorAll(".qa[data-live]"), function (li) {
       var box = li.closest(".ask");
       if (box && li.dataset.qa && !mine[li.dataset.qa]) mine[li.dataset.qa] = { ref: box.dataset.ask };
     });
     if (pending()) later(0);
   }
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", showSends);
+    document.addEventListener("DOMContentLoaded", function () { showSends(); });
   } else {
     showSends();
   }
@@ -874,7 +1130,7 @@
   var touched = {};
   function hush(s) {
     quietUntil = Date.now() + 15000;
-    if (s && s.stamp) drawnFrom = s.stamp;
+    if (s && s.stamp && !s.live_parts) drawnFrom = s.stamp;
   }
 
   // One card's conversation, fetched and swapped in. What the owner has typed into a
@@ -898,6 +1154,7 @@
           var t = fu.querySelector("textarea");
           if (t && t.value.trim()) kept[fu.dataset.parent] = t.value;
         });
+        invalidatePart(threadEl);
         threadEl.innerHTML = html;
         for (var k in kept) {
           var back = threadEl.querySelector('.fu[data-parent="' + k + '"] textarea');
@@ -1192,7 +1449,7 @@
       b.addEventListener("click", function () {
         copyTextToClipboard(b.dataset.copy || "", b.dataset.copyHtml || "");
         var o = b.textContent;
-        b.textContent = "copied";
+        updateText(b, "copied");
         setTimeout(function () { b.textContent = o; }, 1200);
       });
     });
@@ -1470,11 +1727,10 @@
           err.turn = j.turn;
           throw err;
         }
-        adopt(j);
         // Saved before the page goes: the tray shows it again when reopened.
         settle(j.turn);
         if (j.reload) {
-          reloadKeepingPlace();
+          later(0);
           return;
         }
         statusEl.hidden = true;
@@ -1650,8 +1906,7 @@
         return r.json().catch(function () { return {}; }).then(function (j) {
           inflight -= 1;
           if (!r.ok) throw new Error(j.error || "Undo failed");
-          adopt(j);
-          if (j.reload) { reloadKeepingPlace(); return; }
+          if (j.reload) { later(0); return; }
           applyQeDomUpdate(uTray, j);
           var uTurn = undoBtn.closest(".qe-turn");
           if (uTurn) {
@@ -1807,42 +2062,143 @@
     });
   }
 
-  // Unified AI Split Button & Target Switcher (`Cursor` or `Grok Build` as installed, `Claude Code`, `Claude Desktop`, `Copy`).
+  // Native workspace handoffs and portable text briefs share the same scoped request.
+  var briefIcon = '<svg class="ai-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M3 1.5h6l4 4v9H3zM9 1.5v4h4M6 8h4M6 11h4"/></svg>';
   var AI_META = {
     "cursor": {
       // Named as installed: Cursor became Grok Build Desktop on 30 Nov 2026.
       name: (document.body && document.body.dataset.ideName) || "Cursor",
-      sub: "Its window on DANDORI, new agent chat at this spot",
+      sub: "Start a new chat in the project folder",
       svg: '<svg class="ai-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 13.5 5v6L8 14.2 2.5 11V5L8 1.8Z"/><path d="M8 8 13.3 5M8 8 2.7 5M8 8v6.1"/></svg>'
+    },
+    "codex": {
+      name: "Codex", sub: "Start a local chat with this task ready to review",
+      svg: '<svg class="ai-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 4-4 4 4 4m6-8 4 4-4 4m-2-10-2 12"/></svg>'
+    },
+    "chatgpt": {
+      name: "ChatGPT web", sub: "Review locally, then copy and open ChatGPT",
+      svg: briefIcon, label: "Review for ChatGPT"
+    },
+    "copy-brief": {
+      name: "Copy brief", sub: "Review and copy text for another service",
+      svg: briefIcon, label: "Copy brief…"
     },
     "claude-code": {
       name: "Claude Code",
-      sub: "Terminal on DANDORI, prompt sent, picks up this job's last session",
+      sub: "Open Terminal and resume recent work on this job",
       svg: '<svg class="ai-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 2.1v11.8M2.1 8h11.8M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4"/></svg>'
     },
     "claude-desktop": {
       name: "Claude Desktop",
-      sub: "Claude app Code tab on DANDORI at this spot",
+      sub: "Open the Code tab with your prompt ready",
       svg: '<svg class="ai-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 2.1v11.8M2.1 8h11.8M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4"/></svg>'
     }
   };
 
   function currentAiTarget() {
     var t = (window.deskPref && window.deskPref.get && window.deskPref.get("desk-ai-target")) || "cursor";
-    return AI_META[t] ? t : "cursor";
+    return Object.hasOwn(AI_META, t) ? t : "cursor";
   }
 
-  function syncAiButtons(target) {
+  function syncAskButtons(target, root) {
     var meta = AI_META[target] || AI_META.cursor;
-    [].forEach.call(document.querySelectorAll(".ai-go[data-ai-tpl]"), function (b) {
+    [].forEach.call((root || document).querySelectorAll(".ask-copy,.ctx-copy[data-ctx-ref]"), function (b) {
+      b.dataset.liveCursor = "1";
+      if (!b.disabled) updateText(b, meta.label || "Open in " + meta.name + " ↗");
+      b.title = meta.sub + ". Option-click to copy context.";
+    });
+  }
+  if (document.readyState !== "loading") syncAskButtons(currentAiTarget());
+
+  function syncAiButtons(target, root) {
+    if (!root) syncAskButtons(target);
+    var meta = AI_META[target] || AI_META.cursor;
+    [].forEach.call((root || document).querySelectorAll(".ai-go[data-ai-tpl]"), function (b) {
+      if (b.disabled) return;
       var tpl = b.dataset.aiTpl || "Open in {app}";
-      var lblText = tpl.replace("{app}", meta.name) + " \u2197";
+      var lblText = meta.label || tpl.replace("{app}", meta.name) + " \u2197";
       b.innerHTML = meta.svg + '<span class="ai-lbl">' + esc(lblText) + '</span>';
     });
   }
   window.deskSyncAiButtons = syncAiButtons;
 
+  function writeBrief(text) {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) return Promise.reject(new Error("Clipboard unavailable"));
+    try { return navigator.clipboard.writeText(text); }
+    catch (err) { return Promise.reject(err); }
+  }
+
+  // Keep the brief in this dialog. Only a button press writes to the clipboard.
+  // ChatGPT opens on its home page and the user decides what to paste and send.
+  function reviewBrief(text, target, source, manual, hasImages) {
+    var dlg = document.getElementById("handoff-preview");
+    var field = document.getElementById("handoff-brief");
+    var info = document.getElementById("handoff-info");
+    var copy = document.getElementById("handoff-copy");
+    var open = document.getElementById("handoff-open");
+    var cancel = document.getElementById("handoff-cancel");
+    var link = document.getElementById("handoff-link");
+    var status = document.getElementById("handoff-status");
+    var web = target === "chatgpt";
+    var busy = false, launched = false;
+    if (!dlg || dlg.open || !text) throw new Error("Brief unavailable");
+    field.value = text;
+    open.hidden = !web;
+    link.hidden = true;
+    open.disabled = copy.disabled = false;
+    updateText(cancel, "Cancel");
+    updateText(status, "");
+    updateText(document.getElementById("handoff-title"), web ? "Review for ChatGPT" : "Review brief");
+    updateText(info, (manual ? "Copy this text and paste it into your workspace." :
+      "Edit this local copy before sharing. Nothing is sent automatically.") +
+      (hasImages ? " Add screenshots separately in the destination chat." : ""));
+
+    function selectManually() {
+      updateText(status, "Clipboard access failed. Use your device’s Copy command on the selected text.");
+      field.focus();
+      field.select();
+      link.hidden = !web;
+    }
+    function copyBrief(andOpen) {
+      if (busy || (andOpen && launched)) return;
+      if (!field.value.trim()) { updateText(status, "Enter some text to copy."); field.focus(); return; }
+      busy = true;
+      copy.disabled = open.disabled = true;
+      writeBrief(field.value).then(function () {
+        if (!dlg.open || dlg.onclose !== clear) return;
+        updateText(status, "Copied. Paste the brief into your chat when ready.");
+        updateText(cancel, "Done");
+        if (andOpen) {
+          launched = true;
+          link.hidden = false;
+          window.open("https://chatgpt.com/", "_blank", "noopener,noreferrer");
+        }
+      }, function () {
+        if (dlg.open && dlg.onclose === clear) selectManually();
+      }).finally(function () {
+        if (dlg.onclose !== clear) return;
+        busy = false;
+        copy.disabled = false;
+        open.disabled = launched;
+      }).catch(function () { updateText(status, "Copied. Use the link to open ChatGPT."); });
+    }
+    function clear() {
+      dlg.onclose = dlg.onkeydown = copy.onclick = open.onclick = cancel.onclick = null;
+      field.value = "";
+      if (source && source.isConnected) source.focus({preventScroll:true});
+    }
+    dlg.onclose = clear;
+    dlg.onkeydown = function (e) { e.stopPropagation(); };
+    copy.onclick = function () { copyBrief(false); };
+    open.onclick = function () { if (web) copyBrief(true); };
+    cancel.onclick = function () { dlg.close(); };
+    dlg.showModal();
+    dlg.scrollTop = field.scrollTop = 0;
+    if (manual) selectManually();
+  }
+
   var aiMenuEl = null;
+  var handoffBusy = false;
   var aiMenuPickBtn = null;
   function closeAiMenu() {
     if (aiMenuEl) { aiMenuEl.remove(); aiMenuEl = null; }
@@ -1850,7 +2206,7 @@
   }
 
   function triggerAiButton(b, overrideTarget, forceCopy, overrideMode) {
-    if (!b || b.disabled) return;
+    if (!b || b.disabled || handoffBusy) return;
     var askBox = b.closest && b.closest(".ask");
     var panel = (b.closest && (b.closest(".fu") || b.closest(".ask-box"))) || (askBox && askBox.querySelector(".ask-box"));
     var nearSlot = findQeSlot(b);
@@ -1874,6 +2230,7 @@
     var meta = AI_META[target] || AI_META.cursor;
     var lblSpan = b.querySelector(".ai-lbl");
     var origHtml = b.innerHTML;
+    handoffBusy = true;
     b.disabled = true;
     function setBtnText(txt) {
       if (lblSpan) lblSpan.textContent = txt;
@@ -1882,31 +2239,44 @@
     function restoreBtn() {
       b.disabled = false;
       b.innerHTML = origHtml;
-      if (b.dataset.aiTpl) syncAiButtons(currentAiTarget());
+      handoffBusy = false;
+      if (!b.dataset.aiTpl) syncAskButtons(currentAiTarget());
+      else if (target !== currentAiTarget()) syncAiButtons(currentAiTarget(), b.parentNode);
     }
 
     if (forceCopy) {
       setBtnText("Copying\u2026");
       var ctxUrl = "/api/context?ref=" + encodeURIComponent(ref) + (draftNum ? "&draft=" + encodeURIComponent(draftNum) : "");
-      fetch(ctxUrl, { headers: authHeaders() }).then(function (r) {
+      fetch(ctxUrl, { headers: authHeaders(), signal: requestDeadline(15000) }).then(function (r) {
         if (!r.ok) throw new Error("context failed");
         return r.json();
       }).then(function (j) {
         var md = (j.markdown || "") + (question ? "\n\n## My Request\n\n" + question : "");
-        return copyTextToClipboard(md);
-      }).then(function () {
-        setBtnText("Copied context!");
-        setTimeout(restoreBtn, 1600);
+        return writeBrief(md).then(function () {
+          setBtnText("Context copied");
+          setTimeout(restoreBtn, 1600);
+        }, function () {
+          restoreBtn();
+          reviewBrief(md, "copy-brief", b, true, imgs.length);
+        });
       }).catch(function () {
-        setBtnText("Copy failed");
+        setBtnText("Could not prepare context");
         setTimeout(restoreBtn, 1600);
       });
       return;
     }
 
-    setBtnText("Opening " + meta.name + "\u2026");
+    // Older services treat an unknown target as Cursor. Do not send new
+    // handoffs to one, even when a saved preference already names the target.
+    if ((meta.label || target === "codex") &&
+        (!lastStatusSnap || !(lastStatusSnap.ai_targets || []).includes(target))) {
+      setBtnText("Update in Settings → Connections");
+      setTimeout(restoreBtn, 4000);
+      return;
+    }
+    setBtnText(meta.label ? "Preparing brief…" : "Opening " + meta.name + "…");
     fetch("/api/open-ai", {
-      method: "POST",
+      method: "POST", signal: requestDeadline(45000),
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         target: target,
@@ -1915,46 +2285,50 @@
         draft: draftNum || 0,
         question: question,
         follow_up: followUp,
-        images: imgs
+        images: meta.label ? [] : imgs
       })
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) throw new Error(j.error || "failed");
-        // The server says what it really did: a link the app drops is not
-        // "Opened", and the owner has to know to paste.
-        // It copies on its own side, so fallback_copy only comes back when
-        // that failed and the page has to try.
-        var said = j.message || "";
-        var hold = (!j.opened || /\u2318|paste/i.test(said)) ? 5200 : 1800;
+        if (meta.label) {
+          if (!j.portable || j.opened || typeof j.brief !== "string" || !j.brief.trim()) {
+            throw new Error("Missing local brief");
+          }
+          restoreBtn();
+          reviewBrief(j.brief, target, b, false, imgs.length);
+          return;
+        }
         if (j.fallback_copy) {
-          return copyTextToClipboard(j.fallback_copy).then(function () {
-            setBtnText(said || "Copied the prompt");
-            return hold;
+          return writeBrief(j.fallback_copy).then(function () {
+            setBtnText(j.opened ? "Task copied · paste in " + meta.name : "App unavailable · task copied");
+            setTimeout(restoreBtn, 4500);
+          }, function () {
+            restoreBtn();
+            reviewBrief(j.fallback_copy, "copy-brief", b, true, false);
           });
         }
-        setBtnText(said || ("Opened in " + meta.name));
-        return hold;
+        setBtnText(j.message || (j.opened ? "Opened in " + meta.name : "App unavailable"));
+        setTimeout(restoreBtn, !j.opened || /⌘|paste/i.test(j.message || "") ? 5200 : 1800);
       });
-    }).then(function (ms) {
-      setTimeout(restoreBtn, ms || 1800);
     }).catch(function () {
-      setBtnText("Could not open");
-      setTimeout(restoreBtn, 1800);
+      setBtnText(meta.label ? "Could not prepare brief" : "Could not open workspace");
+      setTimeout(restoreBtn, 2400);
     });
   }
 
-  function openAiMenu(pickBtn) {
+  function openAiMenu(pickBtn, arrow) {
     if (aiMenuPickBtn === pickBtn) { closeAiMenu(); return; }
     closeAiMenu();
     var split = pickBtn.closest(".ai-split");
     var goBtn = split && split.querySelector(".ai-go");
-    if (!goBtn) return;
+    if (!goBtn || goBtn.disabled || handoffBusy) return;
 
     var cur = currentAiTarget();
     var m = document.createElement("div");
     m.className = "ai-menu";
     m.setAttribute("role", "menu");
-    var rows = ["cursor", "claude-code", "claude-desktop"].map(function (k) {
+    m.setAttribute("aria-label", "Choose a workspace to use now and set as default");
+    var rows = Object.keys(AI_META).map(function (k) {
       var info = AI_META[k];
       var on = k === cur;
       return '<button type="button" role="menuitemradio" aria-checked="' + on + '" data-ai-choice="' + k + '">' +
@@ -1988,7 +2362,7 @@
       }
     }
     m.innerHTML =
-      '<div class="ai-menu-h">Open this spot in</div>' +
+      '<div class="ai-menu-h">Use now and set as default</div>' +
       rows +
       '<hr>' +
       altModeHtml +
@@ -2008,17 +2382,41 @@
       ? (rect.top - mh - 6)
       : (rect.bottom + 6);
     m.style.left = Math.round(left) + "px";
-    m.style.top = Math.round(top) + "px";
+    m.style.top = Math.round(Math.max(8, Math.min(top, window.innerHeight - mh - 8))) + "px";
 
     aiMenuEl = m;
     aiMenuPickBtn = pickBtn;
     pickBtn.setAttribute("aria-expanded", "true");
-
+    var choices = [].slice.call(m.querySelectorAll("[data-ai-choice]"));
+    var current = arrow === "ArrowUp" ? choices[choices.length - 1] :
+      arrow === "ArrowDown" ? choices[0] : m.querySelector('[aria-checked="true"]') || choices[0];
+    choices.forEach(function (choice) { choice.tabIndex = -1; });
+    // Focus scrolls a checked item into view even in a short landscape viewport.
+    if (current) current.focus();
+    m.addEventListener("keydown", function (ev) {
+      ev.stopPropagation(); // Desk shortcuts must not change views behind the menu.
+      var i = choices.indexOf(ev.target);
+      if (ev.key === "Escape" || ev.key === "Tab") {
+        closeAiMenu();
+        pickBtn.focus({preventScroll:true});
+        if (ev.key === "Escape") ev.preventDefault();
+        return;
+      }
+      if (ev.key === "ArrowDown") i = (i + 1) % choices.length;
+      else if (ev.key === "ArrowUp") i = (i + choices.length - 1) % choices.length;
+      else if (ev.key === "Home") i = 0;
+      else if (ev.key === "End") i = choices.length - 1;
+      else return;
+      ev.preventDefault();
+      choices[i].focus();
+    });
     m.addEventListener("click", function (ev) {
       var opt = ev.target && ev.target.closest && ev.target.closest("[data-ai-choice]");
       if (!opt) return;
       var choice = opt.dataset.aiChoice;
+      ev.stopPropagation();
       closeAiMenu();
+      pickBtn.focus({preventScroll:true});
       if (choice === "copy") {
         triggerAiButton(goBtn, "", true);
         return;
@@ -2052,8 +2450,18 @@
 
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape" && aiMenuEl) closeAiMenu();
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    var pickBtn = e.target && e.target.closest && e.target.closest(".ai-pick");
+    if (!pickBtn) return;
+    e.preventDefault();
+    openAiMenu(pickBtn, e.key);
   });
   window.addEventListener("scroll", function () { if (aiMenuEl) closeAiMenu(); }, { passive: true });
+  window.addEventListener("resize", function () {
+    if (!aiMenuEl) return;
+    aiMenuPickBtn.focus({preventScroll:true});
+    closeAiMenu();
+  });
 
   // Clicking a `Draft N` chip inside a step jumps straight to that draft and opens it.
   document.addEventListener("click", function (e) {
@@ -2224,7 +2632,7 @@
   // fetched and swapped in. Which week the owner flipped to survives the page
   // reloading itself under them for ten minutes, so a sweep landing does not throw them back
   // to now mid-look, and after that, or in a new tab, it is this week again.
-  var weekRequest = 0;
+  var weekRequest = 0, navigatingWeek = false;
   function weekTo(offset, quiet) {
     var w = document.getElementById("week");
     if (!w || !w.classList) return;
@@ -2233,20 +2641,32 @@
       if (offset) sessionStorage.setItem("desk-week", JSON.stringify({ o: offset, at: Date.now() }));
       else sessionStorage.removeItem("desk-week");
     } catch (err) { /* private mode: it just will not remember */ }
-    if (String(offset) === w.dataset.offset) return;
     var request = ++weekRequest;
+    if (String(offset) === w.dataset.offset) {
+      navigatingWeek = false;
+      w.classList.remove("week-loading");
+      return;
+    }
+    navigatingWeek = true;
     w.classList.add("week-loading");
-    fetch("/api/week?offset=" + offset).then(function (r) {
+    fetch("/api/week?offset=" + offset, {signal: requestDeadline(10000)}).then(function (r) {
       if (!r.ok) throw new Error("the desk server would not draw that week");
       return r.text();
     }).then(function (html) {
       var cur = document.getElementById("week");
-      if (!cur || request !== weekRequest) return;
+      if (request !== weekRequest) return;
+      navigatingWeek = false;
+      if (!cur) return;
       var t = document.createElement("div");
       t.innerHTML = html.trim();
-      if (t.firstChild) cur.replaceWith(t.firstChild);
+      if (!t.firstElementChild || t.firstElementChild.id !== "week") throw new Error("Week unavailable");
+      var shown = cur.closest("[data-part]");
+      cur.replaceWith(t.firstElementChild);
+      if (shown) shown.dataset.rev = "";
       meetMark();
     }).catch(function (err) {
+      if (request !== weekRequest) return;
+      navigatingWeek = false;
       w.classList.remove("week-loading");
       if (!quiet) say(err.message, "bad");
     });
@@ -2276,38 +2696,42 @@
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", weekBack);
   else weekBack();
 
-  // The calendar. "Calendar 12m ago" reads it again now; the server does it in a
-  // thread and this follows /api/status until it settles. A read that found the
-  // meetings changed rewrites state/calendar.json, and the page reloads itself
-  // from that like any other source, so nothing here redraws the week.
-  var calWatch = null;
-  function calFollow(b) {
-    fetch("/api/status").then(function (r) { return r.json(); }).then(function (s) {
-      var c = s.calendar || {};
-      if (c.state === "running") return;
-      clearInterval(calWatch); calWatch = null;
-      if (b && b.removeAttribute) b.removeAttribute("aria-busy");
-      if (c.state === "failed") say("Calendar: " + (c.said || "could not read it"), "bad");
-      else if (b) b.textContent = "Calendar just now";
-    }).catch(function () {
-      clearInterval(calWatch); calWatch = null;
-      if (b && b.removeAttribute) b.removeAttribute("aria-busy");
-      say("lost the desk server", "bad");
+  // Both calendar buttons follow the existing heartbeat. Never manufacture a
+  // successful timestamp or let an older request finish a newer refresh.
+  var calendarPosting = false;
+  function paintCalendar(s) {
+    var state = (s.calendar || {}).state;
+    var busy = calendarPosting || state === "running";
+    [].forEach.call(document.querySelectorAll("[data-cal-sync]"), function (b) {
+      if (busy) b.setAttribute("aria-busy", "true");
+      else b.removeAttribute("aria-busy");
+      updateText(b, busy ? "Reading calendar" : state === "failed" ?
+        "Calendar behind · retry" : s.cal_ago ? "Calendar " + s.cal_ago : "Calendar not checked");
     });
   }
+  function syncCalendar() {
+    if (calendarPosting || ((lastStatusSnap || {}).calendar || {}).state === "running") return;
+    calendarPosting = true;
+    paintCalendar(lastStatusSnap || {});
+    var btn = document.getElementById("sp-cal-btn");
+    if (btn) btn.disabled = true;
+    updateText(document.getElementById("sp-cal-said"), "Syncing…");
+    fetch("/api/calendar", {method: "POST", headers: authHeaders(), signal: requestDeadline(10000)})
+      .then(function (r) {
+        if (!r.ok) throw new Error("Calendar sync could not start");
+        calendarPosting = false;
+        later(400);
+      }).catch(function () {
+        calendarPosting = false;
+        paintCalendar(lastStatusSnap || {});
+        if (btn) btn.disabled = false;
+        updateText(document.getElementById("sp-cal-said"), "Could not start · retry");
+        say("Calendar sync could not start", "bad");
+        later(2500);
+      });
+  }
   document.addEventListener("click", function (e) {
-    var b = e.target.closest && e.target.closest("[data-cal-sync]");
-    if (!b || b.getAttribute("aria-busy") === "true") return;
-    b.setAttribute("aria-busy", "true");
-    b.textContent = "Reading calendar";
-    fetch("/api/calendar", { method: "POST", headers: authHeaders() }).then(function (r) {
-      if (!r.ok) throw new Error("the desk server would not read the calendar");
-      if (!calWatch) calWatch = setInterval(function () { calFollow(b); }, 2000);
-    }).catch(function (err) {
-      b.removeAttribute("aria-busy");
-      b.textContent = "Calendar";
-      say(err.message, "bad");
-    });
+    if (e.target.closest && e.target.closest("[data-cal-sync]")) syncCalendar();
   });
   // Set in Asana: the owner's own press, on one ticket, moving its Status to the
   // one the timeline says it should be. The server answers once Asana has, and
@@ -2316,7 +2740,7 @@
     var b = e.target.closest && e.target.closest("[data-asana-status]");
     if (!b || b.getAttribute("aria-busy") === "true") return;
     b.setAttribute("aria-busy", "true");
-    b.textContent = "Setting";
+    updateText(b, "Setting");
     fetch("/api/asana-status", {
       method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
@@ -2325,22 +2749,19 @@
       return r.json().then(function (j) { return { ok: r.ok, j: j }; });
     }).then(function (res) {
       if (!res.ok) throw new Error(res.j.error || "Asana did not take it");
-      b.textContent = "Set";
+      updateText(b, "Set");
       say("Asana Status is now " + res.j.now);
     }).catch(function (err) {
       b.removeAttribute("aria-busy");
-      b.textContent = "Set in Asana";
+      updateText(b, "Set in Asana");
       say(err.message || "lost the desk server", "bad");
     });
   });
-  // Notes to fold in is a refresh: the sweep reads the Gemini notes the digest
-  // names and puts what was said on the tickets. Same button, same run.
+  // An explicit request for meeting notes follows the same incremental path.
   document.addEventListener("click", function (e) {
     var b = e.target.closest && e.target.closest("[data-cal-fold]");
     if (!b) return;
-    var r = document.getElementById("refresh");
-    if (r && !r.disabled) r.click();
-    else say("A refresh is already running; it reads the notes too.");
+    if (scoutNowBtn && !scoutNowBtn.disabled) scoutNowBtn.click();
   });
 
   // Which meeting is on now and which is next, marked on the strip and offered
@@ -2372,7 +2793,15 @@
     var mins = Math.round((Date.parse(next.s) - now) / 60000);
     chip.href = safeUrl(next.j);
     // The time first, so the stylesheet's ellipsis eats the title and not the minutes.
-    chip.textContent = (mins > 0 ? "Join in " + mins + "m: " : "Join now: ") + next.t;
+    var when = mins > 0 ? "Join in " + mins + "m" : "Join now";
+    var label = when + ": " + next.t;
+    if (chip.getAttribute("aria-label") !== label) {
+      chip.setAttribute("aria-label", label);
+      chip.textContent = when;
+      var title = document.createElement("span");
+      title.textContent = ": " + next.t;
+      chip.appendChild(title);
+    }
     chip.title = next.t;
     chip.className = "meet-now" + (mins > 0 ? " later" : "");
     chip.hidden = false;
@@ -2487,12 +2916,22 @@
   // shows the move, and reloading to show it again was the flash that made a
   // press look like it had broken the page. A move made anywhere else still
   // reloads it, because that stamp was never handed to this page.
-  var inflight = 0;
+  var inflight = 0, localEdits = 0, verifiedEdits = 0;
+  // A local swap can return to the original server revision after Undo. An
+  // old hash would then make the next comparison skip the intermediate DOM.
+  function invalidatePart(node) {
+    var part = node.closest("[data-part]");
+    if (part) {
+      part.dataset.rev = "";
+      localEdits++;
+    }
+  }
   function swapMoveView(node, html) {
     var wrap = document.createElement("div");
     wrap.innerHTML = html.trim();
     var next = wrap.firstElementChild;
     if (!next || next.id !== node.id) return false;
+    invalidatePart(node);
     node.replaceWith(next);
     if (window.deskRememberFolds) window.deskRememberFolds(next);
     return true;
@@ -2510,6 +2949,7 @@
     if (ticket.querySelector(".ask-box:not([hidden]),.qe-slot:not([hidden]),.ask-imgs:not([hidden]),.qa[data-live]") ||
         [].some.call(ticket.querySelectorAll("textarea"), function (t) { return t.value.trim(); })) return false;
     if (!swapMoveView(todo, views.todo) || !swapMoveView(ticket, views.ticket)) return false;
+    if (window.deskChoices) window.deskChoices();
     var badge = document.querySelector('.views [data-view="desk"] .badge');
     if (badge) {
       badge.textContent = String(views.mine);
@@ -2542,7 +2982,9 @@
         // Never hide a concurrent sweep by claiming its stamp for a partial redraw.
         if (!j.redraw && (!j.previous || j.previous === drawnFrom)) {
           try {
-            if (!j.views || syncMove(j.views, body.week)) adopt(j);
+            if (j.views) syncMove(j.views, body.week);
+            // Reconcile counts, speaking view and any concurrent changes after Undo.
+            if (!(lastStatusSnap || {}).live_parts) adopt(j);
           } catch (err) {
             // The save succeeded. Leave the old stamp for the safe reload.
             if (changed) changed.hidden = false;
@@ -2696,7 +3138,7 @@
     var b = document.createElement("button");
     b.type = "button";
     b.setAttribute("role", "menuitem");
-    b.textContent = label;
+    updateText(b, label);
     if (small) {
       var s = document.createElement("small");
       s.textContent = small;
@@ -2835,7 +3277,7 @@
       var t = document.createElement("span");
       t.className = "wp-t";
       var b = document.createElement("b");
-      b.textContent = label || p.name;
+      updateText(b, label || p.name);
       t.appendChild(b);
       var sub = [p.team ? "Team" : p.org, p.ja].filter(Boolean).join(" · ");
       if (sub) {
@@ -2983,10 +3425,10 @@
   // the status. The arrow beside it is for when the guess is wrong: someone
   // else replies, or nothing comes back at all.
   // This script is inlined above the cards, so the bars are not there yet.
-  function showFeet() {
-    [].forEach.call(document.querySelectorAll(".draft-foot"), function (f) { f.hidden = false; });
+  function showFeet(root) {
+    [].forEach.call((root || document).querySelectorAll(".draft-foot"), function (f) { f.hidden = false; });
   }
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", showFeet);
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { showFeet(); });
   else showFeet();
   function box(b) { return b.closest(".act-draft"); }
   function postedLook(b, who, close) {
@@ -3165,11 +3607,12 @@
       }, waitMs);
       return;
     }
-    if (lastCheckedEpoch > 0 && (Date.now() / 1000 - lastCheckedEpoch) >= autoMins * 60) {
+    if (!(lastStatusSnap || {}).live_parts && lastCheckedEpoch > 0 && (Date.now() / 1000 - lastCheckedEpoch) >= autoMins * 60) {
       var d = new Date(), wd = d.getDay(), hr = d.getHours();
       if (wd >= 1 && wd <= 5 && hr >= 8 && hr < 20) triggerScout();
     }
   }
+  window.addEventListener("online", onReturn);
   document.addEventListener("visibilitychange", onReturn);
   window.addEventListener("focus", function () { if (!document.hidden) onReturn(); });
 

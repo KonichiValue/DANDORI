@@ -142,6 +142,10 @@ function makePage(options) {
     clearInterval: (id) => { intervals.delete(id); },
     // Whatever the test wants the server to be saying this poll.
     fetch: (url, init) => {
+      if (url === "/api/changes" && sandbox.patch) {
+        sandbox.fetchCalls.push({ url, opts: init });
+        return Promise.resolve({ok:true, json:() => Promise.resolve(sandbox.patch)});
+      }
       sandbox.fetched.push(url);
       sandbox.fetchCalls.push({ url, opts: init || {} });
       if (sandbox.postStatus && url.indexOf("/api/prep") === 0) {
@@ -196,6 +200,97 @@ async function run() {
       `reloaded ${page.reloads.count} times`);
     check("same stamp keeps watching", page.timers.length > 0,
       "no follow-up poll was scheduled, so the page went blind");
+  }
+
+  // A live server changes two tickets while one is being edited. Only the
+  // edited ticket waits. It catches up without another request or reload.
+  {
+    const page = makePage({typed: "keep my draft"});
+    const doc = page.sandbox.document;
+    let editing = true;
+    const a = element({dataset: {part:"a", rev:"1"}, innerHTML:"old A",
+      querySelector: () => editing ? page.textarea : null});
+    const b = element({dataset: {part:"b", rev:"1"}, innerHTML:"old B"});
+    a.nextElementSibling = b;
+    page.ids["view-desk"] = element({firstElementChild:a});
+    page.ids["view-standup"] = element();
+    const all = doc.querySelectorAll;
+    doc.querySelectorAll = sel => sel === "[data-part]" ? [a,b] : all(sel);
+    page.sandbox.reply = {state:"idle", asks:{}, stamp:"B", live_parts:true};
+    page.sandbox.patch = {stamp:"B", board:"B", order:["a","b"],
+      parts:{a:["2","new A"],b:["2","new B"]}};
+    await settle();
+    check("other cards update while typing", b.innerHTML === "new B" &&
+      a.innerHTML === "old A" && page.textarea.value === "keep my draft", b.innerHTML);
+    editing = false;
+    page.timers.pop().fn();
+    await settle();
+    const sent = page.sandbox.fetchCalls.filter(c => c.url === "/api/changes");
+    check("edited card catches up automatically without a second fetch",
+      a.innerHTML === "new A" && sent.length === 1 && page.reloads.count === 0, a.innerHTML);
+    check("live update sends revisions only", sent.length && sent[0].opts.body === '{"a":"1","b":"1"}' &&
+      !!sent[0].opts.headers["X-Desk-Key"], "missing revisions or key");
+  }
+
+  // Apply a delta during a gesture. Recheck editors after settling and
+  // keep the untouched cards out of the hot path on a long board.
+  {
+    const page = makePage({});
+    const {sandbox, ids} = page;
+    const doc = sandbox.document;
+    let resume, scans = 0, editing = false;
+    const nodes = Array.from({length: 250}, (_, i) => element({
+      dataset: {part:"p"+i, rev:"1"}, innerHTML:"original",
+      querySelector: () => { if (i !== 10) scans++; return editing && i === 10 ? page.textarea : null; }
+    }));
+    nodes.forEach((n,i) => { n.nextElementSibling = nodes[i+1]; });
+    ids["view-desk"] = element({firstElementChild:nodes[0]});
+    ids["view-standup"] = element();
+    ids.week = element({dataset:{offset:"2"}});
+    const all = doc.querySelectorAll;
+    doc.querySelectorAll = s => s === "[data-part]" ? nodes : all(s);
+    sandbox.window.deskPlace = {
+      take(){}, put(){}, whenStill: () => new Promise(done => {resume = done;})
+    };
+    sandbox.reply = {state:"idle", live_parts:true, stamp:"B", asks:{}};
+    sandbox.patch = {stamp:"B", board:"B", order:nodes.map(n=>n.dataset.part),
+      weekOffset:2, parts:{p10:["2","new"]}};
+    await settle();
+    check("delta waits while the page is scrolling", !!resume && nodes[10].innerHTML === "original");
+    const sent = sandbox.fetchCalls.filter(c => c.url === "/api/changes");
+    check("the visible week is compared", sent.length === 1 && JSON.parse(sent[0].opts.body)._weekOffset === 2);
+    editing = true;
+    resume();
+    await settle();
+    check("a new editor opened during momentum is preserved", nodes[10].innerHTML === "original");
+    editing = false;
+    page.timers.pop().fn();
+    await settle();
+    check("one changed card skips editor scans on 249 unchanged cards",
+      !scans && nodes[10].innerHTML === "new" && !page.reloads.count, String(scans));
+  }
+
+  {
+    const page = makePage({});
+    await settle();
+    const {sandbox, intervals} = page;
+    const count = intervals.size, b = element(), doc = sandbox.document;
+    const all = doc.querySelectorAll;
+    doc.querySelectorAll = s => s === "[data-cal-sync]" ? [b] : all(s);
+    const e = {target: element({closest:s => s === "[data-cal-sync]" ? b : null})};
+    for (let i=0;i<2;i++) doc.clicks.forEach(fn => fn(e));
+    await settle();
+    check("calendar shares one heartbeat and coalesces concurrent clicks",
+      count === intervals.size && sandbox.fetched.filter(u => u === "/api/calendar").length === 1);
+    sandbox.reply.calendar = {state:"failed"};
+    page.timers.pop().fn();
+    await settle();
+    check("a failed read never claims calendar is current", b.textContent.includes("behind"));
+    sandbox.reply.calendar = {state:"done"};
+    sandbox.reply.cal_ago = "9m ago";
+    page.timers.pop().fn();
+    await settle();
+    check("calendar age comes from the server", b.textContent === "Calendar 9m ago");
   }
 
   // 2. The board moved and nothing is half-written. This is `./tick.py 26` in a
@@ -565,33 +660,69 @@ async function run() {
       page.sandbox.fetched.join(", "));
   }
 
-  // 21. Test connections stops its polling interval when health.state === "idle"
-  //     (for example after a server restart mid-check).
+  // The activity panel can remain open throughout a delta.
+  {
+    const page = makePage({ syncOpen: true });
+    page.sandbox.reply = {...page.sandbox.reply, state:"running", checked_epoch:1};
+    await settle();
+    const reply = page.sandbox.reply = {...page.sandbox.reply, state:"done", checked_epoch:2};
+    reply.runs = [
+      {kind:"Delta", when:"11:00", took:81, calls:7, lead:'{"board":{"checked":', bullets:["A new <note>"]},
+      {kind:"Refresh", when:"09:00", took:9, calls:2, lead:"Reviewed all jobs"}
+    ];
+    page.timers.pop().fn();
+    await settle();
+    const html = page.ids["sp-runs"].innerHTML || "";
+    check("open activity updates on completion and hides patch JSON", html.includes("Reviewed all jobs") &&
+      html.includes("A new &lt;note&gt;") && !html.includes("checked"), html);
+    page.timers.pop().fn();
+    await settle();
+    check("idle heartbeats leave the activity list alone",
+      page.sandbox.fetched.filter(url=>url==="/api/activity").length === 1, page.sandbox.fetched.join(", "));
+  }
+
+  // Settings shares the desk heartbeat. A retest leaves the last row in place.
   {
     const page = makePage({ stamp: "AAA", withCheck: true });
+    const rows = [{ name: "Slack", ok: true, said: "Connected." },
+      { name: "Google", ok: false, target: "google",
+      action: "Reconnect", said: "Approval required." }];
+    const list = page.checkEls[".chk-rows"];
+    let writes = 0, html = "";
+    Object.defineProperty(list, "innerHTML", {
+      get() { return html; }, set(value) { writes++; html = value; },
+    });
     page.sandbox.reply = {
-      state: "idle", message: "", asks: {}, stamp: "AAA",
-      health: { state: "running", rows: [{ name: "Claude", ok: true, said: "ok" }], note: "" },
+      state: "done", message: "Updated", asks: {}, stamp: "AAA",
+      health: { state: "done", rows, note: "Check Google." },
     };
     await settle();
+    check("Settings exposes Google reconnect after a completed run",
+      html.includes('data-connect="google"') && html.includes("Reconnect"), html);
+    check("Settings puts repairs before connected services", html.indexOf("Google") < html.indexOf("Slack"), html);
+    const beforeCheck = page.intervals.size;
     const btn = page.checkEls["[data-check]"];
     btn.closest = (sel) => (sel === "[data-check]" ? btn : null);
     page.sandbox.document.clicks.forEach((fn) => fn({ target: btn }));
     await settle();
-    const checkIv = [...page.intervals.entries()].find(([, v]) => v.ms === 900);
-    check("Test connections starts 900ms health polling interval", !!checkIv, "no 900ms interval found");
-
-    // Simulate a server restart returning health.state === "idle".
-    page.sandbox.reply = {
-      state: "idle", message: "", asks: {}, stamp: "AAA",
-      health: { state: "idle", rows: [], note: "" },
-    };
-    if (checkIv) checkIv[1].fn();
+    check("Test connections uses one heartbeat", page.intervals.size === beforeCheck &&
+      page.sandbox.fetched.includes("/api/check"), "extra interval or missing check");
+    page.sandbox.reply.health.state = "running";
+    page.timers.splice(0).forEach((t) => t.fn());
     await settle();
-    const stillWatching = [...page.intervals.values()].some((v) => v.ms === 900);
-    check("Test connections clears polling interval when health.state === 'idle'",
-      !stillWatching && btn.disabled === false,
-      `stillWatching=${stillWatching}, disabled=${btn.disabled}`);
+    check("a retest keeps the original row", writes === 1 && btn.disabled, String(writes));
+    const google = element({dataset: {connect: "google"}});
+    google.closest = (sel) => sel === "[data-connect]" ? google : null;
+    page.sandbox.document.clicks.forEach((fn) => fn({target: google}));
+    await settle();
+    const req = page.sandbox.fetchCalls.find((r) => r.url === "/api/login?target=google");
+    check("Reconnect targets only Google with the desk key",
+      req && req.opts.method === "POST" && !!req.opts.headers["X-Desk-Key"], JSON.stringify(req));
+    page.sandbox.reply.health = {state: "done", rows: [{name: "Google", ok: true, said: "Connected."}]};
+    page.timers.splice(0).forEach((t) => t.fn());
+    await settle();
+    check("verified repair clears action without reloading", !btn.disabled && writes === 2 &&
+      html.includes("Connected.") && !html.includes("data-connect") && !page.reloads.count, html);
   }
 
   // 22. base.js: X-Desk-Key header on /api/prefs, debounced scroll persistence,
@@ -617,7 +748,7 @@ async function run() {
       },
       document: {
         body: element({ dataset: { meeting: "", meetingLabel: "standup", defaultView: "desk" } }),
-        documentElement: { setAttribute() {}, dataset: {} },
+        documentElement: { setAttribute() {}, dataset: {}, style: {} },
         getElementById: () => null,
         querySelector: () => null,
         querySelectorAll: () => [],
@@ -656,6 +787,23 @@ async function run() {
     };
     vm.runInNewContext(baseSrc, baseSandbox, { filename: "core/static/base.js" });
 
+    let scrolls = 0, reads = 0, scans = 0;
+    const anchor = element({id:"speaking-1",offsetParent:{},
+      getBoundingClientRect(){reads++;return {top:60};}});
+    const bw = baseSandbox.window, bd = baseSandbox.document;
+    bw.scrollTo = () => {scrolls++;};
+    bd.elementFromPoint = () => ({closest: sel => sel.includes(".st-tk") ? anchor : null});
+    bd.getElementById = id => id === anchor.id ? anchor : null;
+    bd.querySelectorAll = () => {scans++;return [];};
+    const pos = bw.deskPlace.take();
+    bw.deskPlace.put(pos);
+    bw.deskPlace.put({key:"", y:bw.scrollY});
+    check("speaking view anchors without a full document scan", pos.key === "#speaking-1" && !scans && reads === 2);
+    check("an unchanged position never cancels momentum", !scrolls);
+    anchor.getBoundingClientRect = () => ({top:90});
+    bw.deskPlace.put(pos);
+    check("a card that moved above the reader restores the reading line", scrolls === 1);
+
     // Prefs POST uses X-Desk-Key header and no ?k= query string.
     baseSandbox.window.deskPref.set("desk-theme", "dark");
     const prefTimer = [...baseTimers.values()].find((t) => t.ms === 400);
@@ -666,6 +814,19 @@ async function run() {
         && baseFetchCalls[0].url === "/api/prefs"
         && baseFetchCalls[0].opts.headers["X-Desk-Key"] === "base-test-key",
       JSON.stringify(baseFetchCalls));
+
+    const send = baseSandbox.fetch;
+    baseSandbox.fetch = () => Promise.resolve({ok: false, status: 503});
+    baseSandbox.window.deskPref.set("desk-auto", "off");
+    prefTimer.fn();
+    await settle();
+    const retry = [...baseTimers.values()].find((t) => t.ms === 1000);
+    baseSandbox.window.deskPref.set("desk-auto", "30");
+    baseSandbox.fetch = send;
+    if (retry) retry.fn();
+    await settle();
+    check("settings retry preserves the most recent change", !!retry &&
+      JSON.parse(baseFetchCalls[baseFetchCalls.length - 1].opts.body)["desk-auto"] === "30", "lost a setting");
 
     // Scroll persistence is debounced (200ms), not immediate.
     delete sessStore["desk-place"];
@@ -729,4 +890,7 @@ async function run() {
   console.log(`\nAll ${results.length} hold.`);
 }
 
-run().catch((e) => { console.error(e); process.exit(1); });
+module.exports = { makePage, element, settle };
+if (require.main === module) {
+  run().catch((e) => { console.error(e); process.exit(1); });
+}

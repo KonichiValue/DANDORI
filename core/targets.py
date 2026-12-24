@@ -325,7 +325,7 @@ def snapshot(board: dict | None = None, db_info: dict | None = None) -> dict:
             "id": "asana",
             "name": "Asana",
             "status": "ok" if "asana" in mcps else "warn",
-            "cadence": "Every 15m delta + Full refresh",
+            "cadence": "Every scheduled check and full refresh",
             "cost": f"{2 + len(active_ms) + (1 if ce_projs else 0)} parallel read calls",
             "summary": (
                 f"{len(projs)} shared project(s) unfiltered census + modified_at gate"
@@ -346,7 +346,7 @@ def snapshot(board: dict | None = None, db_info: dict | None = None) -> dict:
             "id": "slack",
             "name": "Slack",
             "status": "ok" if "slack" in mcps else "warn",
-            "cadence": "Every 15m delta + Full refresh (no skip gate)",
+            "cadence": "Every scheduled check and full refresh (no skip gate)",
             "cost": f"{len(thread_targets)} incremental thread(s) + {2 + (1 if lead_who else 0) + len(hint_chans) + len(wake_chans) + len(canvases)} search/canvas call(s)",
             "summary": (
                 f"Your sends & @mentions"
@@ -368,8 +368,8 @@ def snapshot(board: dict | None = None, db_info: dict | None = None) -> dict:
             "id": "meetings",
             "name": "Meetings (Google Calendar, Gemini & Notion)",
             "status": "ok" if ("google" in mcps and "notion" in mcps) else "warn",
-            "cadence": "Hourly calendar + post-meeting 15m Gemini/Notion poll",
-            "cost": "0 calls when idle; 1 post-call check when a room ends",
+            "cadence": "Hourly calendar, then every 5–15 min after meetings",
+            "cost": "One calendar read per check until the notes arrive",
             "summary": (
                 f"Calendar synced {calendar_sync.ago(cal_seen) if cal_seen else 'never'} "
                 f"({len(cal_raw.get('events') or [])} events)"
@@ -385,7 +385,7 @@ def snapshot(board: dict | None = None, db_info: dict | None = None) -> dict:
             "id": "email",
             "name": "Email (Gmail Read-Only)",
             "status": "ok" if ("google" in mcps and gmail_q) else ("idle" if not gmail_q else "warn"),
-            "cadence": "Every 15m delta + Full refresh" if gmail_q else "Inactive (no client domains configured)",
+            "cadence": "Every scheduled check and full refresh" if gmail_q else "Inactive (no client domains configured)",
             "cost": "1 lightweight watermark query (0 send/draft tools allowed)",
             "summary": (
                 f"Read-only delta filter: {gmail_base} since last watermark"

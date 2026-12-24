@@ -220,9 +220,17 @@ font-size:14px;font-weight:550}
 .st-empty{padding:34px 30px;text-align:center}
 .st-empty h2{margin:0 0 8px;font-size:18px;letter-spacing:-.015em}
 .st-empty p{margin:0 auto;max-width:470px;color:var(--mut);font-size:14.5px}
-.st-stale{margin-bottom:16px;padding:11px 15px;background:var(--amber-bg);
+.st-stale{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-bottom:16px;padding:11px 15px;background:var(--amber-bg);
 border:1px solid var(--amber-line);border-radius:10px;font-size:13.5px;
 color:var(--amber-ink)}
+
+.st-stale>div{flex-basis:100%;line-height:1.55}
+.st-stale strong{margin-right:6px}
+.st-stale a{display:inline-flex;align-items:center;min-height:32px;padding:0 10px;
+  color:inherit;text-decoration:underline;text-underline-offset:3px;font-weight:650;
+  background:var(--card);border:1px solid var(--amber-line);border-radius:8px}
+.st-stale a:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+.hd-ms.review .hd-st{color:var(--amber-ink)}
 
 /* The session banner. An onsite is not a longer standup, so it does not look
    like one: the whole banner leans on the kind of session it is. */

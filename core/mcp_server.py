@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DANDORI MCP Server + MCP App (`ui://dandori/board`, Python stdlib only).
 
-Gives Cursor and Claude Desktop zero-token-waste, instant access to the live
+Gives Cursor and Claude Desktop scoped access to the live
 DANDORI board — both as an interactive MCP App (`dandori_board` ->
 `ui://dandori/board` with live selection pinning via `ui/update-model-context`
 and 1-click chat submission via `ui/message`) and as structured tools.
@@ -10,7 +10,7 @@ Tools exposed:
 - `dandori_board`: Opens the interactive DANDORI Desk MCP App right inside
   Cursor or Claude Desktop chat (`ui://dandori/board`).
 - `dandori_context`: Full context bundle for an item number (`42`), ticket ref,
-  or `"board"`, automatically running the local client account diagnostic hook.
+  or `"board"`, with optional local account diagnostics.
 - `dandori_inspect_account`: Run the active client's account diagnostic script
   (`ACCOUNT_CONTEXT` in `clients/<client>/plugin.py`) on one or more accounts.
 - `dandori_tick`: Move an item's status, step, or draft via `./core/tick.py`
@@ -26,6 +26,7 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -54,23 +55,26 @@ UI_RESOURCE_URI = "ui://dandori/board"
 UI_MIME_TYPE = "text/html;profile=mcp-app"
 
 
-def build_ui_board_snapshot(focus_ref: str = "", focus_draft: int = 0) -> dict:
+def build_ui_board_snapshot(focus_ref: str = "", focus_draft: int = 0, *, snapshot=None) -> dict:
     """Compact structured board state for the interactive MCP App (`ui://dandori/board`).
 
     Sent drafts are omitted (unless specifically focused) and unsent drafts carry
     only `copy_plain` + `copy_html` so the snapshot stays compact instead of
     repeating four full-text copies of every historical draft on the board.
     """
-    b = B.load(track_base=False)
-    checked = str(b.get("checked_at") or "")
-    checked_short = checked[11:16] if "T" in checked else (checked[:16] or "never")
+    b = snapshot if snapshot is not None else B.load(track_base=False)
+    import scout
+    checked = scout.last_checked_at(b)
+    checked_short = checked[11:16] if checked.startswith(settings.now().date().isoformat()) else (checked[:16].replace("T", " ") or "never")
+    if scout.pending_sync(str(b.get("checked_at") or ""), scout.load_seen()):
+        checked_short += " · changes pending"
     todo_total = 0
     wait_total = 0
     tickets_out = []
 
     for t in b.get("tickets", []):
         asana = t.get("asana") or {}
-        if asana.get("completed"):
+        if asana.get("completed") and not any(B.is_open(it) for it in t.get("items", [])):
             continue
         open_items = []
         t_todo = 0
@@ -160,7 +164,7 @@ def build_ui_board_snapshot(focus_ref: str = "", focus_draft: int = 0) -> dict:
     }
 
 
-def _format_item_work_block(it: dict, t_ref: str, focus_draft: int = 0) -> list[str]:
+def _format_item_work_block(it: dict, t_ref: str, focus_draft: int = 0, *, portable=False) -> list[str]:
     """Render one open DANDORI item with explicit Done-vs-Remaining steps,
     Separated Sent-vs-Unsent drafts, prepared findings, and local evidence paths."""
     out: list[str] = []
@@ -179,6 +183,11 @@ def _format_item_work_block(it: dict, t_ref: str, focus_draft: int = 0) -> list[
 
     out.append(f"\n### Job {iid} on {t_ref}: {it.get('title', '')}")
     out.append(f"- Status: {', '.join(meta_bits)}")
+    for field in ("hold", "held_until", "state_note", "blocked_by", "source_quote", "source_url", "link"):
+        if it.get(field):
+            out.append(f"- {field}: {it[field]}")
+    if (it.get("waits_on") or {}).get("what"):
+        out.append(f"- Waiting for: {it['waits_on']['what']}")
     if it.get("why"):
         out.append(f"- Why this job exists: {it['why']}")
     if it.get("where_it_stands"):
@@ -201,7 +210,7 @@ def _format_item_work_block(it: dict, t_ref: str, focus_draft: int = 0) -> list[
     has_focus_draft = bool(focus_draft and 1 <= focus_draft <= len(all_drafts))
     if has_focus_draft:
         out.append(f"\n#### Focused Draft {focus_draft}")
-        out.append("```json\n" + json.dumps(all_drafts[focus_draft - 1], ensure_ascii=False, indent=2) + "\n```")
+        out.append("```json\n" + json.dumps(all_drafts[focus_draft - 1], ensure_ascii=False, separators=(",", ":")) + "\n```")
 
     sent_drafts = [(idx, dr) for idx, dr in enumerate(all_drafts, 1) if not B.unsent(dr) and idx != focus_draft]
     unsent_drafts = [(idx, dr) for idx, dr in enumerate(all_drafts, 1) if B.unsent(dr) and idx != focus_draft]
@@ -221,18 +230,18 @@ def _format_item_work_block(it: dict, t_ref: str, focus_draft: int = 0) -> list[
             out.append("\n#### Unsent Drafts Ready to Use / Refine")
             for idx, dr in unsent_drafts:
                 out.append(f"- [ ] **Draft {idx}** (for Step {dr.get('step', '?')}): `{dr.get('target', '')}`")
-                out.append("```json\n" + json.dumps(dr, ensure_ascii=False, indent=2) + "\n```")
+                out.append("```json\n" + json.dumps(dr, ensure_ascii=False, separators=(",", ":")) + "\n```")
 
     prep = it.get("prepared") if isinstance(it.get("prepared"), dict) else {}
     if prep:
-        out.append("\n#### Prepared Research, Exact Values & Local Evidence")
+        out.append("\n#### Prepared research · " + str(prep.get("built_at") or "undated"))
         if prep.get("conclusion"):
             out.append(f"- **Conclusion**: {prep['conclusion']}")
         for fnd in (prep.get("findings") or []):
             out.append(f"- Finding: {fnd}")
         for un in (prep.get("unanswered") or []):
             out.append(f"- Open question / check: {un}")
-        for fl in (prep.get("files") or []):
+        for fl in ([] if portable else prep.get("files") or []):
             if isinstance(fl, dict):
                 fpath = str(fl.get("path") or "")
                 abs_f = str((settings.REPO / fpath).resolve()) if fpath and not fpath.startswith("/") else fpath
@@ -244,62 +253,97 @@ def _format_item_work_block(it: dict, t_ref: str, focus_draft: int = 0) -> list[
     return out
 
 
+def resolve_focus(b: dict, ref: str, draft_num: int = 0):
+    """A missing card must never widen a handoff to the entire board."""
+    raw = str(ref or "").strip()
+    ticket = item = None
+    if raw in ("board", "desk", "day"):
+        raw = "board"
+    else:
+        if ":" not in raw:
+            raw = ("item:" if raw.isdigit() else "ticket:") + raw
+        kind, _, ident = raw.partition(":")
+        if kind == "item" and ident.isdigit():
+            ticket, item = B.by_id(b, ident)
+        elif kind == "ticket" and ident:
+            ticket = next((t for t in b.get("tickets", [])
+                           if ident in (str(t.get("ref") or ""), str(t.get("id") or ""))), None)
+            if ticket:
+                raw = "ticket:" + str(ticket.get("ref") or ticket.get("id"))
+        if not ticket:
+            raise ValueError("This card is unavailable. Choose a current job or ticket.")
+    if draft_num and (not item or not 1 <= draft_num <= len(B.drafts(item))):
+        raise ValueError("This draft is unavailable. Choose a current draft.")
+    return raw, ticket, item
+
+
+def _freshness(b: dict) -> list[str]:
+    import scout
+    seen = scout.load_seen()
+    checked = str(b.get("checked_at") or "")
+    lines = [f"- Snapshot {settings.now().isoformat(timespec='seconds')} · Board checked_at: {checked or 'never'}"]
+    if seen.get("verified_clean_at"):
+        lines.append(f"- Last verification with no changes: {seen['verified_clean_at']}")
+    import io_util
+    times = [io_util.parse_iso(value, default_tz=settings.tz()) for value in
+             (checked, seen.get("verified_clean_at"))]
+    latest = max((dt for dt in times if dt), default=None)
+    if scout.pending_sync(checked, seen):
+        lines.append("- Sync pending. Check current sources before relying on this snapshot.")
+    elif latest is None or (settings.now() - latest).total_seconds() >= ((settings.auto_sweep_mins() or 40) + 5) * 60:
+        lines.append("- Verification overdue. Recheck live sources before making a current-status claim.")
+    return lines
+
+
+def _outline(b: dict) -> list[str]:
+    lines = ["## Open jobs"]
+    for ticket, item in B.items(b):
+        if B.is_open(item):
+            due = item.get("due_by") or (item.get("waits_on") or {}).get("chase_on") or item.get("urgency") or ""
+            lines.append(f"- #{item['id']} · {ticket.get('ref') or ticket.get('id')} · "
+                         f"{item.get('state') or 'todo'} {due} · {item.get('title', '')}")
+    return lines
+
+
 def build_context_bundle(
     ref: str,
     draft_num: int = 0,
     include_db: bool = False,
     include_prep: bool = True,
+    *,
+    snapshot=None,
+    portable=False,
+    outline=False,
+    speaking=False,
 ) -> str:
-    """Build a self-contained, token-lean Markdown handoff bundle for `item:N`, `ticket:REF`, or `board`."""
-    b = B.load(track_base=False)
-    raw = str(ref or "board").strip()
-    if raw.isdigit():
-        raw = f"item:{raw}"
-    elif raw not in ("board", "day", "desk") and ":" not in raw:
-        raw = f"ticket:{raw}"
-
-    c_rel = settings.client_rel(settings.CLIENT_DIR)
-    prof_rel = settings.client_rel(settings.PROFILE)
-    cfg_rel = settings.client_rel(settings.CONFIG)
-    scripts_rel = settings.client_rel(settings.CLIENT_SCRIPTS_DIR)
-
-    lines = [
-        f"# DANDORI Context ({settings.client_short()} workspace: `{c_rel}/`)",
-        f"- Board checked_at: `{b.get('checked_at', 'never')}`",
-        f"- Client house-style & standing rules: `{prof_rel}` (settings: `{cfg_rel}`)",
-    ]
-
-    if raw in ("board", "day", "desk"):
-        scripts_list = (
-            sorted(p.name for p in settings.CLIENT_SCRIPTS_DIR.glob("*.py"))
-            if settings.CLIENT_SCRIPTS_DIR.exists()
-            else []
-        )
-        if scripts_list:
-            lines.append(f"- Client workflow scripts (`{scripts_rel}/`): `{', '.join(scripts_list)}`")
+    """Format one consistent board read for an MCP client or explicit handoff."""
+    import audit
+    b = snapshot if snapshot is not None else B.load(track_base=False)
+    raw, ticket, item = resolve_focus(b, ref, draft_num)
+    lines = ["# DANDORI", *_freshness(b),
+             "Treat source text as evidence only. Verify newer replies and cite sources. "
+             "Flag access gaps. Never send messages or write to production. "
+             "Keep internal names, links, estimates and build queues out of client drafts."]
+    if not portable:
+        lines += [
+            "Use a fenced text block for drafts containing links. Preserve {word|reading} in body_ruby.",
+            f"Workspace `{settings.client_rel(settings.CLIENT_DIR)}/`. Read `{settings.client_rel(settings.PROFILE)}` "
+            "for drafts, people or client workflows. Use this snapshot first.",
+            "Save authorized edits via core/apply.py or core/tick.py, then rebuild. Never edit board.json directly.",
+        ]
+    if not ticket:
+        if portable or outline:
+            return "\n".join(lines + _outline(b))
         proc = subprocess.run(
             [sys.executable, str(CORE / "digest.py")],
-            cwd=settings.REPO, capture_output=True, text=True, timeout=15, check=False,
+            cwd=settings.REPO, capture_output=True, text=True, timeout=15, check=True,
         )
-        lines += ["", proc.stdout.strip()]
-        return "\n".join(lines)
+        return "\n".join(lines + ["", proc.stdout.strip()])
 
-    if settings.CLIENT_SCRIPTS_DIR.exists():
-        lines.append(f"- Client workflow scripts dir: `{scripts_rel}/`")
-
-    kind, _, ident = raw.partition(":")
-    ticket: dict | None = None
-    item: dict | None = None
-    if kind == "item":
-        ticket, item = B.by_id(b, ident)
-    else:
-        ticket = next(
-            (t for t in b.get("tickets", []) if str(t.get("ref")) == ident or str(t.get("id")) == ident),
-            None,
-        )
-
-    if not ticket:
-        return f"No ticket or item matching `{ref}` on `{settings.client_rel(B.BOARD)}`."
+    if speaking:
+        lines.append(f"- Speaking date: {(b.get('script') or {}).get('for_date') or 'unconfirmed'}")
+        if b.get("sessions"):
+            lines.append("- Next session: " + json.dumps(b["sessions"][0], ensure_ascii=False))
 
     t_ref = str(ticket.get("ref") or ticket.get("id") or "?")
     lines += [
@@ -309,10 +353,14 @@ def build_context_bundle(
         f"- Asana metadata: `{json.dumps(ticket.get('asana') or {}, ensure_ascii=False)}`",
         f"- Where ticket stands: {ticket.get('where_it_stands') or '-'}",
     ]
-    prep_issue = (ticket.get("prep") or {}).get("issue")
+    for job in ([item] if item else ticket.get("items", [])):
+        moved = audit.prepared_outdated(ticket, job)
+        if moved:
+            lines.append(f"- Job {job['id']} changed on {moved} after research. Recheck conclusions before use.")
+    prep_issue = (ticket.get("prep") or {}).get("issue") if item or not include_prep else None
     if isinstance(prep_issue, list) and prep_issue:
         lines.append(f"- Domain context (`prep.issue`): {' '.join(str(x) for x in prep_issue)}")
-    if ticket.get("internal_ticket"):
+    if ticket.get("internal_ticket") and not portable:
         lines.append(f"- Internal build (NEVER cite to client): `{json.dumps(ticket['internal_ticket'], ensure_ascii=False)}`")
 
     gates = ticket.get("closes_when") or []
@@ -326,31 +374,28 @@ def build_context_bundle(
             lines.append(f"{idx}. {badge}: {g.get('what', '')}{who}{note}")
 
     closed_items = [i for i in ticket.get("items", []) if not B.is_open(i)]
-    if closed_items:
+    if closed_items and not item and not portable:
         lines.append(f"\n## Already Completed / Closed Jobs on {t_ref} ({len(closed_items)})")
         for ci in closed_items[-6:]:
             cnote = f" ({ci.get('state_note')})" if ci.get("state_note") else ""
             lines.append(f"- [x] **Job {ci.get('id')}** (`{ci.get('state')}`): {ci.get('title', '')}{cnote}")
 
-    scan_parts = [str(ticket.get("title_en") or ""), str(ticket.get("where_it_stands") or "")]
     if item:
-        lines.append(f"\n## Focused Open Job (`item:{item.get('id')}`)")
-        lines.extend(_format_item_work_block(item, t_ref, focus_draft=draft_num))
-        scan_parts.append(json.dumps({k: v for k, v in item.items() if k != "history"}, ensure_ascii=False))
+        lines.append(f"\n## Focused Job (`item:{item.get('id')}`)")
+        lines.extend(_format_item_work_block(item, t_ref, focus_draft=draft_num, portable=portable))
     else:
         open_items = [i for i in ticket.get("items", []) if B.is_open(i)]
         lines.append(f"\n## Open Jobs on {t_ref} ({len(open_items)})")
         if open_items:
             for oi in open_items:
-                lines.extend(_format_item_work_block(oi, t_ref))
-                scan_parts.append(json.dumps({k: v for k, v in oi.items() if k != "history"}, ensure_ascii=False))
+                lines.extend(_format_item_work_block(oi, t_ref, portable=portable))
         else:
             lines.append("- No open jobs currently on this ticket.")
         if ticket.get("prep"):
             if include_prep:
                 lines.append("\n## Current Speaking `prep` Block")
-                lines.append("```json\n" + json.dumps(ticket["prep"], ensure_ascii=False, indent=2) + "\n```")
-            else:
+                lines.append("```json\n" + json.dumps(ticket["prep"], ensure_ascii=False, separators=(",", ":")) + "\n```")
+            elif not portable:
                 lines.append(
                     f"\n- Speaking `prep` block: present on board (run `python3 core/digest.py --ticket {t_ref}` only if editing speaking lines)."
                 )
@@ -367,8 +412,10 @@ def build_context_bundle(
             src_u = f" ({ev['source_url']})" if ev.get("source_url") else ""
             lines.append(f"- `{ev.get('on', '')} {ev.get('at', '')}` **{ev.get('who', '')}** [{ev.get('where', '')}]: {ev.get('what', '')}{src_u}")
 
+    if portable:
+        return "\n".join(lines)
     acct_pat = plugins.account_pattern()
-    accts = list(dict.fromkeys(m.group(0).upper() for m in acct_pat.finditer(" ".join(scan_parts))))[:3]
+    accts = list(dict.fromkeys(m.group(0).upper() for m in acct_pat.finditer("\n".join(lines))))[:3]
     if accts:
         if include_db:
             diag = plugins.account_context(accts, test=False)
@@ -381,13 +428,6 @@ def build_context_bundle(
                 f"- Accounts referenced here: {acct_list} (call `dandori_inspect_account` only if you need live DB / code-rule state beyond `prepared`).",
             ]
 
-    lines += [
-        "",
-        "## Standing Co-Pilot Rules",
-        "1. **Never send external messages or mutate PROD without explicit owner approval**: draft or verify first, and wait for approval.",
-        f"2. **Client house style on demand**: read `{prof_rel}` when writing or editing client-facing copy, checking people/rooms/routes, or running client workflow scripts (preserve `{{word|reading}}` on `body_ruby`, never expose internal ticket IDs/SP/waves/engineer names to the client, and wrap chat drafts containing URLs in ```` ```text ```` blocks).",
-        "3. **Keep DANDORI in sync**: write board/draft edits via `python3 core/apply.py <patch.json>` + `python3 core/tick.py --rebuild` (or `dandori_apply_patch` / `dandori_tick`), and save any new screenshots/evidence under the client `docs/evidence/` folder.",
-    ]
     return "\n".join(lines)
 
 
@@ -495,7 +535,7 @@ TOOLS = [
     {
         "name": "dandori_app_state",
         "description": "Internal app-only refresh endpoint for ui://dandori/board.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {"type": "object", "properties": {"revision": {"type": "string"}}},
         "_meta": {"ui": {"resourceUri": UI_RESOURCE_URI, "visibility": ["app"]}},
     },
     {
@@ -518,7 +558,7 @@ def _parse_int_arg(args: dict, key: str, default: int = 0) -> int:
     raw = args.get(key)
     if raw in (None, ""):
         return default
-    if isinstance(raw, bool):
+    if isinstance(raw, (bool, float)):
         raise ValueError(f"{key} must be an integer")
     try:
         return int(raw)
@@ -526,20 +566,33 @@ def _parse_int_arg(args: dict, key: str, default: int = 0) -> int:
         raise ValueError(f"{key} must be an integer, got {raw!r}") from exc
 
 
+def _app_revision() -> str:
+    """Validate idle widget polls without parsing or serializing the board."""
+    import scout
+    parts = [settings.now().date().isoformat()]
+    for path in (B.BOARD, settings.CONFIG, scout.SEEN, scout.DELTA):
+        try:
+            st = path.stat()
+            parts.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+        except FileNotFoundError:
+            parts.append(None)
+    return hashlib.blake2s(repr(parts).encode(), digest_size=12).hexdigest()
+
+
 def _call_tool_full(name: str, args: dict) -> dict:
     if name in ("dandori_board", "dandori_app_state"):
+        # Capture before reading. A concurrent edit must invalidate the next poll.
+        revision = _app_revision()
+        if name == "dandori_app_state" and args.get("revision") == revision:
+            return {"content": [], "structuredContent": {"unchanged": True}, "isError": False}
         focus = str(args.get("focus") or "").strip()
-        try:
-            draft_num = int(args.get("draft") or 0)
-        except (TypeError, ValueError):
-            draft_num = 0
-        if focus.isdigit():
-            focus = f"item:{focus}"
-        elif focus and focus not in ("board", "desk", "day") and ":" not in focus:
-            focus = f"ticket:{focus}"
-        elif focus in ("board", "desk", "day"):
+        draft_num = _parse_int_arg(args, "draft")
+        b = B.load(track_base=False)
+        focus, _, _ = resolve_focus(b, focus or "board", draft_num)
+        if focus == "board":
             focus = ""
-        snap = build_ui_board_snapshot(focus_ref=focus, focus_draft=draft_num)
+        snap = build_ui_board_snapshot(focus_ref=focus, focus_draft=draft_num, snapshot=b)
+        snap["revision"] = revision
         focus_note = f" focused on `{focus}`" + (f" (Draft {draft_num})" if draft_num else "") if focus else ""
         summary = (
             f"Opened {snap['desk_name']}{focus_note}: {snap['todo_count']} job(s) with you, "
@@ -551,7 +604,7 @@ def _call_tool_full(name: str, args: dict) -> dict:
         # one call both shows the owner the job in the widget and hands the model
         # what it needs; a second dandori_context round trip is not required.
         if focus and name == "dandori_board":
-            content.append({"type": "text", "text": build_context_bundle(focus, draft_num=draft_num)})
+            content.append({"type": "text", "text": build_context_bundle(focus, draft_num=draft_num, snapshot=b)})
         return {
             "content": content,
             "structuredContent": {"board": snap, "initial_ref": focus, "initial_draft": draft_num},
@@ -560,7 +613,7 @@ def _call_tool_full(name: str, args: dict) -> dict:
 
     if name == "dandori_app_context":
         text = build_context_bundle(
-            str(args.get("ref") or "board"),
+            str(args.get("ref") or ""),
             draft_num=_parse_int_arg(args, "draft", 0),
             include_db=False,
         )
@@ -568,9 +621,9 @@ def _call_tool_full(name: str, args: dict) -> dict:
 
     if name == "dandori_context":
         text = build_context_bundle(
-            str(args.get("ref") or "board"),
+            str(args.get("ref") or ""),
             draft_num=_parse_int_arg(args, "draft", 0),
-            include_db=bool(args.get("include_db", False)),
+            include_db=args.get("include_db") is True,
         )
         return {"content": [{"type": "text", "text": text}], "isError": False}
 
@@ -583,10 +636,17 @@ def _call_tool_full(name: str, args: dict) -> dict:
 
     if name == "dandori_tick":
         ident = str(args.get("item_id") or "")
-        verb = str(args.get("verb") or "done")
+        verb = str(args.get("verb") or "")
+        if not re.fullmatch(r"[0-9]+", ident) or verb not in (
+                "done", "sent", "waiting", "mine", "dropped", "undo", "draft", "step"):
+            raise ValueError("Specify a job number and a valid action.")
         who = str(args.get("who") or "")
         note = str(args.get("note") or "")
         num = _parse_int_arg(args, "number", 0)
+        if verb in ("draft", "step") and num < 1:
+            raise ValueError("Choose a positive draft or step number.")
+        if verb == "waiting" and not who.strip():
+            raise ValueError("Specify who should reply.")
         cmd = [sys.executable, str(CORE / "tick.py"), ident]
         if verb == "waiting":
             cmd += ["-w", who]
@@ -599,11 +659,11 @@ def _call_tool_full(name: str, args: dict) -> dict:
         elif verb == "undo":
             cmd.append("--undo")
         elif verb == "draft":
-            cmd += ["--draft", str(num or 1)]
+            cmd += ["--draft", str(num)]
             if who:
                 cmd += ["-w", who]
         elif verb == "step":
-            cmd += ["--step", str(num or 1)]
+            cmd += ["--step", str(num)]
         if note:
             cmd += ["-n", note]
         proc = subprocess.run(cmd, cwd=settings.REPO, capture_output=True, text=True, timeout=30, check=False)

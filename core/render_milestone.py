@@ -35,11 +35,29 @@ def days_left(iso: str) -> str:
     except (TypeError, ValueError):
         return ""
     if left < 0:
-        return f"{-left} days late"
+        return "1 day late" if left == -1 else f"{-left} days late"
     if left == 0:
         return "due today"
+    if left == 1:
+        return "1 day left"
     weeks = left // 7
     return f"{left} days left" + (f" ({weeks} wk)" if weeks >= 2 else "")
+
+
+def display_status(ms: dict) -> tuple[str, str]:
+    """Surface a missed target without changing the status reported by the team."""
+    status = ms.get("status")
+    if status in (None, "", "on-track"):
+        try:
+            if date.fromisoformat(ms.get("target", "")) < settings.now().date():
+                return "Review target", "amber"
+        except (TypeError, ValueError):
+            pass
+    return STATUS.get(status, ("Unconfirmed", "amber"))
+
+
+def countdown(ms: dict) -> str:
+    return "" if ms.get("status") == "done" else days_left(ms.get("target", ""))
 
 
 def counts(ms: dict, index: dict[str, tuple[dict, dict]]) -> tuple[int, int]:
@@ -166,7 +184,7 @@ def ticket_row(row: dict, refs: dict[str, str], index_refs: set[str],
 
 def one(ms: dict, refs: dict[str, str], index: dict[str, tuple[dict, dict]],
         tags: dict[str, str] | None = None) -> str:
-    label, tone = STATUS.get(ms.get("status", "on-track"), STATUS["on-track"])
+    label, tone = display_status(ms)
     done, total = counts(ms, index)
     phases = ms.get("phases") or []
     ph_done = sum(1 for p in phases if p.get("state") == "done")
@@ -203,7 +221,7 @@ def one(ms: dict, refs: dict[str, str], index: dict[str, tuple[dict, dict]],
         <span class="ms-name">{esc(ms.get("name", ""))}
           {f'<span class="ms-ja">{esc(ms["name_ja"])}</span>' if ms.get("name_ja") else ""}</span>
         <span class="ms-pill {tone}">{esc(label)}</span>
-        <span class="ms-due"><b>{esc(target_txt)}</b>{note} &middot; {esc(days_left(target))}</span>
+        <span class="ms-due"><b>{esc(target_txt)}</b>{note}{(" &middot; " + esc(countdown(ms))) if countdown(ms) else ""}</span>
         <span class="fold-hint"></span>
         <span class="ms-bar" role="progressbar" aria-valuenow="{pct}" aria-valuemin="0" aria-valuemax="100">
           <span style="width:{pct}%"></span></span>
@@ -243,14 +261,15 @@ def markdown(board: dict) -> str:
     index = {str(i.get("id")): (t, i) for t in board.get("tickets", []) for i in t.get("items", [])}
     out = ["## Milestones", ""]
     for ms in rows:
-        label = STATUS.get(ms.get("status", "on-track"), STATUS["on-track"])[0]
+        label = display_status(ms)[0]
         done, total = counts(ms, index)
         out.append(f"### {ms.get('name', '')} {ms.get('name_ja', '')}".rstrip())
         out.append("")
         out.append(
             f"- Target {ms.get('target', '?')}"
             + (f" ({ms['target_note']})" if ms.get("target_note") else "")
-            + f", {days_left(ms.get('target', ''))}. {label}."
+            + (f", {countdown(ms)}" if countdown(ms) else "")
+            + f". {label}."
             + (f" Lead {ms['lead']}." if ms.get("lead") else "")
             + (f" Support {ms['support']}." if ms.get("support") else "")
         )

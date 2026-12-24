@@ -3,7 +3,7 @@
 
 The desk key drives real agent runs, and several reads are unkeyed because they
 show what the page already shows. Both are only safe on loopback. This binds the
-real server on a spare port and verifies:
+real server on a spare port (socket pairs if binding is denied) and verifies:
 - Loopback-only binding (`127.0.0.1`) with no `--lan` / `0.0.0.0` / `phone` regression.
 - DNS rebinding protection (`Host` header) and CSRF protection (`Origin`, `Referer`,
   `Sec-Fetch-Site: cross-site`).
@@ -22,12 +22,11 @@ from __future__ import annotations
 
 import gzip
 import http.client
+import io
 import json
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -36,17 +35,11 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / "core"
 sys.path.insert(0, str(CORE))
 
+import desk_client  # noqa: E402
+import notify  # noqa: E402
 import serve  # noqa: E402
 import settings  # noqa: E402
-
-
-def bound_to_loopback() -> list[str]:
-    server = serve.local_server(0)
-    try:
-        host = server.server_address[0]
-    finally:
-        server.server_close()
-    return [] if host == "127.0.0.1" else [f"local_server() bound {host}, not 127.0.0.1"]
+from local_http import with_local_server  # noqa: E402
 
 
 def no_way_wider() -> list[str]:
@@ -65,22 +58,77 @@ def no_way_wider() -> list[str]:
     cli = (ROOT / "bin" / "DANDORI").read_text(encoding="utf-8")
     if "phone)" in cli or "--lan" in cli:
         bad.append("bin/DANDORI has a phone or --lan path again")
+    setup = (CORE / "static" / "setup.js").read_text(encoding="utf-8")
+    if "X-Desk-Key" not in setup or "encodeURIComponent(KEY)" in setup:
+        bad.append("setup must send its desk key in a header")
+    if "?k=" in cli or 'os.environ["KEY"]' in cli or 'url##*k=' in cli:
+        bad.append("CLI exposes a desk key through URLs or environment variables")
     return bad
 
 
-def _raw_http_status(port: int, raw_request: bytes) -> int:
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-        sock.sendall(raw_request)
-        resp = sock.recv(1024)
-    first = resp.split(b"\r\n", 1)[0].decode("ascii", "replace")
-    parts = first.split()
-    return int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+def local_client_and_keepalive() -> list[str]:
+    """Exercise the actual client and server independently without starting any jobs."""
+    bad = []
+    port = 41234
+    with tempfile.TemporaryDirectory() as td, mock.patch.object(settings, "STATE_DIR", Path(td)), \
+            mock.patch.object(settings, "port", return_value=port), \
+            mock.patch.object(http.client, "HTTPConnection") as connection:
+        session = Path(td) / "serve.json"
+        session.write_text(json.dumps({"key": "temporary", "port": port}))
+        conn = connection.return_value
+        response = conn.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = b'{"state":"idle"}'
+        for route, payload in (("status", None), ("scout?force=1", {}), ("ask", {"ref": "board"})):
+            desk_client.desk_request(route, payload)
+            method, path, body, headers = conn.request.call_args.args
+            if (connection.call_args.args != ("127.0.0.1", port) or path != "/api/" + route
+                    or headers.get("X-Desk-Key") != "temporary"
+                    or method != ("GET" if payload is None else "POST")
+                    or (json.loads(body) if body else None) != payload):
+                bad.append(f"unexpected local request for {route}")
+        session.write_text(json.dumps({"key": "rotated", "port": port}))
+        desk_client.desk_request("status")
+        if conn.request.call_args.args[3]["X-Desk-Key"] != "rotated":
+            bad.append("client missed a changed session key")
+        response.status = 409
+        with mock.patch.object(notify, "_sweep_busy", return_value=False), \
+                mock.patch.object(notify.subprocess, "Popen") as spawn, \
+                mock.patch.object(notify, "send_notification") as alert:
+            if notify._trigger_desk_job("prep", "test") or spawn.called or alert.called:
+                bad.append("a refused scheduled job must not dispatch again or announce success")
+
+    # One ordinary HTTP/1.1 connection, first a legacy {} POST, then a health read.
+    server = mock.Mock(server_address=("127.0.0.1", port))
+    wire = mock.Mock()
+    wire.makefile.return_value = io.BytesIO((
+        f"POST /api/check HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"X-Desk-Key: {serve.KEY}\r\nContent-Length: 2\r\n\r\n{{}}"
+        f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii"))
+    with mock.patch.object(serve.serve_agent, "request_check") as check:
+        serve.Handler(wire, ("127.0.0.1", 10000), server)
+        data = b"".join(call.args[0] for call in wire.sendall.call_args_list)
+        if check.call_count != 1 or b"HTTP/1.1 202 " not in data or b"HTTP/1.1 200 " not in data:
+            bad.append("second request after a command POST failed")
+    return bad
 
 
-def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
-    server = serve.local_server(0)
-    port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+def _raw_http_status(desk, raw_request: bytes) -> int:
+    conn = desk.connect()
+    try:
+        conn.send(raw_request)
+        with http.client.HTTPResponse(conn.sock) as resp:
+            resp.begin()
+            resp.read()
+            return resp.status
+    finally:
+        conn.close()
+
+
+@with_local_server
+def refuses_foreign_host_and_enforces_http_hardening(desk) -> list[str]:
+    port = desk.port
 
     def call(
         method: str,
@@ -88,7 +136,7 @@ def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
         headers: dict,
         body: bytes | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = desk.connect(timeout=5)
         try:
             payload = (b"" if method == "POST" else None) if body is None else body
             conn.request(method, path, body=payload, headers=headers)
@@ -121,6 +169,10 @@ def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
             bad.append("missing X-Frame-Options: DENY header")
         if hdrs.get("referrer-policy") != "no-referrer":
             bad.append("missing Referrer-Policy: no-referrer header")
+        if hdrs.get("cross-origin-resource-policy") != "same-origin":
+            bad.append("missing same-origin resource policy")
+        if "frame-ancestors 'none'" not in hdrs.get("content-security-policy", ""):
+            bad.append("missing content security policy")
         if "access-control-allow-origin" in hdrs:
             bad.append("unexpected Access-Control-Allow-Origin header set")
 
@@ -186,6 +238,10 @@ def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
             )
             if status != 200:
                 bad.append(f"POST /api/prefs with ?k= fallback returned {status}, not 200")
+            for query in ("k=%C3%A9", f"k={serve.KEY}&k=duplicate"):
+                status, _, _ = call("POST", "/api/prefs?" + query, {"Host": own_host}, b"{}")
+                if status != 403:
+                    bad.append("malformed or ambiguous legacy key should be refused")
 
             # Unkeyed db=1 on /api/context must be rejected.
             status, _, _ = call("GET", "/api/context?ref=board&db=1", {"Host": own_host})
@@ -200,7 +256,7 @@ def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
                 f"Content-Length: -1\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("ascii")
-            status = _raw_http_status(port, neg_req)
+            status = _raw_http_status(desk, neg_req)
             if status != 400:
                 bad.append(f"POST with negative Content-Length returned {status}, not 400")
 
@@ -211,7 +267,7 @@ def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
                 f"Content-Length: nope\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("ascii")
-            status = _raw_http_status(port, bad_len_req)
+            status = _raw_http_status(desk, bad_len_req)
             if status != 400:
                 bad.append(f"POST with non-numeric Content-Length returned {status}, not 400")
 
@@ -222,7 +278,7 @@ def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
                 f"Content-Length: {serve.MAX_JSON_BODY + 1}\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("ascii")
-            status = _raw_http_status(port, huge_req)
+            status = _raw_http_status(desk, huge_req)
             if status != 413:
                 bad.append(f"POST with oversized Content-Length returned {status}, not 413")
 
@@ -266,19 +322,15 @@ def refuses_foreign_host_and_enforces_http_hardening() -> list[str]:
         settings.DOCS_DIR = orig_docs
         settings.CLIENT_DIR = orig_client
         serve.render.PREFS = orig_prefs
-        server.shutdown()
-        server.server_close()
     return bad
 
 
-def cached_render_and_in_process_tick_hold() -> list[str]:
+@with_local_server
+def cached_render_and_in_process_tick_hold(desk) -> list[str]:
     """Verify stamp-keyed HTML+gzip cache, board/prefs invalidation, /api/status,
     and in-process /api/tick + undo parity without spawning subprocesses."""
     bad: list[str] = []
-    server = serve.local_server(0)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    port = desk.port
     own_host = f"127.0.0.1:{port}"
 
     def call(
@@ -287,7 +339,7 @@ def cached_render_and_in_process_tick_hold() -> list[str]:
         headers: dict[str, str],
         body: bytes = b"",
     ) -> tuple[int, dict[str, str], bytes]:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn = desk.connect(timeout=10)
         try:
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
@@ -351,10 +403,10 @@ def cached_render_and_in_process_tick_hold() -> list[str]:
         render_calls = 0
         orig_render = render_desk.render
 
-        def counting_render(data):
+        def counting_render(data, **kwargs):
             nonlocal render_calls
             render_calls += 1
-            return orig_render(data)
+            return orig_render(data, **kwargs)
 
         def no_subprocess(*args, **kwargs):
             raise AssertionError(f"in-process tick unexpectedly called subprocess.run({args!r})")
@@ -414,6 +466,22 @@ def cached_render_and_in_process_tick_hold() -> list[str]:
                 if html_file.stat().st_mtime_ns != first_mtime:
                     bad.append("cached GET / rewrote output/desk.html unnecessarily")
 
+                before_parts = serve.board_changes({})["parts"]
+                known = {name: pair[0] for name, pair in before_parts.items()}
+                if serve.board_changes(known)["parts"]:
+                    bad.append("unchanged board sent duplicate sections")
+                away = serve.board_changes({**known, "_weekOffset": 1})
+                if set(away["parts"]) != {"week"} or 'data-offset="1"' not in away["parts"]["week"][1]:
+                    bad.append("live update did not draw the selected week")
+                elif serve.board_changes({**known, "_weekOffset": 1, "week": away["parts"]["week"][0]})["parts"]:
+                    bad.append("unchanged selected week was retransmitted")
+                if serve.board_changes(known)["parts"]:
+                    bad.append("one tab's week changed another tab's snapshot")
+                status, _, reply = call("POST", "/api/changes",
+                    {"Host": own_host, "X-Desk-Key": serve.KEY}, json.dumps(known).encode())
+                if status != 200 or json.loads(reply)["parts"]:
+                    bad.append("incremental endpoint did not accept the current board")
+
                 # 3. Board change invalidates cache
                 updated = json.loads(board_path.read_text(encoding="utf-8"))
                 updated["tickets"][0]["title_en"] = "Updated Ticket Title"
@@ -426,6 +494,14 @@ def cached_render_and_in_process_tick_hold() -> list[str]:
                     bad.append("GET / after board change did not invalidate cache")
                 if render_calls != 2:
                     bad.append(f"board change expected 2 render calls, got {render_calls}")
+
+                changes = serve.board_changes(known)
+                if "Updated Ticket Title" not in str(changes["parts"]) or "week" in changes["parts"]:
+                    bad.append("ticket rename did not send just affected sections")
+                with mock.patch.object(render, "stamps", return_value=("newer", "newer")):
+                    with mock.patch.object(serve, "_rebuild_unlocked"):
+                        if not serve.board_changes(known).get("retry"):
+                            bad.append("concurrent save incorrectly acknowledged")
 
                 # 4. Prefs change via POST /api/prefs invalidates cache
                 time.sleep(0.01)
@@ -543,15 +619,13 @@ def cached_render_and_in_process_tick_hold() -> list[str]:
                 serve.invalidate_render_cache()
                 render.invalidate_prefs_cache()
                 settings.invalidate_prefs_cache()
-    server.shutdown()
-    server.server_close()
     return bad
 
 
 def main() -> int:
     problems = (
-        bound_to_loopback()
-        + no_way_wider()
+        no_way_wider()
+        + local_client_and_keepalive()
         + refuses_foreign_host_and_enforces_http_hardening()
         + cached_render_and_in_process_tick_hold()
     )
