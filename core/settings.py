@@ -28,27 +28,32 @@ defaults and the setup page still draws on a fresh Mac.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import re
-import shutil
+import tempfile
 import sys
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import io_util
 
-CORE = Path(__file__).resolve().parent
+# A packaged desktop install has immutable resources and a private writable
+# app-data directory. Set by packaging/desktop.py before importing the engine.
+CORE = Path(sys._MEIPASS) / "core" if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 REPO = CORE.parent
 ROOT = REPO
-CLIENTS = REPO / "clients"
+CLIENTS = Path(getattr(sys, "_dandori_home", REPO)) / "clients"
 PACKAGING = REPO / "packaging"
 PROMPTS = CORE / "prompts"
 STATIC = CORE / "static"
 SETUP_DIR = CORE / "setup"
 SCRIPTS = CORE / "scripts"
 
-VERSION = "1.4.1"
-VERSION_NAME = "Yukibana"
+VERSION = "2.0.0"
+VERSION_NAME = "Daruma"
+WORKSPACE_UI = True
 
 _cache: dict = {"stamp": None, "data": {}}
 _prefs_cache: io_util.CachedJson | None = None
@@ -120,29 +125,58 @@ CLIENT_SCRIPTS_DIR = CLIENT_DIR / "scripts"
 PLUGIN_FILE = CLIENT_DIR / "plugin.py"
 
 
-def activate_client(slug: str) -> Path:
-    """Point `clients/active` at `clients/<slug>` and refresh module path globals."""
-    global CLIENT_DIR, CONFIG, PROFILE, STATE_DIR, OUTPUT_DIR, DOCS_DIR, LOGS_DIR, TMP_DIR, CLIENT_SCRIPTS_DIR, PLUGIN_FILE, _prefs_cache
-    prev_dir = CLIENT_DIR
-    clean = "".join(c for c in slug.strip().lower() if c.isalnum() or c in "-_") or "default"
-    if clean == "active":
-        clean = "client"
-    target = CLIENTS / clean
-    target.mkdir(parents=True, exist_ok=True)
-    if prev_dir == CLIENTS / "default" and prev_dir != target and prev_dir.exists():
-        for sub in prev_dir.iterdir():
-            dest = target / sub.name
-            if sub.is_dir():
-                shutil.copytree(sub, dest, dirs_exist_ok=True)
-            elif not dest.exists():
-                shutil.copy2(sub, dest)
-        shutil.rmtree(prev_dir, ignore_errors=True)
+def _set_active_marker(slug: str) -> None:
+    """Replace the selector atomically. Windows does not require symlink rights."""
     active = CLIENTS / "active"
+    if os.name != "nt":
+        with tempfile.TemporaryDirectory(prefix=".selector-", dir=CLIENTS) as tmp:
+            link = Path(tmp) / "active"
+            try:
+                link.symlink_to(slug, target_is_directory=True)
+            except OSError:
+                pass
+            else:
+                link.replace(active)
+                return
+    io_util.atomic_write_text(active, slug + "\n")
+
+
+def _select_directory(slug: str, initial: bool) -> Path:
+    clean = slug.strip().lower()
+    if clean == "active" or not _CLIENT_SLUG_RE.fullmatch(clean):
+        raise ValueError("Invalid workspace name.")
+    CLIENTS.mkdir(parents=True, exist_ok=True)
+    target = CLIENTS / clean
+    default = CLIENTS / "default"
+    if target.is_symlink() or _safe_client_dir(clean) != target.absolute().resolve():
+        raise ValueError("Choose a local workspace directory.")
+    moved = False
+    if initial and CLIENT_DIR == default and default != target:
+        # A running SQLite workspace and its OS credential namespace must
+        # never move. The short name is presentation data in this case.
+        if target.exists():
+            raise FileExistsError("This workspace already exists. Select it explicitly or choose another name.")
+        if (default / "state" / "workspace.sqlite3").exists():
+            target = default
+        elif default.exists():
+            if default.is_symlink():
+                raise ValueError("Invalid default workspace directory.")
+            default.rename(target)
+            moved = True
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        active.unlink(missing_ok=True)
-        active.symlink_to(clean)
+        _set_active_marker(target.name)
     except OSError:
-        pass
+        if moved:
+            target.rename(default)
+        raise
+    return target
+
+
+def activate_client(slug: str, *, initial: bool = False) -> Path:
+    """Activate an independent workspace. Only first setup can rename a blank default."""
+    global CLIENT_DIR, CONFIG, PROFILE, STATE_DIR, OUTPUT_DIR, DOCS_DIR, LOGS_DIR, TMP_DIR, CLIENT_SCRIPTS_DIR, PLUGIN_FILE, _prefs_cache
+    target = _select_directory(slug, initial)
     CLIENT_DIR = target
     CONFIG = CLIENT_DIR / "config.json"
     PROFILE = CLIENT_DIR / "profile.md"
@@ -193,7 +227,40 @@ def client_rel(path: Path) -> str:
         return str(path)
 
 
+_render_session = ContextVar("dandori_render_session", default=None)
+
+
+@contextmanager
+def render_session():
+    """One consistent config per render, isolated from setup and other threads."""
+    token = _render_session.set({})
+    try:
+        yield
+    finally:
+        _render_session.reset(token)
+
+
 def conf() -> dict:
+    session = _render_session.get()
+    if session is None:
+        return _read_config()
+    if session.get("path") != CONFIG:
+        session.clear()
+        session.update(path=CONFIG, config=_read_config())
+    return session["config"]
+
+
+def render_memo(name: str) -> dict | None:
+    """Private to a single render. Never keep client strings across renders."""
+    session = _render_session.get()
+    if session is None:
+        return None
+    if session.get("path") != CONFIG:
+        conf()
+    return session.setdefault(name, {})
+
+
+def _read_config() -> dict:
     """config.json as a dict, re-read only when the file changes.
 
     The server lives for weeks and the setup is edited while it runs, so a
@@ -201,7 +268,7 @@ def conf() -> dict:
     """
     try:
         st = CONFIG.stat()
-        stamp = (str(CONFIG), st.st_mtime_ns, st.st_size)
+        stamp = (str(CONFIG), st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         return {}
     if _cache["stamp"] != stamp:
@@ -308,6 +375,27 @@ def port() -> int:
 
 
 # ---------------------------------------------------------------- time
+
+def hook_command(name: str) -> str:
+    """Keep guard hooks active even without an installed Python interpreter."""
+    import shlex
+    if getattr(sys, "frozen", False):
+        return shlex.join([sys.executable, "--worker", name])
+    return shlex.join(["python3", str(CORE / (name + ".py"))])
+
+
+def format_day(day: date, pattern: str) -> str:
+    """Unpadded day numbers without a platform-specific strftime flag."""
+    # Aware datetimes representing the same instant can have different local
+    # dates. Cache only plain calendar dates.
+    memo = render_memo("dates") if type(day) is date else None
+    if memo is None:
+        return day.strftime(pattern.replace("%-d", str(day.day)))
+    key = (day, pattern)
+    if key not in memo:
+        memo[key] = day.strftime(pattern.replace("%-d", str(day.day)))
+    return memo[key]
+
 
 def tz_name() -> str:
     return str(conf().get("timezone") or section("meeting").get("timezone") or "")

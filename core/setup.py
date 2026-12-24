@@ -98,7 +98,7 @@ def save(cfg: dict) -> None:
     global CONFIG, PROFILE
     short = str((cfg.get("client") or {}).get("short") or "").strip().lower()
     if short and settings.CLIENT_DIR == settings.CLIENTS / "default":
-        settings.activate_client(short)
+        settings.activate_client(short, initial=True)
         CONFIG = settings.CONFIG
         PROFILE = settings.PROFILE
     CONFIG.parent.mkdir(parents=True, exist_ok=True)

@@ -405,7 +405,7 @@ def message(s: dict) -> str:
         return ""
     when = ""
     if nxt.get("date"):
-        when = f" for the {_iso(nxt['date']).strftime('%-d %b')} prioritization"
+        when = f" for the {settings.format_day(_iso(nxt['date']), '%-d %b')} prioritization"
     hello = f"Hi {lead_first()}" if lead_first() else "Hi"
     order = f"{settings.client_short()} Order"
     lines = [f"{hello}, my builds{when}:"]

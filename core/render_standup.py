@@ -25,6 +25,8 @@ from pathlib import Path
 import render_milestone
 import settings
 from render import (
+    CardCache,
+    ticket_anchor,
     SPARK,
     post_update,
     ai_split_btn,
@@ -1253,7 +1255,8 @@ def prep_warning(board: dict, tickets: list, ids: dict) -> str:
             f'Use <b>Update prep</b> before the meeting.</div>{links}</aside>')
 
 
-def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool) -> str:
+def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool, *,
+           part=lambda name, html: html, cache: CardCache | None = None) -> str:
     """The speaking half of the page."""
     sess = script_session(board)
     onsite = sess.get("kind") != "standup"
@@ -1276,7 +1279,7 @@ def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool) -> st
         empty_ids = {
             ref: anchor(desk_id) for ref, desk_id in desk_ids.items()
         }
-        return f"""
+        return part("speaking", f"""
   {render_huddle(board)}
   {render_milestone.speaking(board)}
   {render_xws(board, empty_ids)}
@@ -1287,19 +1290,14 @@ def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool) -> st
     threads behind them and the last meeting's decisions, then writes what moved,
     what you say and what you need out of the room.{esc(extra)} Takes a couple of
     minutes.</p>
-  </div>"""
+  </div>""")
 
     tickets.sort(key=lambda t: (t.get("prep") or {}).get("order", 99))
-    ids = {t.get("ref", ""): anchor(desk_ids.get(t.get("ref", ""), "")) for t in tickets}
+    ids = {t.get("ref", ""): anchor(ticket_anchor(t.get("ref", ""))) for t in tickets}
     since = last_session(board, sess)
     xws = render_xws(board, ids)
     huddle = render_huddle(board)
     also = render_also(board, sess, ids)
-    cards = "".join(
-        render_ticket(t, ids[t.get("ref", "")], desk_ids.get(t.get("ref", ""), ""), since,
-                      board.get("checked_at"))
-        for t in tickets
-    )
     stale_note = prep_warning(board, tickets, ids) if stale else ""
     settle = sum(len((t.get("prep") or {}).get("decisions", [])) for t in tickets)
     asks = sum(
@@ -1322,7 +1320,7 @@ def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool) -> st
     pre_box = before_start_box(board, tickets, ids, since)
     quiet_box = quiet_on_board(board, desk_ids)
 
-    return f"""
+    intro = part("speaking", f"""
   {prep_jump(tickets, ids, bool(also), bool(xws), bool(huddle))}
   {stale_note}
   {huddle}
@@ -1345,8 +1343,22 @@ def render(board: dict, desk_ids: dict[str, str], built: str, stale: bool) -> st
       {whole_day(sess)}
     </div>
   </details>
-  {also}
-  {cards}
+  {also}""")
+    cards = []
+    checked = board.get("checked_at")
+    for ticket in tickets:
+        ref = ticket.get("ref", "")
+        name = "speaking-" + ids[ref]
+        desk_id = desk_ids.get(ref, "")
+        args = (ticket, ids[ref], desk_id, since, checked)
+        if cache is not None:
+            inputs = (ticket, desk_id, since, post_update(ticket, checked))
+            html = cache.card(name, inputs, render_ticket, *args)
+        else:
+            html = render_ticket(*args)
+        cards.append(part(name, html))
+    footer = part("speaking-footer", f"""
   <p class="foot">Written {esc(built)}. <kbd>1</kbd> your work,
   <kbd>2</kbd> what you say, <kbd>s</kbd> {script_only_words()}, <kbd>/</kbd> find
-  anything, <kbd>?</kbd> how this works.</p>"""
+  anything, <kbd>?</kbd> how this works.</p>""")
+    return intro + "".join(cards) + footer

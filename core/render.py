@@ -95,6 +95,70 @@ def index_items(tickets: list[dict]) -> dict[str, dict]:
     }
 
 
+def ticket_anchor(ref: str) -> str:
+    """A stable URL-safe id for a mostly-Japanese tag."""
+    ascii_part = re.sub(r"[^0-9A-Za-z]+", "", ref)
+    digest = hashlib.md5(ref.encode("utf-8")).hexdigest()[:6]
+    return f"t-{ascii_part}{digest}" if ascii_part else f"t-{digest}"
+
+
+class CardCache:
+    """Reuse the previous render's unchanged cards under the server render lock.
+
+    The cache owns only read-only snapshots loaded for rendering, never the
+    editable board. One generation per workspace prevents deleted tickets and
+    old client data from accumulating. Standalone renders bypass it entirely.
+    """
+
+    def __init__(self, previous: CardCache | None = None):
+        self._previous = previous
+        self._entries: dict = {}
+        self.glossary: dict = {}
+        self.translations: dict = {}
+        self._context: tuple = ()
+        self._names: list = []
+        self._directory: list = []
+
+    def start(self, board: dict, today: date) -> None:
+        # Title edits and new scripts rarely change the people referenced by
+        # thousands of timeline rows. Skip parsing them again when the exact
+        # input names and the installed directory snapshot are unchanged.
+        self._names = people.strings(board)
+        if (not self._previous or self._previous._directory is not people.DIRECTORY
+                or self._names != self._previous._names):
+            people.load(board)
+        self._directory = people.DIRECTORY
+        # A new mention changes directory counters, but only alias resolution
+        # or display names can change an otherwise identical card.
+        identities = [{k: v for k, v in p.items() if k not in ("n", "refs", "seen")}
+                      for p in self._directory]
+        self._context = (today, identities, ide.label())
+        if self._previous and self._previous._context != self._context:
+            self._previous = None
+
+    def card(self, name: str, inputs: tuple, draw, *args) -> str:
+        last = self._previous and self._previous._entries.get(name)
+        html = last[1] if last and last[0] == inputs else draw(*args)
+        self._entries[name] = (inputs, html)
+        return html
+
+    def finish(self) -> None:
+        self._previous = None
+
+
+def card_dependencies(ticket: dict, index: dict[str, dict]) -> dict:
+    """Card labels and order can depend on a chain of jobs on other tickets."""
+    links: dict = {}
+    for item in ticket.get("items", []):
+        while item and item.get("after"):
+            num = str(item["after"])
+            if num in links:
+                break
+            item = index.get(num)
+            links[num] = item and (item.get("title"), item.get("state"), item.get("after"))
+    return links
+
+
 def ticket_tag(t: dict) -> str:
     """The ticket's short tag, prefixed with its open item numbers (`2: DD-RETRY`)."""
     ref = str(t.get("ref") or "")
@@ -338,7 +402,7 @@ def jp_heavy(text: str) -> bool:
 class _GlossarySpec:
     """Pre-compiled single-regex glossary matcher built once per board."""
 
-    __slots__ = ("pattern", "entries")
+    __slots__ = ("pattern", "entries", "prior", "translations")
 
     def __init__(self, glossary: dict[str, str]) -> None:
         terms = [t for t in sorted(glossary, key=len, reverse=True) if t]
@@ -357,6 +421,8 @@ class _GlossarySpec:
             )
             entries[term] = (clean_g, words[-1] if words else "")
         self.entries = entries
+        self.prior: dict = {}
+        self.translations: dict | None = None
 
 
 def _compile_glossary(glossary: dict[str, str]) -> _GlossarySpec:
@@ -377,10 +443,26 @@ def gloss_text(
     is a word they now know,
     and glossing every one of them turns the line back into noise.
     """
-    if not text or not CJK.search(text) or jp_heavy(text):
+    if not text or text.isascii() or not CJK.search(text):
         return text
     spec = _spec if _spec is not None else _compile_glossary(glossary)
-    if spec.pattern is None:
+    if spec.translations is None or len(seen) > 32:
+        return _gloss_line(text, seen, spec)
+    # A sentence can need a different gloss after an earlier line changes.
+    # Retain only strings used in the current render, never the source tree.
+    key = (text, frozenset(seen))
+    hit = spec.translations.get(key) or spec.prior.get(key)
+    if hit is None:
+        result = _gloss_line(text, seen, spec)
+        hit = (result, frozenset(seen))
+    else:
+        seen.update(hit[1])
+    spec.translations[key] = hit
+    return hit[0]
+
+
+def _gloss_line(text: str, seen: set[str], spec: _GlossarySpec) -> str:
+    if spec.pattern is None or jp_heavy(text):
         return text
     # Never gloss inside `backticked` copy-paste snippets, URLs, filenames, or Japanese quotes.
     protected = [
@@ -459,10 +541,17 @@ def gloss_tree(
                     node[key] = gloss_text(value, glossary, seen, spec)
             elif isinstance(value, list):
                 if key in GLOSS_FIELDS:
-                    node[key] = [
+                    labels = [
                         gloss_text(v, glossary, seen, spec) if isinstance(v, str) else v
                         for v in value
                     ]
+                    if key == "steps" and all(isinstance(v, str) for v in value):
+                        # Completion is keyed by the original step text. A gloss
+                        # must never turn a finished step back into an open one.
+                        if labels != value:
+                            node["_step_labels"] = tuple(labels)
+                    else:
+                        node[key] = labels
                 for entry in node[key]:
                     if not isinstance(entry, str):
                         gloss_tree(entry, glossary, set() if fresh else seen, spec)
@@ -473,7 +562,18 @@ def gloss_tree(
             gloss_tree(value, glossary, seen, spec)
 
 
-def apply_glossary(board: dict) -> dict:
+def step_label(item: dict, number: int, text: str) -> str:
+    labels = item.get("_step_labels")
+    if isinstance(labels, tuple) and 1 <= number <= len(labels):
+        return labels[number-1]
+    return text
+
+
+def step_revision(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+
+
+def apply_glossary(board: dict, *, cache: CardCache | None = None) -> dict:
     """Gloss the whole board once, before either view renders it.
 
     One pass, and the blocks inside it decide where a gloss starts over. The two
@@ -487,6 +587,11 @@ def apply_glossary(board: dict) -> dict:
     spec = _compile_glossary(glossary)
     if spec.pattern is None:
         return board
+    if cache is not None:
+        cache.glossary = dict(glossary)
+        spec.translations = cache.translations
+        if cache._previous and cache._previous.glossary == glossary:
+            spec.prior = cache._previous.translations
     for ticket in board.get("tickets", []):
         gloss_tree(ticket, glossary, set(), spec)
     for key in ("news", "sessions", "other_notes", "script", "meeting_note", "xws", "huddle"):
@@ -1011,7 +1116,7 @@ def when_words(iso: str, at: str = "") -> str:
         day = date.fromisoformat(iso)
     except ValueError:
         return iso
-    words = day.strftime("%a %-d %b")
+    words = format_day(day, "%a %-d %b")
     today = settings.now().date()
     if day == today:
         words = "today"
@@ -1037,9 +1142,9 @@ def short_when(iso: str, at: str = "") -> str:
         return iso
     today = settings.now().date()
     left = (day - today).days
-    words = {0: "today", 1: "tomorrow"}.get(left, day.strftime("%a"))
+    words = {0: "today", 1: "tomorrow"}.get(left) or format_day(day, "%a")
     if left > 6 or left < 0:
-        words = day.strftime("%-d %b")
+        words = format_day(day, "%-d %b")
     elif left > 1 and day.isocalendar()[:2] != today.isocalendar()[:2]:
         words = f"{words} ({day.month}/{day.day})"
     return f"{words} {at}".strip()
@@ -1063,7 +1168,7 @@ def due_words(iso: str) -> str:
         words = iso.strip().rstrip(".")
         return f"Chase {words[:1].lower()}{words[1:]}."
     late = (settings.now().date() - day).days
-    when = day.strftime("%-d %b")
+    when = format_day(day, "%-d %b")
     if late > 0:
         return f"Chase was due {when}, {late} day{'s' if late > 1 else ''} ago."
     if late == 0:
@@ -1071,6 +1176,13 @@ def due_words(iso: str) -> str:
     # The weekday is what the owner plans around, and the date is what stops it being
     # read as this week. Both, because this line has the room the chip does not.
     return f"Chase on {day.strftime('%a')} {when}."
+
+
+def format_day(day: date, pattern: str) -> str:
+    """Renderers can hot-reload before a running service updates its settings module."""
+    if hasattr(settings, "format_day"):
+        return settings.format_day(day, pattern)
+    return day.strftime(pattern.replace("%-d", str(day.day)))
 
 
 def day_words(iso: str) -> str:
@@ -1086,7 +1198,7 @@ def day_words(iso: str) -> str:
         return "today"
     if back == 1:
         return "yesterday"
-    return day.strftime("%a %-d %b")
+    return format_day(day, "%a %-d %b")
 
 
 ROOT = settings.REPO
@@ -1111,7 +1223,7 @@ def revisions() -> tuple[str, str, str]:
     for name in SOURCES:
         try:
             info = (state_dir / name).stat()
-            mark = f"{info.st_mtime_ns}.{info.st_size}"
+            mark = f"{info.st_ino}.{info.st_mtime_ns}.{info.st_size}"
         except OSError:
             mark = "-"
         source_marks.append((name, mark))

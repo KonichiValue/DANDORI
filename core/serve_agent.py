@@ -9,11 +9,9 @@ symbols from this module for backwards compatibility.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
-import pty
 import re
 import shutil
 import subprocess
@@ -178,11 +176,11 @@ def live_view() -> dict[str, dict]:
 
 
 def board_checked_at() -> str:
-    """Return `board.json`'s `checked_at` string, cached by `(path, mtime_ns, size)`."""
+    """Return `board.json`'s `checked_at` string, cached by file identity, timestamp and size."""
     path = _board_path()
     try:
         st = path.stat()
-        sig = (str(path), st.st_mtime_ns, st.st_size)
+        sig = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         with _checked_at_lock:
             _checked_at_cache["sig"] = None
@@ -206,6 +204,80 @@ def board_checked_at() -> str:
     return raw
 
 
+_notes_lock = threading.Lock()
+_notes_cache: tuple = (None, None)
+
+
+def pending_documents(path: Path, now: datetime) -> int | None:
+    """Count distinct notes already found but not yet incorporated.
+
+    The calendar and the delivery board have independent revisions. Cache
+    only the count and invalidate it after a minute for calls that just ended.
+    """
+    global _notes_cache
+
+    def version(file):
+        info = file.stat()
+        return file, info.st_ino, info.st_mtime_ns, info.st_size
+
+    def signature():
+        return (version(path), version(calendar_sync.STORE),
+                version(settings.CONFIG) if settings.CONFIG.is_file() else None,
+                int(now.timestamp()) // 60)
+
+    if not calendar_sync.STORE.is_file() or not path.is_file():
+        return 0
+    native = None
+    if getattr(sys, "_dandori_store", None):
+        import workspace_app
+        owner = workspace_app.current_native_store()
+        if owner is not None and owner.path.with_name("board.json") == path:
+            native = owner
+    with _notes_lock:
+        try:
+            key = (signature(), native.identity if native else None)
+            if key == _notes_cache[0]:
+                return _notes_cache[1]
+            if native:
+                count = calendar_sync.pending_native(native)
+            else:
+                snapshot = board.load(path, track_base=False)
+                docs = {calendar_sync.doc_id(n["url"]) or n["url"]
+                        for e in calendar_sync.unread_notes(snapshot)
+                        for n in e.get("notes") or [] if n.get("url") and calendar_sync.GEMINI.search(n.get("title",""))}
+                standup = calendar_sync.standup_notes(snapshot)
+                if standup and standup.get("ready"):
+                    docs.update(calendar_sync.doc_id(n["url"]) or n["url"] for n in standup.get("docs") or [] if n.get("url"))
+                count = len(docs)
+            if count is None or signature() != key[0]:
+                return None
+            _notes_cache = key, count
+            return count
+        except (OSError, KeyError, TypeError, AttributeError, ValueError):
+            return None
+
+
+def note_status(count: int | None) -> str:
+    if count is None:
+        return "Meeting notes could not be verified"
+    if count:
+        label = "note" if count == 1 else "notes"
+        return f"{count} new meeting {label} · board update pending"
+    return ""
+
+
+def sync_interruption(current: dict, probe: dict) -> str:
+    """The same warning must reach the desk and Today, even on unchanged data."""
+    if current.get("kind") == "sweep":
+        if current.get("state") == "needs_login":
+            return "Sign in to resume updates"
+        if current.get("state") == "failed":
+            return "Last update failed · review activity"
+    if probe.get("state") in ("failed", "waiting"):
+        return "Checks interrupted · review connections"
+    return ""
+
+
 def sync_status_info(seen: dict | None = None) -> tuple[str, str]:
     """Warn after one missed interval plus a short grace period for a running read."""
     b_raw = board_checked_at()
@@ -224,7 +296,7 @@ def sync_status_info(seen: dict | None = None) -> tuple[str, str]:
     now = settings.now()
     age_mins = max(0.0, (now - latest).total_seconds() / 60.0)
     same_day = latest.date() == now.date()
-    when = latest.strftime("%H:%M") if same_day else latest.strftime("%-d %b %H:%M")
+    when = latest.strftime("%H:%M") if same_day else settings.format_day(latest, "%-d %b %H:%M")
 
     if age_mins >= 240 or (not same_day and age_mins >= 60):
         return f"Stale · checked {when}", "warn"
@@ -777,10 +849,20 @@ def connect_target(target: str) -> None:
                 run_check(deep=False)
 
 
+def calendar_available() -> bool:
+    """A separately approved calendar connection is independent of CLI grants."""
+    try:
+        return scout.direct_calendar() or "google" not in unavailable()
+    except scout.direct.ConnectorError:
+        return False
+
+
 def read_calendar(force: bool = False) -> None:
     """One calendar read, its outcome kept where /api/status can report it."""
     with cal_lock:
         if cal["state"] == "running":
+            return
+        if time.time() < cal.get("limited_until", 0):
             return
         if not force and time.time() < cal.get("retry_after", 0):
             return
@@ -793,7 +875,8 @@ def read_calendar(force: bool = False) -> None:
         if got.get("error"):
             failures = min(5, cal.get("failures", 0) + 1)
             cal.update(state="failed", said=str(got["error"])[:200], failures=failures,
-                       retry_after=time.time() + min(900, 60 * 2**failures))
+                       retry_after=time.time() + min(900, 60 * 2**failures),
+                       limited_until=time.time() + got.get("retry_after", 0))
             request_check()
         else:
             cal.update(state="done", said=f"{got['events']} meetings", failures=0, retry_after=0)
@@ -864,6 +947,8 @@ def run_scout(force: bool = False, interactive: bool = False) -> None:
     with scout_lock, job_lock:
         if job["state"] in ("running", "signing_in") or scout_state["state"] == "running":
             return
+        if time.time() < scout_state.get("limited_until", 0):
+            return
         if not force and time.time() < float(scout_state.get("retry_after") or 0):
             return
         if not force and time.time() - float(scout_state.get("finished_ts") or 0) < SCOUT_MIN_GAP_SECS:
@@ -900,17 +985,23 @@ def can_reconcile() -> bool:
 
 
 def _check_for_changes(force: bool, interactive: bool) -> dict:
-    kind = agent.pick()
-    if not _credential_ready_quiet(kind, allow_fetch=interactive, force=force and interactive):
-        set_job("needs_login", "Sign in to resume automatic updates.")
-        request_check()
-        return {}
-    if not interactive and unavailable().intersection(agent.NEEDED_MCPS):
-        request_check()
-        return {}
+    direct_reads = scout.direct_enabled()
+    if not direct_reads:
+        kind = agent.pick()
+        if not _credential_ready_quiet(kind, allow_fetch=interactive, force=force and interactive):
+            set_job("needs_login", "Sign in to resume automatic updates.")
+            request_check()
+            return {}
+        if not interactive and unavailable().intersection(agent.NEEDED_MCPS):
+            request_check()
+            return {}
     if scout.daily_full_refresh_due() and can_reconcile():
-        return {"full": True}
-    if "google" not in unavailable() and (calendar_sync.due() or calendar_sync.stale_for_sweep()):
+        # A daily deep review still requires the usual model and grants.
+        # Keep checking direct sources when the model is signed out.
+        runner = agent.pick() if direct_reads else None
+        if not direct_reads or (runner and runner.credential_quiet()):
+            return {"full": True}
+    if calendar_available() and (calendar_sync.due() or calendar_sync.stale_for_sweep()):
         read_calendar(force=interactive)
     inputs = scout._inputs()
     got = scout.check(check_calendar=False)
@@ -929,7 +1020,8 @@ def _finish_scout(got: dict, force: bool, started: float, queued: str) -> str:
                        time.monotonic() - started, {})
         failures = min(5, scout_state.get("failures", 0) + 1)
         scout_state.update(state="failed", said=str(got["error"])[:160], failures=failures,
-                           retry_after=now + min(900, 60 * 2**failures))
+                           retry_after=now + min(900, 60 * 2**failures),
+                           limited_until=now + got.get("retry_after", 0))
         return queued
     scout_state.update(state="idle", failures=0, retry_after=0)
     if queued or not got:
@@ -958,6 +1050,14 @@ def _finish_scout(got: dict, force: bool, started: float, queued: str) -> str:
                 job.update(state="idle", message=last_refreshed() or job.get("message", ""), url="")
         return ""
     summary = str(got.get("summary") or "changes found")
+    if got.get("transport") == "direct":
+        runner = agent.pick()
+        if (not runner or not runner.credential_quiet()
+                or unavailable_now.intersection({"account", *agent.NEEDED_MCPS})):
+            scout_state.update(state="waiting", said="Changes found. Sign in to update the analysis.")
+            set_job("needs_login", "Reconnect the assistant to process the pending changes.")
+            request_check()
+            return ""
     scout_state.update(state="delta", said=f"Updating what moved ({summary})")
     return "delta"
 
@@ -1073,6 +1173,11 @@ def start_db_login() -> None:
 def connect_one(kind: agent.Kind, args: list[str], label: str, done, report=None) -> bool:
     """Run one auth command on a PTY, show the link it prints, wait for it to land."""
     report = report or login_say
+    if os.name == "nt":
+        report("needs_login", f"Complete {label} in the provider's CLI, then retry in Settings.")
+        return False
+    import pty
+
     master, slave = pty.openpty()
     try:
         proc = subprocess.Popen(
@@ -1308,7 +1413,9 @@ def _external_pid_alive(fd: int, lock_path: Path) -> bool:
         if not raw:
             return False
         pid = int(raw.split()[0])
-        if pid == os.getpid():
+        # os.kill(pid, 0) can terminate a process on Windows. Only legacy
+        # Unix wrappers use PID-only locks. Windows always uses lock_fd.
+        if os.name == "nt" or pid <= 0 or pid == os.getpid():
             return False
         os.kill(pid, 0)
         return True
@@ -1319,7 +1426,7 @@ def _external_pid_alive(fd: int, lock_path: Path) -> bool:
 def lock_held() -> bool:
     """True when a refresh or prep is genuinely running, here or in a terminal.
 
-    Checks both kernel `fcntl.flock` (for server sweeps) and a live external PID
+    Checks the kernel lock (for server sweeps) and a live external PID
     (for shell scripts like `run_post.sh` and `bin/DANDORI`). Never creates the
     lock file when it does not exist.
     """
@@ -1333,9 +1440,11 @@ def lock_held() -> bool:
             fd = os.open(str(lock_path), os.O_RDONLY)
         except OSError:
             return False
+    acquired = False
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            io_util.lock_fd(fd, blocking=False)
+            acquired = True
         except BlockingIOError:
             return True
         if _external_pid_alive(fd, lock_path):
@@ -1350,7 +1459,8 @@ def lock_held() -> bool:
         return False
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if acquired:
+                io_util.unlock_fd(fd)
         except OSError:
             pass
         try:
@@ -1361,7 +1471,7 @@ def lock_held() -> bool:
 
 @contextlib.contextmanager
 def acquire_sweep_lock(kind: str) -> Iterator[int]:
-    """Acquire `refresh.lock` via non-blocking `io_util.file_lock` (`fcntl.flock`).
+    """Acquire `refresh.lock` via non-blocking `io_util.file_lock`.
 
     Acquired BEFORE pre-flight in `run_agent()` so two concurrent sweeps cannot
     race through credential/OAuth/calendar/scout checks. Writes our PID metadata
@@ -1521,7 +1631,7 @@ def prep_plan(say: Callable[[str], None]) -> str:
 
 
 def refresh_plan(say: Callable[[str], None]) -> str:
-    """Run Stage 1 Haiku scout before Full Refresh so Stage 2 never repeats ~60 polling calls."""
+    """Reuse verified Stage 1 receipts before a full refresh."""
     b = board.load(_board_path(), track_base=False)
     since = str(b.get("checked_at") or "")[11:16] or "the last sweep"
     say(f"Scouting Asana and Slack since {since}")
@@ -1563,7 +1673,7 @@ def _handoff_prompt(kind: str, handoff: tuple | None) -> str:
 def run_agent(kind: str, background: bool = False, handoff: tuple | None = None) -> None:
     """One agent pass over a prompt, then the page reconciles its changed sections.
 
-    Acquires the `fcntl.flock` sweep lock BEFORE pre-flight (stale tmp cleanup,
+    Acquires the file lock sweep lock BEFORE pre-flight (stale tmp cleanup,
     credential wait, OAuth login, calendar sync, scout) so two concurrent sweeps
     cannot race during pre-flight.
     """
@@ -1602,7 +1712,7 @@ def run_agent(kind: str, background: bool = False, handoff: tuple | None = None)
                 set_job("needs_login", message + login_hint(left))
                 return
 
-            if "google" not in unavailable() and (calendar_sync.due() or calendar_sync.stale_for_sweep()):
+            if calendar_available() and (calendar_sync.due() or calendar_sync.stale_for_sweep()):
                 set_job("running", "Reading the calendar for new meeting notes")
                 read_calendar()
                 for _ in range(120):
@@ -1777,12 +1887,17 @@ def run_agent(kind: str, background: bool = False, handoff: tuple | None = None)
                             asana_status.sync_owned_statuses()
                         except Exception:  # noqa: BLE001
                             pass
-                    if _rebuild_hook is not None:
-                        _rebuild_hook(True)
-                    else:
-                        import tick
-
-                        tick.rebuild()
+                    try:
+                        if _rebuild_hook is not None:
+                            _rebuild_hook(True)
+                        else:
+                            import tick
+                            tick.rebuild()
+                    except Exception:
+                        # The write was verified above. Repeating paid research cannot fix a render fault.
+                        traceback.print_exc()
+                        set_job("failed", "Changes saved. The display could not update. Retrying the local view.")
+                        return
                     if before is not None:
                         try:
                             notify.record_changes(before, board.load(_board_path(), track_base=False))

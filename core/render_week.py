@@ -25,6 +25,7 @@ import calendar_sync
 import io_util
 import prioritize
 import settings
+from render import format_day
 from render import (
     day_words,
     esc,
@@ -171,7 +172,8 @@ def script_line(board: dict, s: dict, e: dict | None, anchors: dict[str, str]) -
 def over(e: dict) -> bool:
     """The meeting has ended, so there is nothing left to join."""
     end = io_util.parse_iso(e.get("end"), settings.tz())
-    return bool(end is not None and end <= settings.now())
+    # A local hour can occur twice when daylight saving time ends.
+    return end is not None and end.timestamp() <= settings.now().timestamp()
 
 
 def meet_row(e: dict, today: date, mins: dict | None = None,
@@ -508,7 +510,7 @@ def render(
       <li class="{klass}">
         <div class="wd-h">
           <span class="wd-d"><b>{esc(d.strftime("%a"))}</b>
-            <i>{esc(d.strftime("%-d"))}</i></span>
+            <i>{esc(format_day(d, "%-d"))}</i></span>
           {head_note}
           {f'<span class="wd-c">{len(jobs)}</span>' if jobs else ""}
         </div>
@@ -537,9 +539,9 @@ def render(
     first, last = days[0], days[-1]
     this_week = first <= today <= last
     span = (
-        f'{first.strftime("%-d")}&ndash;{last.strftime("%-d %b")}'
+        f'{format_day(first, "%-d")}&ndash;{format_day(last, "%-d %b")}'
         if first.month == last.month
-        else f'{first.strftime("%-d %b")} &ndash; {last.strftime("%-d %b")}'
+        else f'{format_day(first, "%-d %b")} &ndash; {format_day(last, "%-d %b")}'
     )
     home = monday_of(today)
     gap = (first - home).days // 7

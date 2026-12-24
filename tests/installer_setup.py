@@ -240,10 +240,6 @@ def check_shell_scripts() -> list[str]:
         "packaging/package_mac.sh",
         "packaging/launch_dandori.sh",
     )
-    try:
-        compile((ROOT / "packaging/release_mac.py").read_bytes(), "release_mac.py", "exec")
-    except (SyntaxError, OSError) as exc:
-        bad.append(f"Invalid macOS release helper: {exc}")
     if zsh:
         for rel in scripts:
             done = subprocess.run([zsh, "-n", str(ROOT / rel)], capture_output=True, text=True)

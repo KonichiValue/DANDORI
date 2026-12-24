@@ -339,7 +339,8 @@ def render(cfg: dict | None = None, states: list[dict] | None = None) -> str:
 <body data-view="setup">
 <header class="su-head">
   <div class="su-in">
-    <p class="su-kicker">Welcome</p>
+    <p class="su-kicker"><img src="/icon-192.png" alt="" width="48" height="48"></p>
+    <p><a class="btn" href="/workspace#settings">Set up a personal or engineering workspace →</a></p>
     <h1>Let's set up {esc(name)} 👋</h1>
     <p class="su-lead">Seven steps, most of them one button. Do them in order and watch
     them turn green. And relax: nothing here sends anything to anyone.</p>

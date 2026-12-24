@@ -1,0 +1,69 @@
+/* Typography, controls and progress share the selected workspace palette. */
+#ticket {overflow-wrap:anywhere; min-width:0}
+#ticket p {color:var(--fg); margin:5px 0 9px; white-space:pre-line}
+#ticket h3 {margin:0 0 10px;font-size:16px;line-height:1.35}
+#ticket .tk-intro {font-size:16px;line-height:1.6}
+#ticket .tk-meta {font-size:13px; color:var(--muted);line-height:1.5;margin:3px 0 5px}
+#ticket .tk-emphasis {font-weight:620}
+#ticket .tk-alert {background:var(--alert);color:var(--warn);padding:10px 13px;margin:12px 0;border-radius:9px;font-size:14px}
+#ticket .tk-alert p {color:inherit}
+#ticket .tk-pane {display:flow-root}
+#ticket .tk-section {margin:18px 0}
+#ticket .tk-pane>.tk-section:first-child {margin-top:0}
+#ticket .tk-entry {margin:10px 0}
+#ticket .tk-entry+.tk-entry {border-top:1px solid var(--line);padding-top:10px}
+#ticket .tk-link {display:inline-block;font-size:13px;margin:4px 10px 4px 0}
+#ticket .tk-go {padding:2px 0;margin-right:8px;line-height:1.45;color:var(--accent);background:transparent;
+  text-align:start;border:none;border-radius:4px}
+#ticket .tk-go:hover {text-decoration:underline;text-underline-offset:3px}
+#ticket .tk-fold {margin:7px 0}
+#ticket .tk-fold summary {font-size:14px;padding:5px 0}
+#ticket .tk-fold[open] summary {margin-bottom:5px}
+#ticket .tk-step {display:flex;gap:10px;align-items:baseline;padding:7px 3px;cursor:pointer;
+  margin:0;font-size:15px;font-weight:460;line-height:1.5;border-radius:6px}
+#ticket .tk-step input {flex:none;margin:0;align-self:flex-start;margin-top:3px}
+#ticket .tk-step input:checked+span {color:var(--muted);text-decoration:line-through;text-decoration-color:var(--muted)}
+#ticket .tk-step:hover {background:var(--tint)}
+#ticket .tk-progress {display:flex;align-items:center;gap:12px;margin:8px 0 10px;color:var(--muted);
+  font-size:13px;font-variant-numeric:tabular-nums;line-height:1.3}
+#ticket progress {flex:1;min-width:36px;height:6px;border-radius:8px;overflow:hidden;border:0;
+  background:var(--line);color:var(--accent);accent-color:var(--accent);appearance:none}
+#ticket progress::-webkit-progress-bar {background:var(--line)}
+#ticket progress::-webkit-progress-value {background:var(--accent);border-radius:8px}
+#ticket progress::-moz-progress-bar {background:var(--accent);border-radius:8px}
+#ticket .tk-track {margin:12px 0;padding:0;list-style:none}
+#ticket .tk-track:empty {display:none}
+#ticket .tk-track li {position:relative;padding:0 0 12px 22px;display:flow-root}
+#ticket .tk-track li:last-child {padding-bottom:0}
+#ticket .tk-track li:not(:last-child)::after {content:"";position:absolute;left:5px;top:17px;bottom:-5px;
+  border-left:1px solid var(--line)}
+#ticket .tk-track li::before {content:"";position:absolute;left:0;top:7px;width:8px;height:8px;
+  background:var(--paper);border:2px solid var(--line);border-radius:50%}
+#ticket .tk-track li:nth-child(1)::before,#ticket .tk-track li[data-state=done]::before {
+  border-color:var(--accent);background:var(--accent)}
+#ticket .tk-track li[data-state=now]::before {border-color:var(--accent);box-shadow:0 0 0 4px var(--tint)}
+#ticket .tk-track li[data-state=blocked]::before {border-color:var(--warn);background:var(--alert)}
+#ticket .tk-track li[data-state=blocked] .tk-meta:first-child {color:var(--warn);font-weight:650}
+#ticket .tk-controls,#ticket .tk-heading {display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+#ticket .tk-controls {margin:12px 0}
+#ticket .tk-button {font-size:13px;line-height:1.25;padding:6px 9px;background:transparent}
+#ticket .tk-button[aria-pressed=true] {background:var(--tint);border-color:var(--accent);color:var(--accent)}
+#ticket .tk-heading {justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:8px;
+  font-weight:660;color:var(--accent)}
+#ticket .tk-heading .tk-lines {display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 8px;margin:0}
+#ticket .tk-lines {margin:10px 0;white-space:pre-line;line-height:1.55}
+#ticket .tk-lines span[lang=ja] {display:block;font-size:1.16em;line-height:2;line-break:strict}
+#ticket .tk-heading span[lang=ja] {font-size:1em;line-height:1.8}
+#ticket .tk-lines span[lang=en] {display:block}
+#ticket [data-language=both] .tk-lines span[lang=ja]+span {font-size:14px;color:var(--muted)}
+#ticket [data-language=ja] .tk-lines span[lang=en]:not(:only-child),
+#ticket [data-language=en] .tk-lines span[lang=ja]:not(:only-child),
+#ticket [data-language=en] .tk-furigana,
+#ticket [data-readings=false] rt {display:none}
+#ticket rt,#drafts rt {font-size:.57em;letter-spacing:0;line-height:1}
+@media (forced-colors:active) {
+  #ticket .tk-button[aria-pressed=true] {outline:2px solid Highlight}
+  #ticket progress {appearance:auto}
+}
+
+#ticket ruby,#drafts ruby{ruby-position:over;-webkit-ruby-position:before}

@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -37,6 +38,7 @@ import agent
 import asana_status
 import board
 import calendar_sync
+from desk_watch import DeskWatch
 import io_util
 import keep
 import mcp_server
@@ -53,6 +55,8 @@ import serve_asks
 import settings
 import setup_page
 import targets
+import workspace_app
+import release_updates
 import tick
 
 # Re-export symbols from the split modules so existing imports and tests keep working.
@@ -187,6 +191,7 @@ KEY = secrets.token_urlsafe(16)
 # Which server drew the page, without giving away the key.
 BOOT = hashlib.blake2s(KEY.encode(), digest_size=4).hexdigest()
 DESK_PORT = settings.port()
+DESKTOP_MODE = hasattr(sys, "_dandori_home")
 
 BOARD = settings.STATE_DIR / "board.json"
 ASKS = settings.STATE_DIR / "asks.json"
@@ -253,10 +258,10 @@ _RENDER_MODS = (
 )
 
 
-def _file_sig(path: Path) -> tuple[int, int] | None:
+def _file_sig(path: Path) -> tuple[int, int, int] | None:
     try:
         st = path.stat()
-        return (st.st_mtime_ns, st.st_size)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         return None
 
@@ -265,6 +270,19 @@ def invalidate_render_cache() -> None:
     """Drop the in-memory HTML + gzip cache so the next load re-renders."""
     _html_cache["key"] = None
     _html_cache["auth"] = None
+    _html_cache.pop("live", None)
+    _html_cache.pop("live_key", None)
+    _html_cache.pop("cards", None)
+
+
+def _engine_sources() -> tuple:
+    # Renderers import long-lived modules. Cross-version hot reload can break
+    # every page until restart, even if the new files pass tests together.
+    return tuple((p.name, _file_sig(p)) for p in sorted(settings.CORE.glob("*.py"))
+                 if not p.name.startswith("render"))
+
+
+_ENGINE_AT_BOOT = _engine_sources()
 
 
 def _reload_renderers_if_changed() -> tuple[tuple[str, int, int], ...]:
@@ -284,6 +302,8 @@ def _reload_renderers_if_changed() -> tuple[tuple[str, int, int], ...]:
         return sig
     if sig == _renderer_sig:
         return sig
+    if _engine_sources() != _ENGINE_AT_BOOT:
+        return _renderer_sig
     for mname in _RENDER_MODS:
         mod = sys.modules.get(mname)
         if mod is not None:
@@ -295,7 +315,7 @@ def _reload_renderers_if_changed() -> tuple[tuple[str, int, int], ...]:
 
 def _render_cache_key(renderer_sig: tuple) -> tuple:
     return (
-        render.stamp(),
+        render.revisions()[0],
         _file_sig(render.PREFS),
         _file_sig(settings.CONFIG),
         _file_sig(scout.SEEN),
@@ -305,6 +325,34 @@ def _render_cache_key(renderer_sig: tuple) -> tuple:
         str(ASKS),
         str(settings.OUTPUT_DIR),
     )
+
+
+def _live_key(key: tuple) -> tuple:
+    # Scout check timestamps drive the header in the exported HTML, but are
+    # already delivered by /api/status and never change live card contents.
+    return key[:3] + key[4:]
+
+
+def _draw_snapshot(key: tuple, *, fragments_only: bool, force: bool = False) -> tuple[dict, str]:
+    """Build the same parts for the initial page and any number of live tabs.
+
+    Caller holds render_lock. Only reuse cards within a single workspace, day,
+    rendering code version and settings generation. A later full-page request
+    still writes the offline exports, even if the live snapshot is newer.
+    """
+    live_key = _live_key(key)
+    prior = _html_cache.get("live_key")
+    reuse = not force and prior and prior[1:] == live_key[1:]
+    cards = render.CardCache(_html_cache.get("cards") if reuse else None)
+    previous = _html_cache["live"]["parts"] if reuse else None
+    data = board.load(BOARD, track_base=False)
+    render_desk.load_asks(ASKS)
+    glossed = render.apply_glossary(data, cache=cards)
+    live: dict = {"stamp": key[0]}
+    html = render_desk.render(glossed, live=live, fragments_only=fragments_only,
+                              cache=cards, previous=previous)
+    _html_cache.update(live_key=live_key, live=live, cards=cards, weeks={})
+    return glossed, html
 
 
 def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
@@ -333,13 +381,8 @@ def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
             _html_cache["gzip"] = packed if packed and len(packed) < len(served) else b""
         return _html_cache["raw"], _html_cache["served"], _html_cache["gzip"]
 
-    data = board.load(BOARD, track_base=False)
     io_util.ensure_private_dir(settings.OUTPUT_DIR)
-    render_desk.load_asks(ASKS)
-    glossed = render.apply_glossary(data)
-    live: dict = {}
-    html_text = render_desk.render(glossed, live=live)
-    live["stamp"] = cache_key[0]
+    glossed, html_text = _draw_snapshot(cache_key, fragments_only=False, force=force)
     # The template may have sampled a newer stamp while rendering an older board.
     html_text = re.sub(r'data-stamp="[a-f0-9]+"', f'data-stamp="{cache_key[0]}"', html_text, count=1)
     io_util.atomic_write_text(html_path, html_text, mode=0o600)
@@ -364,7 +407,6 @@ def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
         key=cache_key,
         auth=auth,
         raw=html_text,
-        live=live,
         served=served,
         gzip=served_gzip,
     )
@@ -373,22 +415,24 @@ def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
 
 def rebuild(force: bool = False) -> str:
     """Render the desk in-process (or serve from memory cache) and return raw HTML."""
-    with render_lock:
+    with render_lock, settings.render_session():
         raw, _, _ = _rebuild_unlocked(force=force)
         return raw
 
 
 def rebuild_response(force: bool = False) -> tuple[bytes, bytes]:
     """Return `(served_html_bytes, precompressed_gzip_bytes)` under `render_lock`."""
-    with render_lock:
+    with render_lock, settings.render_session():
         _, served, served_gzip = _rebuild_unlocked(force=force)
         return served, served_gzip
 
 
 def board_changes(known: dict) -> dict:
     """Compare against the browser's actual DOM, even after a missed response."""
-    with render_lock:
-        _rebuild_unlocked()
+    with render_lock, settings.render_session():
+        key = _render_cache_key(_reload_renderers_if_changed())
+        if _html_cache.get("live_key") != _live_key(key):
+            _draw_snapshot(key, fragments_only=True)
         live = _html_cache["live"]
         parts = live["parts"]
         # Compare the week actually on screen. An attachment added next week
@@ -396,13 +440,19 @@ def board_changes(known: dict) -> dict:
         # shared snapshot used by other tabs.
         offset = known.get("_weekOffset")
         if type(offset) is int and offset and -52 <= offset <= 52:
-            week = render_desk.week_html(board.load(BOARD, track_base=False), offset)
-            rev = hashlib.blake2s(week.encode(), digest_size=10).hexdigest()
-            parts = {**parts, "week": (rev, week)}
+            weeks = _html_cache["weeks"]
+            if offset not in weeks:
+                week = render_desk.week_html(board.load(BOARD, track_base=False), offset)
+                rev = hashlib.blake2s(week.encode(), digest_size=10).hexdigest()
+                if len(weeks) >= 4:
+                    weeks.pop(next(iter(weeks)))
+                weeks[offset] = (rev, week)
+            parts = {**parts, "week": weeks[offset]}
         else:
             offset = 0
         stamp, board_stamp = render.stamps()
-        if stamp != live["stamp"]:
+        if (stamp != live["stamp"] or key[2] != _file_sig(settings.CONFIG)
+                or key[1] != _file_sig(render.PREFS)):
             # A concurrent writer won. Never acknowledge its version with older HTML.
             return {"retry": True}
         return {**live, "board": board_stamp, "order": list(parts), "weekOffset": offset,
@@ -492,13 +542,51 @@ def _move_reply(data: dict, ticket: dict, offset: int, previous: str) -> dict:
     return reply
 
 
+def _move_number(value: str) -> bool:
+    return len(value) <= 18 and value.isascii() and value.isdecimal()
+
+
+def _page_job(number, compact):
+    """Give Today one job and a guarded writer. Full desk needs the entire board."""
+    if not compact or not getattr(sys, "_dandori_store", None):
+        return board.load(BOARD), None
+    owner = workspace_app.store()
+    if owner.path.with_name("board.json") != BOARD:
+        raise workspace_app.Conflict("Reopen the current workspace.")
+    signature, data = owner.job_target(number)
+    ticket, item = board.by_id(data, number)
+    history = len(item.get("history") or [])
+
+    def proposed():
+        asana = ticket.get("asana") or {}
+        return {k: asana[k] for k in ("status_should", "status_why") if k in asana}
+
+    original = proposed()
+
+    def save(reason):
+        # The closure only accepts state from this verified job. No draft
+        # contents, other ticket records or filenames cross back to the worker.
+        board.prune_ticked(data)
+        fields = {k: item[k] for k in TICK_FIELDS if k in item and k not in ("draft", "drafts")}
+        receipts = [{k: d[k] for k in ("sent", "sent_at", "pending_reply") if k in d}
+                    for d in board.drafts(item)]
+        with board.locked():
+            if owner._board_signature() != signature:
+                raise workspace_app.Conflict("Board changed. Review the latest ticket.")
+            status = proposed()
+            owner.commit_job(signature, number, reason=reason, fields=fields, receipts=receipts,
+                             append=(item.get("history") or [])[history:],
+                             status=status if status != original else None)
+    return data, save
+
+
 def tick_from_page(body: dict) -> tuple[int, dict]:
     """Move one job from the page in-process under `render_lock`, matching `./core/tick.py`."""
     n = str(body.get("n", "")).strip()
     verb = str(body.get("verb", "done"))
     who = str(body.get("who", "")).strip()[:80]
     note = str(body.get("note", "")).strip()[:300]
-    if not n.isdigit():
+    if not _move_number(n):
         return 400, {"error": "say which job and what happened to it"}
     if verb not in TICKS:
         return 400, {
@@ -508,24 +596,41 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
     if verb == "waiting" and not who:
         return 400, {"error": "say who it is with"}
     k = str(body.get("draft", "")).strip()
-    if verb == "posted" and not k.isdigit():
+    if verb == "posted" and not _move_number(k):
         return 400, {"error": "say which draft went"}
     step_str = str(body.get("step", "")).strip()
-    if verb == "step" and not step_str.isdigit():
+    if verb == "step" and not _move_number(step_str):
         return 400, {"error": "say which step"}
     try:
         offset = max(-52, min(52, int(body.get("week", 0))))
     except (ValueError, TypeError):
         return 400, {"error": "which week?"}
-    if verb == "undo" and body.get("before"):
-        return undo_tick(n, body["before"], offset)
+    if verb == "undo" and body.get("before") is not None:
+        return undo_tick(n, body["before"], offset, compact=body.get("compact") is True)
 
-    with render_lock:
+    with render_lock, settings.render_session():
         previous = render.stamp()
-        current = board.load(BOARD)
+        compact = body.get("compact") is True
+        if compact:
+            expected = body.get("deliveryRevision")
+            if not expected or expected != workspace_app.delivery_revision():
+                return 409, {"error": "The board changed. Review the latest ticket first."}
+        try:
+            current, save = _page_job(n, compact)
+        except ValueError as exc:
+            return 409, {"error": str(exc)[:300]}
+        if compact and expected != workspace_app.delivery_revision():
+            return 409, {"error": "The board changed. Review the updated ticket."}
         ticket, item = board.by_id(current, n)
         if item is None:
             return 404, {"error": f"there is no job {n}"}
+        if verb == "step":
+            steps = [v for v in item.get("steps") or [] if isinstance(v, str)]
+            position = int(step_str)
+            if (not 1 <= position <= len(steps) or
+                    ("stepRevision" in body and body["stepRevision"] != render.step_revision(steps[position-1]))):
+                return 409, {"error": "The checklist changed. Review the updated step."}
+        prior_status = posted_status = None
         before = {fld: copy.deepcopy(item.get(fld)) for fld in TICK_FIELDS if fld in item}
         if verb == "posted":
             drafts = board.drafts(item)
@@ -545,12 +650,13 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
             undo=(verb == "undo") or (verb == "step" and bool(body.get("off"))),
             draft=int(k) if verb == "posted" else None,
             step_num=int(step_str) if verb == "step" else None,
-            data=current,
+            data=current, save_job=save,
+            native=workspace_app.store() if getattr(sys, "_dandori_store", None) else None,
             rebuild_fn=lambda: None,
             remind=True,
         )
         if not ok:
-            return 500, {"error": err[-300:] or "tick failed"}
+            return (409 if save else 500), {"error": err[-300:] or "tick failed"}
 
         ticket, after_item = board.by_id(after_data, n)
         said = {
@@ -562,8 +668,8 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
             "undo": f"{n} is back with you",
             "step": f"Step {step_str} on {n} {'back to do' if body.get('off') else 'done'}",
         }.get(verb) or posted_said(n, item=after_item)
-        reply: dict = {"said": said, "before": before}
-        if verb == "step" and before.get("state", "todo") == after_item.get("state", "todo"):
+        reply: dict = {"said": said}
+        if compact or (verb == "step" and before.get("state", "todo") == after_item.get("state", "todo")):
             _queue_rebuild()
             reply.update(previous=previous, **drawn())
         else:
@@ -580,18 +686,19 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
             reply["status"] = render.item_state(after_item)
             asana = ticket.get("asana") or {}
             posted_status = (asana.get("status_should"), asana.get("status_why"))
-            # Keep the actual undo snapshot on the server. A delayed undo must
-            # never discard another draft or change a newer status request.
-            token = secrets.token_hex(12)
-            _post_undo[n] = (token, before, prior_status, posted_status,
-                             {f: after_item.get(f) for f in TICK_FIELDS})
-            reply["before"] = {"post": token}
             if (settings.auto_asana_status() and posted_status != prior_status
                     and asana_status.desired_owned_status(ticket)):
                 # Let the six-second Undo expire before syncing this ticket.
                 sync = threading.Timer(7, sync_owned_asana_bg, args=(str(ticket["id"]), posted_status))
                 sync.daemon = True
                 sync.start()
+        # All moves use single-use server snapshots. Never echo a draft body
+        # into the undo payload or let a stale tab overwrite a newer job.
+        token = secrets.token_hex(16)
+        _post_undo[n] = (token, before, prior_status, posted_status, _job_revision(after_item))
+        if len(_post_undo) > 128:
+            _post_undo.pop(next(iter(_post_undo)))
+        reply["before"] = {"move": token}
     return 200, reply
 
 
@@ -644,23 +751,30 @@ def posted_said(n: str, item: dict | None = None) -> str:
     return f"Posted. {left} more to send on {n}"
 
 
-def undo_tick(n: str, before: dict, offset: int = 0) -> tuple[int, dict]:
+def _job_revision(item: dict) -> bytes:
+    return hashlib.sha256(json.dumps(item, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":")).encode()).digest()
+
+
+def undo_tick(n: str, before: dict, offset: int = 0, *, compact=False) -> tuple[int, dict]:
     """Put a job back the way it was a moment ago in-process under `render_lock`."""
     if not isinstance(before, dict):
         return 400, {"error": "nothing to put back"}
-    with render_lock:
+    with render_lock, settings.render_session():
         previous = render.stamp()
-        b = board.load(BOARD)
+        try:
+            b, save = _page_job(n, compact)
+        except ValueError as exc:
+            return 409, {"error": str(exc)[:300]}
         ticket, item = board.by_id(b, n)
         if item is None:
             return 404, {"error": f"there is no job {n}"}
-        if "post" in before:
-            saved = _post_undo.get(n)
-            if not saved or before["post"] != saved[0] or any(
-                item.get(f) != value for f, value in saved[4].items()
-            ):
-                return 409, {"error": "the job changed since posting. Reload to check it."}
-            _, before, prior_status, posted_status, _ = saved
+        saved = _post_undo.get(n)
+        if (not saved or before != {"move": saved[0]}
+                or _job_revision(item) != saved[4]):
+            return 409, {"error": "This job has changed. Review the latest version before editing."}
+        _, before, prior_status, posted_status, _ = saved
+        if posted_status is not None:
             asana = ticket.get("asana") or {}
             keys = ("status_should", "status_why")
             if posted_status == tuple(asana.get(k) for k in keys):
@@ -670,7 +784,7 @@ def undo_tick(n: str, before: dict, offset: int = 0) -> tuple[int, dict]:
                     else:
                         asana[key] = value
         for fld in TICK_FIELDS:
-            if fld in before and before[fld] is not None:
+            if fld in before:
                 item[fld] = copy.deepcopy(before[fld])
             else:
                 item.pop(fld, None)
@@ -683,14 +797,22 @@ def undo_tick(n: str, before: dict, offset: int = 0) -> tuple[int, dict]:
                 "note": "undone from the page",
             }
         )
-        keep.keep("undo")
         try:
-            board.save(b, BOARD)
+            if save:
+                save("undo")
+            else:
+                keep.keep("undo")
+                board.save(b, BOARD)
         except ValueError as exc:
             return 409, {"error": str(exc)[:300]}
         _post_undo.pop(n, None)
-        people.load(b)
-        reply = {"said": f"{n} put back", **_move_reply(b, ticket, offset, previous)}
+        if not save:
+            people.load(b)
+        reply = {"said": f"{n} put back"}
+        if compact:
+            _queue_rebuild()
+        else:
+            reply.update(_move_reply(b, ticket, offset, previous))
     notify.sync_reminders_bg()
     return 200, reply
 
@@ -796,8 +918,8 @@ def calendar_loop() -> None:
     time.sleep(20)
     while True:
         try:
-            if (settings.auto_sweep_mins() > 0 and calendar_sync.due() and "google" not in serve_agent.unavailable()
-                    and _credential_ready_quiet(agent.pick(), allow_fetch=False)):
+            if (not release_updates.draining() and workspace_app.legacy() and settings.auto_sweep_mins() > 0 and calendar_sync.due() and serve_agent.calendar_available()
+                    and (scout.direct_calendar() or _credential_ready_quiet(agent.pick(), allow_fetch=False))):
                 read_calendar()
         except Exception:  # noqa: BLE001
             pass
@@ -809,6 +931,9 @@ def scout_loop() -> None:
     wake = serve_agent.sync_wake
     while True:
         wake.wait(30)
+        if release_updates.draining() or not workspace_app.legacy():
+            wake.clear()
+            continue
         try:
             if wake.is_set():
                 if settings.auto_sweep_mins() <= 0:
@@ -822,7 +947,7 @@ def scout_loop() -> None:
                     time.sleep(3)
                     continue
                 wake.clear()
-                if "google" not in serve_agent.unavailable():
+                if serve_agent.calendar_available():
                     read_calendar(force=True)
                 run_scout(force=True)
             elif scout.due(allow_full=serve_agent.can_reconcile()):
@@ -836,7 +961,8 @@ def watch_grants() -> None:
     """Share the passive probe with Settings, even after a failed or finished job."""
     time.sleep(5)
     while True:
-        serve_agent.request_check()
+        if workspace_app.legacy():
+            serve_agent.request_check()
         time.sleep(GRANTS_EVERY_SECS)
 
 
@@ -1035,6 +1161,35 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith(("/api/", "/doc/")) and not self.origin_ok():
             self.json_out(403, {"error": "cross-site request blocked"})
             return
+        artwork = re.fullmatch(r"/workspace-art/(kraken|ukiyoe|sakura|christmas)\.css", path)
+        if artwork or path in ("/workspace", "/workspace.css", "/workspace.js", "/workspace-themes.css", "/ticket.js", "/ticket.css"):
+            if not self.local() or not self.origin_ok():
+                self.json_out(403, {"error": "Open the local app directly."})
+                return
+            suffix = path.partition(".")[2] or "html"
+            types = {"html": "text/html", "css": "text/css", "js": "text/javascript"}
+            if artwork:
+                # Reuse only the original local image definitions. No font downloads
+                # or delivery-specific page styles in Today.
+                raw = (settings.STATIC / (artwork[1]+".css")).read_bytes()
+                blob = b":root{" + raw.split(b":root{", 1)[1].split(b"}", 1)[0] + b"}"
+            else:
+                name = "workspace.html" if path == "/workspace" else path[1:]
+                blob = (settings.STATIC / name).read_bytes()
+            if suffix == "html":
+                blob = blob.replace(b"__DESK_KEY__", KEY.encode())
+                try:
+                    identity = workspace_app.store().identity
+                    if not re.fullmatch("[0-9a-f]{48}", identity):
+                        raise ValueError("Invalid workspace identity")
+                except (OSError, ValueError, TypeError, sqlite3.Error):
+                    self.json_out(503, {"error": "Workspace unavailable. Check local storage."})
+                    return
+                blob = blob.replace(b"__WORKSPACE_ID__", identity.encode())
+            csp = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; "
+                   "frame-ancestors 'none'; form-action 'none'; object-src 'none'")
+            self.send(200, blob, types[suffix] + "; charset=utf-8", {"Content-Security-Policy": csp})
+            return
         if path == "/health":
             self.json_out(
                 200,
@@ -1084,11 +1239,11 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"/api/week board.load failed: {exc}", file=sys.stderr, flush=True)
                 self.json_out(500, {"error": "could not load board"})
                 return
-            self.send(
-                200,
-                render_desk.week_html(data, offset).encode("utf-8"),
-                "text/html; charset=utf-8",
-            )
+            # The selected week and the desk resolve names through the same
+            # directory. Do not swap it in the middle of drawing a ticket.
+            with render_lock, settings.render_session():
+                week = render_desk.week_html(data, offset)
+            self.send(200, week.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/api/thread":
             query = self.path.split("?", 1)[1] if "?" in self.path else ""
@@ -1103,6 +1258,10 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/status":
+            # Sample before reading status so a concurrent write cannot be
+            # acknowledged with a cursor newer than the data on screen.
+            observer = getattr(self.server, "desk_watch", None)
+            cursor = observer.generation if observer and observer.thread.is_alive() else None
             with job_lock:
                 state = dict(job)
             runs = live_view()
@@ -1142,14 +1301,29 @@ class Handler(BaseHTTPRequestHandler):
             state["auto_mins"] = settings.auto_sweep_mins()
             now = settings.now()
             state["in_hours"] = now.weekday() < 5 and 8 <= now.hour < 20
-            state["watching_notes"] = calendar_sync.watching_notes(now)
+            plan = calendar_sync.check_receipt(now, state["calendar"], state["auto_mins"] > 0)
+            state["watching_notes"] = bool(plan["waiting"])
+            state["cal_next"] = plan["next"]
+            state["notes_pending"] = serve_agent.pending_documents(BOARD, now)
+            note_status = serve_agent.note_status(state["notes_pending"])
+            if note_status:
+                state.update(sync_label=note_status, sync_tone="warn")
             state["change"] = notify.last_change()
             state["live_parts"] = True
+            if cursor is not None and self.keyed():
+                state["desk_cursor"] = cursor
+            state["desktop"] = DESKTOP_MODE
             state["ai_targets"] = list(AI_TARGETS)
+            if (self.keyed() and self.headers.get("X-Desk-Key")
+                    and parse_qs(urlparse(self.path).query).get("install") == ["1"]):
+                state["can_restart"] = release_updates.can_stop()
             state["service_api"] = 4  # Compared by the hot-reloaded Settings UI.
-            state["calendar_late"] = bool(state["auto_mins"] and calendar_sync.due(now))
+            state["calendar_late"] = plan["behind"]
             if state["calendar_late"] or state["calendar"]["state"] == "failed":
                 state.update(sync_label="Calendar behind", sync_tone="warn")
+            interruption = serve_agent.sync_interruption(state, state["scout"])
+            if interruption:
+                state.update(sync_label=interruption, sync_tone="warn")
             checked_raw = max(board_checked_at(), str(seen.get("verified_clean_at") or ""))
             checked_dt = scout._parse_iso(checked_raw)
             state["checked_epoch"] = int(checked_dt.timestamp()) if checked_dt else 0
@@ -1198,7 +1372,7 @@ class Handler(BaseHTTPRequestHandler):
                 full_lbl = (
                     full_dt.strftime("today %H:%M")
                     if full_dt.date() == now_dt.date()
-                    else full_dt.strftime("%-d %b %H:%M")
+                    else settings.format_day(full_dt, "%-d %b %H:%M")
                 )
             with db_lock:
                 cur_db_state = db_state.get("state")
@@ -1307,7 +1481,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json_out(200, setup_page.get_profile())
             return
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/desk"):
+            if path != "/desk" and workspace_app.home():
+                self.send_response(302)
+                self.send_header("Location", "/workspace")
+                self.send_header("Content-Length", "0")
+                self._send_security_headers()
+                self.end_headers()
+                return
             if not BOARD.exists() or not setup_page.setup.CONFIG.exists():
                 self.send_response(302)
                 self.send_header("Location", "/setup")
@@ -1341,6 +1522,73 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if not self.keyed():
             self.json_out(403, {"error": "bad key"})
+            return
+        if path in ("/api/workspace/watch", "/api/desk/watch"):
+            # Passive waiters must never prevent an update or a clean quit.
+            if not self.local() or not self.headers.get("X-Desk-Key"):
+                self.json_out(403, {"error": "Local session required."})
+                return
+            body, code, error = self._read_json_body(require_dict=True)
+            if code:
+                self.json_out(code, error)
+            elif path == "/api/desk/watch":
+                observer = getattr(self.server, "desk_watch", None)
+                if not observer or not observer.thread.is_alive():
+                    self.json_out(503, {"error": "Use periodic checks."})
+                else:
+                    self.json_out(*observer.wait(body.get("after")))
+            else:
+                self.json_out(*workspace_app.watch(body))
+            return
+        if path == "/api/updates":
+            if not self.local() or not self.headers.get("X-Desk-Key"):
+                self.json_out(403, {"error": "Local session required."})
+                return
+            body, code, error = self._read_json_body(require_dict=True)
+            if code:
+                self.json_out(code, error)
+                return
+            try:
+                self.json_out(200, release_updates.command(body))
+            except ValueError as exc:
+                self.json_out(409, {"error": str(exc)})
+            return
+        if path != "/api/desktop/quit":
+            with release_updates.operation() as allowed:
+                if not allowed:
+                    self.json_out(503, {"error": "Restarting DANDORI. Reopen the new version."})
+                    return
+                self._action(path)
+        else:
+            self._action(path)
+
+    def _action(self, path):
+        if path == "/api/workspace":
+            if not self.local() or not self.headers.get("X-Desk-Key"):
+                self.json_out(403, {"error": "Local session required."})
+                return
+            body, code, error = self._read_json_body(require_dict=True)
+            if code:
+                self.json_out(code, error)
+            else:
+                self.json_out(*workspace_app.dispatch(body, DESKTOP_MODE))
+            return
+        if path == "/api/desktop/quit" and DESKTOP_MODE:
+            if not self.local() or not self.headers.get("X-Desk-Key"):
+                self.json_out(403, {"error": "Local session required."})
+                return
+            _, code, error = self._read_json_body(require_dict=True)
+            if code:
+                self.json_out(code, error)
+                return
+            if not release_updates.begin_shutdown():
+                self.json_out(409, {"error": "Save open edits, finish or cancel sign-in, and wait for active work."})
+                return
+            try:
+                self.json_out(202, {"state": "stopping"})
+            finally:
+                self.close_connection = True
+                self.server.shutdown()
             return
         if path in ("/api/refresh", "/api/prep", "/api/login", "/api/check", "/api/db-login",
                     "/api/calendar", "/api/scout"):
@@ -1434,7 +1682,12 @@ class Handler(BaseHTTPRequestHandler):
             if err_code:
                 self.json_out(err_code, err_payload)
                 return
-            code, reply = tick_from_page(body)
+            try:
+                code, reply = tick_from_page(body)
+            except OSError:
+                # A crash after atomic rename can lose just the receipt. A
+                # client must re-read the board before considering a retry.
+                code, reply = 503, {"error": "Could not confirm the change. Check the updated job before trying again."}
             self.json_out(code, reply)
             return
         if path == "/api/act":
@@ -1607,12 +1860,15 @@ class Handler(BaseHTTPRequestHandler):
         self.json_out(404, {"error": "not here"})
 
 
-def local_server(port: int) -> ThreadingHTTPServer:
-    """A page server reachable only from this Mac."""
+def local_server(port: int, *, native=False):
+    """A page server reachable only on this device."""
+    if native and getattr(sys, "_dandori_store", None):
+        from native_http import NativeHTTPServer
+        return NativeHTTPServer(port, Handler, KEY, workspace_app.store().identity)
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
-def main() -> int:
+def main(*, desktop_ready=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DESK_PORT)
     parser.add_argument(
@@ -1621,20 +1877,24 @@ def main() -> int:
         help=f"do not write state/serve.json, so `{settings.command()} open` keeps "
         "pointing at the real desk. Implied on any port but the default.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args([] if desktop_ready else None)
+    managed_native = False
+    if not desktop_ready and not args.no_claim and args.port == DESK_PORT:
+        import native_runtime
+        managed_native = native_runtime.activate()
 
     io_util.ensure_private_dir(settings.STATE_DIR)
     io_util.ensure_private_dir(settings.TMP_DIR)
     io_util.ensure_private_dir(settings.LOGS_DIR)
-    for _ in range(ASK_WORKERS):
-        threading.Thread(target=ask_worker, daemon=True).start()
-    if args.port == DESK_PORT or settings.env("CALENDAR_LOOP"):
-        threading.Thread(target=calendar_loop, daemon=True).start()
-        threading.Thread(target=watch_grants, daemon=True).start()
-        threading.Thread(target=scout_loop, daemon=True).start()
-
     try:
-        server = local_server(args.port)
+        # The desktop can coexist with a source checkout using the default port.
+        try:
+            server = local_server(args.port, native=bool(desktop_ready) or managed_native)
+        except OSError:
+            if not desktop_ready:
+                raise
+            server = local_server(0, native=True)
+            os.environ["DANDORI_PORT"] = str(server.server_port)
     except OSError as exc:
         print(f"port {args.port} is taken, so this one stopped: {exc}", file=sys.stderr)
         print(
@@ -1643,18 +1903,36 @@ def main() -> int:
         )
         return 1
 
+    workspace_app.init()
+    for _ in range(ASK_WORKERS):
+        threading.Thread(target=ask_worker, daemon=True).start()
+    if args.port == DESK_PORT or settings.env("CALENDAR_LOOP"):
+        threading.Thread(target=workspace_app.run, daemon=True).start()
+        threading.Thread(target=calendar_loop, daemon=True).start()
+        threading.Thread(target=watch_grants, daemon=True).start()
+        threading.Thread(target=scout_loop, daemon=True).start()
+
     if args.port == DESK_PORT and not args.no_claim:
         io_util.atomic_write_text(
             settings.STATE_DIR / "serve.json",
-            json.dumps({"port": args.port, "key": KEY, "started": time.time()}) + "\n",
+            json.dumps({"port": server.server_port, "key": KEY, "started": time.time()}) + "\n",
             mode=0o600,
         )
-    print(f"http://127.0.0.1:{args.port}/", flush=True)
+    if not desktop_ready:
+        print(f"http://127.0.0.1:{server.server_port}/", flush=True)
 
     try:
-        server.serve_forever()
+        with DeskWatch(settings.STATE_DIR, workspace_app.delivery_changed) as observer:
+            server.desk_watch = observer
+            if desktop_ready:
+                desktop_ready(server.server_port)
+                release_updates.run_host(server)
+            else:
+                server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
     return 0
 
 

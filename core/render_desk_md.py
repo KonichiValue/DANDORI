@@ -28,11 +28,13 @@ import render_path
 import render_prioritize
 import render_standup
 import settings
+from render import format_day
 
 from render import item_state as state_of
 from render import proposed
 from render import (
     apply_glossary,
+    step_label,
     blocked_on,
     draft_plain,
     due_words,
@@ -456,6 +458,7 @@ def render_ticket(
                 # Ticked on the page: struck through, so a chat reading this
                 # file knows which step the owner is on without asking.
                 when = B.step_done(a, b)
+                b = step_label(a, n, b)
                 actions.append(f"{n}. ~~{b}~~ (done {when[:10]})" if when else f"{n}. {b}")
             actions.append("")
         actions.append(
@@ -694,7 +697,7 @@ def render_meetings(data: dict) -> list[str]:
     mins = calendar_sync.minutes(data)
     for day in (today, ahead):
         rows = [e for e in events if e.get("date") == day.isoformat()]
-        out.append(f"**{'Today' if day == today else day.strftime('%a %-d %b')}**"
+        out.append(f"**{'Today' if day == today else format_day(day, '%a %-d %b')}**"
                    + ("" if rows else ": nothing"))
         for e in rows:
             span = e["at"] + (f"-{e['until']}" if e.get("until") else "")
@@ -727,7 +730,7 @@ def render_meetings(data: dict) -> list[str]:
 
 def render(data: dict, asks: dict[str, list[dict]] | None = None, *, people_loaded: bool = False) -> str:
     asks_snap = _snapshot_asks(asks)
-    pretty = settings.now().date().strftime("%A %-d %B %Y")
+    pretty = format_day(settings.now().date(), "%A %-d %B %Y")
     # Holders said the way the page says them, so the two files agree.
     if not people_loaded:
         people.load(data)

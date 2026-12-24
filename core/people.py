@@ -139,6 +139,15 @@ def org_of(text: str) -> str:
 
 
 def parse(part: str) -> tuple[str, str, str, str]:
+    names = settings.render_memo("parsed_names")
+    if names is None:
+        return _parse(part)
+    if part not in names:
+        names[part] = _parse(part)
+    return names[part]
+
+
+def _parse(part: str) -> tuple[str, str, str, str]:
     """One name as (full name, surname alias, organisation, Japanese name).
 
     Exactly one of the first two is set when the part names a person, neither

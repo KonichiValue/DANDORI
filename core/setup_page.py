@@ -26,7 +26,6 @@ import contextlib
 import io
 import json
 import os
-import pty
 import re
 import shlex
 import shutil
@@ -263,6 +262,11 @@ def _stream(action: str, cmd: list[str], said: str, done_said: str,
     note(f"$ {' '.join(cmd)}")
     env = agent.Claude()._base_env()
     if use_pty:
+        if os.name == "nt":
+            set_work("failed", action, "Complete CLI authorisation in your terminal, then check again.")
+            return
+        import pty
+
         master, slave = pty.openpty()
         try:
             proc = subprocess.Popen(
@@ -943,7 +947,10 @@ def save_answers(form: dict) -> tuple[int, dict]:
         bak = setup.CONFIG.with_suffix(".json.bak")
         shutil.copy(setup.CONFIG, bak)
         _chmod_private(bak)
-    setup.save(cfg)
+    try:
+        setup.save(cfg)
+    except (ValueError, FileExistsError) as exc:
+        return 409, {"errors": {"client.short": str(exc)}}
     with contextlib.redirect_stdout(io.StringIO()):
         setup.profile(cfg)
     tz_val = str(get(cfg, "timezone") or "").strip()

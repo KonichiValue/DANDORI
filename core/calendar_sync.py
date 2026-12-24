@@ -13,7 +13,8 @@ about the owner's week, not a job, and a sweep rewriting tickets has no business
 touching it. Nothing here ever writes to the calendar; the run that reads it is
 handed exactly one tool, the search.
 
-The read goes through a headless Claude run because the Google connection is an
+A reviewed calendar_search_events mapping can read the window directly.
+Otherwise the read goes through a headless Claude run because the Google connection is an
 MCP server behind the hub and there is no other way in. It is the cheapest run
 this repo makes: Haiku, one tool, no project instructions, about 8 cents. The
 tool's answer is too long for the model to read and is saved to a file, which is
@@ -26,15 +27,17 @@ sent them and the model is never asked to repeat 190KB of JSON.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import heapq
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -295,6 +298,61 @@ def results(stream: str) -> list[dict]:
     return _complete_window(_stream_pages(stream)) or []
 
 
+def _claude_window(kind, expected, timeout):
+    import agent
+
+    with tempfile.TemporaryDirectory(prefix="dandori-calendar-") as td:
+        folder = Path(td)
+        hook = shlex.join([sys.executable, str(Path(__file__).resolve()), "--hook", td])
+        cmd = [
+            kind.binary, "--print", "--model", model(),
+            "--tools", "ToolSearch", "--allowedTools", TOOL,
+            "--setting-sources", "user",
+            *agent.strict_mcp_flags(("google",)),
+            "--settings", json.dumps({
+                "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
+                "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
+                "hooks": {"PostToolUse": [{"matcher": TOOL,
+                    "hooks": [{"type": "command", "command": hook, "timeout": 20}]}]},
+            }),
+            "--output-format", "stream-json", "--verbose",
+        ]
+        # Everything but the one search is taken away, so the run cannot write
+        # to the calendar or reach anything else even if it wanted to.
+        db = settings.database_mcp()
+        for gone in ("mcp__dandori__*", "mcp__incident_io__*", "mcp__miro__*",
+                     "mcp__asana__*", "mcp__slack__*", "mcp__notion__*",
+                     *((f"mcp__{db}__*",) if db else ()), "mcp__glean*", "mcp__google__gmail_*",
+                     "mcp__google__drive_*", "mcp__google__sheets_*", "mcp__google__slides_*",
+                     "mcp__google__calendar_create*", "mcp__google__calendar_update*",
+                     "mcp__google__calendar_delete*", "mcp__google__calendar_respond*",
+                     "mcp__google__calendar_suggest*", "mcp__google__search*"):
+            cmd += ["--disallowedTools", gone]
+        prompt = (
+            f"Call {TOOL} once with {json.dumps(dict(expected, page_size=250))}. "
+            "Python stores each page. Repeat with the same arguments and page_token ONLY "
+            "for an explicit non-empty next_page_token. If the tool reports a saved file, "
+            "do not open it or repeat the search. Reply only DONE."
+        )
+        try:
+            ran = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                                 cwd="/tmp", env=kind.env(), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"error": f"the calendar read ran past {timeout}s"}
+        raw = None
+        if ran.returncode == 0:
+            pages = (json.loads(path.read_text(encoding="utf-8")) for path in sorted(folder.glob("*.json")))
+            raw = _complete_window(pages, expected)
+            if raw is None:
+                raw = _complete_window(_stream_pages(ran.stdout), expected)
+    if raw is None:
+        if agent.KEY_REFUSED_RE.search(f"{ran.stdout}\n{ran.stderr}"):
+            kind.forget_credential()
+            return {"error": "The calendar could not use the model credential. Check Connections."}
+        return {"error": "Calendar read incomplete. Keeping the last verified snapshot and retrying."}
+    return raw
+
+
 def fetch(timeout: int = 240) -> dict:
     """Read the calendar now and store it. Returns what was stored, or an error."""
     sys.path.insert(0, str(ROOT))
@@ -306,63 +364,28 @@ def fetch(timeout: int = 240) -> dict:
     except BlockingIOError:
         return {"error": "a calendar read is already running"}
     try:
-        kind = agent.pick("claude")
-        if kind is None or kind.name != "claude":
-            return {"error": "Claude Code is not available to read the calendar"}
+        import connector_scout as direct
+        try:
+            servers = direct.policy()
+        except direct.ConnectorError as ex:
+            return {"error": str(ex)}
         first, last = window()
         after = last + timedelta(days=1)
         expected = {"calendar_id": "primary",
                     "time_min": f"{first.isoformat()}T00:00:00{settings.offset(first)}",
                     "time_max": f"{after.isoformat()}T00:00:00{settings.offset(after)}"}
-        with tempfile.TemporaryDirectory(prefix="dandori-calendar-") as td:
-            folder = Path(td)
-            hook = shlex.join([sys.executable, str(Path(__file__).resolve()), "--hook", td])
-            cmd = [
-                kind.binary, "--print", "--model", model(),
-                "--tools", "ToolSearch", "--allowedTools", TOOL,
-                "--setting-sources", "user",
-                *agent.strict_mcp_flags(("google",)),
-                "--settings", json.dumps({
-                    "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
-                    "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
-                    "hooks": {"PostToolUse": [{"matcher": TOOL,
-                        "hooks": [{"type": "command", "command": hook, "timeout": 20}]}]},
-                }),
-                "--output-format", "stream-json", "--verbose",
-            ]
-            # Everything but the one search is taken away, so the run cannot write
-            # to the calendar or reach anything else even if it wanted to.
-            db = settings.database_mcp()
-            for gone in ("mcp__dandori__*", "mcp__incident_io__*", "mcp__miro__*",
-                         "mcp__asana__*", "mcp__slack__*", "mcp__notion__*",
-                         *((f"mcp__{db}__*",) if db else ()), "mcp__glean*", "mcp__google__gmail_*",
-                         "mcp__google__drive_*", "mcp__google__sheets_*", "mcp__google__slides_*",
-                         "mcp__google__calendar_create*", "mcp__google__calendar_update*",
-                         "mcp__google__calendar_delete*", "mcp__google__calendar_respond*",
-                         "mcp__google__calendar_suggest*", "mcp__google__search*"):
-                cmd += ["--disallowedTools", gone]
-            prompt = (
-                f"Call {TOOL} once with {json.dumps(dict(expected, page_size=250))}. "
-                "Python stores each page. Repeat with the same arguments and page_token ONLY "
-                "for an explicit non-empty next_page_token. If the tool reports a saved file, "
-                "do not open it or repeat the search. Reply only DONE."
-            )
+        if direct.calendar_enabled(servers):
             try:
-                ran = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                                     cwd="/tmp", env=kind.env(), timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return {"error": f"the calendar read ran past {timeout}s"}
-            raw = None
-            if ran.returncode == 0:
-                pages = (json.loads(path.read_text(encoding="utf-8")) for path in sorted(folder.glob("*.json")))
-                raw = _complete_window(pages, expected)
-                if raw is None:
-                    raw = _complete_window(_stream_pages(ran.stdout), expected)
-        if raw is None:
-            if agent.KEY_REFUSED_RE.search(f"{ran.stdout}\n{ran.stderr}"):
-                kind.forget_credential()
-                return {"error": "The calendar could not use the model credential. Check Connections."}
-            return {"error": "Calendar read incomplete. Keeping the last verified snapshot and retrying."}
+                raw = direct.calendar(servers, expected, timeout)
+            except direct.ConnectorError as ex:
+                return {"error": str(ex), "retry_after": ex.retry_after}
+        else:
+            kind = agent.pick("claude")
+            if kind is None or kind.name != "claude":
+                return {"error": "Claude Code is not available to read the calendar"}
+            raw = _claude_window(kind, expected, timeout)
+            if isinstance(raw, dict):
+                return raw
         me = settings.owner_email()
         work = work_rx()
         seen: dict[str, dict] = {}
@@ -439,47 +462,142 @@ def owner_off_days() -> set[str]:
     return {str(d)[:10] for d in load_raw().get("off_days") or [] if d}
 
 
-def due(now: datetime | None = None) -> bool:
-    """Check hourly, with a short burst while a work call's notes are expected."""
+_EPOCH = datetime(1970, 1, 1)
+_MICROSECOND = timedelta(microseconds=1)
+
+
+def _native_plan(now: datetime | None, calendar: dict | None = None, automatic: bool = True) -> dict | None:
+    """Pass only clocks and check state to the running native workspace.
+
+    The timezone database lives in the host. Converting both ends of the
+    calculation here lets Rust do local weekday arithmetic without assuming
+    the UTC offset on Monday is the same as the one on Friday.
+    """
+    if not getattr(sys, "_dandori_store", None):
+        return None
+    import workspace_app
+    worker = workspace_app.current_native_store()
+    if worker is None:
+        return None
     now = _norm_now(now)
-    if now.weekday() >= 5 or not (7 <= now.hour < 20):
-        return False
     then = io_util.parse_iso(seen_at(), default_tz=settings.tz())
-    if then is None or now - then >= timedelta(hours=1):
-        return True
-    for end in _awaiting_notes(now):
+
+    def civil(moment):
+        local = moment.astimezone(now.tzinfo).replace(tzinfo=None)
+        return (local - _EPOCH) // _MICROSECOND
+
+    request = dict(now=civil(now), checked=civil(then) if then else None,
+                   ends=[civil(end) for end in _awaiting_notes(now)])
+    if calendar is not None:
+        request["status"] = dict(state=calendar["state"], automatic=automatic,
+                                 retry_after=int(calendar.get("retry_after", 0)),
+                                 limited_until=int(calendar.get("limited_until", 0)))
+    result = worker.calendar_plan(**request)
+    local_next = _EPOCH + timedelta(microseconds=result.pop("next_local"))
+    next_at = int(local_next.replace(tzinfo=now.tzinfo).timestamp())
+    floor = result.pop("not_before", next_at)
+    result["next"] = max(next_at, floor) if floor is not None else None
+    result["checked"] = int(then.timestamp()) if then else None
+    return result
+
+
+def check_plan(now: datetime | None = None) -> dict:
+    """One timing decision for the scheduler and its visible receipt.
+
+    Only describe actual calendar reads. Finding a document and incorporating
+    its contents into a delivery brief are separate operations.
+    """
+    if (plan := _native_plan(now)) is not None:
+        del plan["stale"]
+        return plan
+    now = _norm_now(now)
+    then = io_util.parse_iso(seen_at(), default_tz=settings.tz())
+    pending = [end for end in _awaiting_notes(now) if now - end <= timedelta(hours=2)]
+    target = then + timedelta(hours=1) if then else now
+    for end in pending:
         age = now - end
-        if timedelta(minutes=2) <= age <= timedelta(hours=2):
+        first = end + timedelta(minutes=2)
+        if then is None or then < first:
+            target = min(target, first)
+        else:
             interval = 5 if age < timedelta(minutes=30) else 15
-            if then < end or now - then >= timedelta(minutes=interval):
-                return True
-    return False
+            target = min(target, then + timedelta(minutes=interval))
+    # Outside work hours checks resume at the next weekday opening.
+    late = then is None or now - target > timedelta(seconds=65)
+    target = max(now, target)
+    if target.hour >= 20:
+        target = (target + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+    if target.hour < 7:
+        target = target.replace(hour=7, minute=0, second=0, microsecond=0)
+    while target.weekday() >= 5:
+        target = (target + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+    return {"checked": int(then.timestamp()) if then else None, "waiting": len(pending),
+            "next": int(target.timestamp()), "due": target <= now, "late": late and target <= now}
+
+
+def check_receipt(now: datetime, calendar: dict, automatic: bool) -> dict:
+    if (plan := _native_plan(now, calendar, automatic)) is not None:
+        del plan["stale"]
+        return plan
+    plan = check_plan(now)
+    retry = max(calendar.get("retry_after", 0), calendar.get("limited_until", 0))
+    plan["next"] = max(plan["next"], int(retry)) if automatic else None
+    plan["failed"] = calendar["state"] == "failed"
+    # The calendar loop wakes once a minute. Becoming due is normal.
+    plan["behind"] = plan["failed"] or (automatic and plan["late"] and calendar["state"] != "running")
+    return plan
+
+
+def due(now: datetime | None = None) -> bool:
+    return check_plan(now)["due"]
 
 
 def watching_notes(now: datetime) -> bool:
+    if (plan := _native_plan(now)) is not None:
+        return bool(plan["waiting"])
     return any(now - end <= timedelta(hours=2) for end in _awaiting_notes(now))
+
+
+_notes_cache: tuple | None = None
 
 
 def _awaiting_notes(now: datetime) -> list[datetime]:
     """When each work meeting since yesterday ended, for those that have ended
     without Gemini's notes on them yet. A shared running doc is not Gemini's
     notes, so only those count."""
+    global _notes_cache
     now = _norm_now(now)
-    tz = settings.tz()
-    out = []
-    for day in ((now - timedelta(days=1)).date().isoformat(), now.date().isoformat()):
-        for call in _calls(events_on(day)):
+    tz, today = settings.tz(), now.date()
+    events = load_raw().get("events")
+    if not isinstance(events, list):
+        _notes_cache = None
+        return []
+    # CachedJson replaces the list on each calendar revision. Cache only
+    # grouping and parsing. An end can become relevant even on a quiet day.
+    cached = _notes_cache
+    if cached and cached[0] is events and cached[1:3] == (tz, today):
+        return [end for end in cached[3] if end <= now]
+    ends = []
+    days = {(today - timedelta(days=1)).isoformat(): [], today.isoformat(): []}
+    for event in events:
+        if isinstance(event, dict) and event.get("date") in days:
+            days[event["date"]].append(event)
+    for group in days.values():
+        for call in _calls(group):
             if any(GEMINI.search(n.get("title", "")) for e in call for n in e.get("notes") or []):
                 continue
             end = max((at for e in call if (at := io_util.parse_iso(e.get("end"), default_tz=tz))),
                       default=None)
-            if end is not None and end <= now:
-                out.append(end)
-    return out
+            if end is not None:
+                ends.append(end)
+    _notes_cache = (events, tz, today, tuple(ends))
+    return [end for end in ends if end <= now]
 
 
 def stale_for_sweep(now: datetime | None = None) -> bool:
     """One preflight read if a meeting ended since the last successful read."""
+    if (plan := _native_plan(now)) is not None:
+        return plan["stale"]
     now = _norm_now(now)
     last = seen_at()
     then = io_util.parse_iso(last, default_tz=settings.tz()) if last else None
@@ -580,7 +698,7 @@ def unread_notes(board: dict, days: int = 14) -> list[dict]:
         if not e.get("work") or not gem or e["date"] < floor:
             continue
         end = io_util.parse_iso(e.get("end"), default_tz=tz)
-        if end is None or end > now:
+        if end is None or end.timestamp() > now.timestamp():
             continue
         rec = next((k for rx, k in rooms if rx.search(e["title"])), "")
         if rec:
@@ -601,7 +719,7 @@ def unread_notes(board: dict, days: int = 14) -> list[dict]:
                for d, t in named):
             continue
         out.append(e)
-    return sorted(out, key=lambda e: e["start"], reverse=True)
+    return sorted(out, key=lambda e: _order(e.get("start"), tz), reverse=True)
 
 
 def standup_notes(board: dict, days: int = 7) -> dict | None:
@@ -632,26 +750,27 @@ def standup_notes(board: dict, days: int = 7) -> dict | None:
         if not e.get("work") or not any(r.search(e.get("title", "")) for r in rx):
             continue
         end = io_util.parse_iso(e.get("end"), default_tz=tz)
-        if end is not None and end <= now:
+        if end is not None and end.timestamp() <= now.timestamp():
             ended.append(e)
     if not ended:
         return None
-    last = max(ended, key=lambda e: e["start"])
+    last = max(ended, key=lambda e: _order(e.get("start"), tz))
     if done > last["date"]:
         return None
     shared = next(group for group in _calls(events) if last in group)
-    call = [e for e in shared if e["start"] >= last["start"]]
+    start = _order(last.get("start"), tz)
+    call = [e for e in shared if _order(e.get("start"), tz) >= start]
     docs, seen = [], set()
-    for e in sorted(call, key=lambda e: e["start"]):
+    for e in call:
         for n in e.get("notes") or []:
             if not GEMINI.search(n.get("title", "")):
                 continue
             if n["url"] not in seen:
                 seen.add(n["url"])
                 docs.append({**n, "on": e["title"], "at": e["at"]})
-    until = max((e["end"] for e in call), default=last["end"])
+    until = max((e["end"] for e in call), key=lambda v: _order(v, tz), default=last["end"])
     until_dt = io_util.parse_iso(until, default_tz=tz)
-    ready = True if until_dt is None else (until_dt <= now)
+    ready = until_dt is None or until_dt.timestamp() <= now.timestamp()
     # `meeting_note` already dated that day. It still counts as caught up when
     # the call has no Gemini doc (yet), or when the board has read that doc. It
     # does not when the post run took a Notion note while the shared call was
@@ -802,6 +921,18 @@ def doc_id(url: str) -> str:
     return m.group(1) if m else ""
 
 
+_MISSING_INSTANT = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _order(stamp, tz):
+    """An absolute sort key even when the same local hour occurs twice."""
+    try:
+        moment = io_util.parse_iso(stamp, default_tz=tz)
+        return moment.astimezone(timezone.utc) if moment is not None else _MISSING_INSTANT
+    except OverflowError:
+        return _MISSING_INSTANT
+
+
 def _calls(events: list[dict]) -> list[list[dict]]:
     """Work meetings grouped into the Meet calls they were held on.
 
@@ -812,19 +943,19 @@ def _calls(events: list[dict]) -> list[list[dict]]:
     calls = []
     active = {}
     tz = settings.tz()
-    for e in sorted(events, key=lambda row: row.get("start") or ""):
-        if not e.get("work"):
-            continue
+    # ISO strings and same-zone wall-clock comparisons both misorder the
+    # repeated hour at the end of daylight saving time.
+    schedule = [(_order(e.get("start"), tz), e) for e in events if e.get("work")]
+    for start, e in sorted(schedule, key=lambda row: row[0]):
         key = (e.get("date"), e.get("join"))
-        start = io_util.parse_iso(e.get("start"), default_tz=tz)
-        end = io_util.parse_iso(e.get("end"), default_tz=tz)
+        end = _order(e.get("end"), tz)
         previous, group = active.get(key, (None, None))
-        if not e.get("join") or not start or not previous or start > previous:
+        if not e.get("join") or start == _MISSING_INSTANT or not previous or start > previous:
             group = [e]
             calls.append(group)
         else:
             group.append(e)
-            end = max(previous, end or previous)
+            end = max(previous, end)
         active[key] = (end, group)
     return calls
 
@@ -847,7 +978,102 @@ def _inside(e: dict, at: str) -> bool:
     return bool(at) and e.get("at", "") <= at < (e.get("until") or "99:99")
 
 
-def minutes(board: dict, events: list[dict] | None = None) -> dict[str, dict]:
+def _note_key(value):
+    return hashlib.sha256(value.encode()).hexdigest() if value else ""
+
+
+def _gemini_docs(event):
+    return [n for n in event.get("notes") or [] if GEMINI.search(n.get("title", ""))]
+
+
+def _note_inputs(rooms, requested=None):
+    """Week considers visible doc IDs for the past year. The live receipt
+    counts distinct documents from two weeks, including non-Docs links."""
+    pending = requested is None
+    now, zone = settings.now(), settings.tz()
+    floor = (now.date() - timedelta(days=14 if pending else 366)).isoformat()
+
+    def identifier(note):
+        url = note["url"] if pending else note.get("url")
+        return _note_key(doc_id(url) or (url if pending else ""))
+
+    candidates, standup = [], None
+    for e in load_raw().get("events") or []:
+        if not e.get("work") or e.get("date", "") < floor:
+            continue
+        docs = _gemini_docs(e)
+        if not docs:
+            continue
+        ids = [identifier(n) for n in docs]
+        if not pending and not requested.intersection(ids):
+            continue
+        end = io_util.parse_iso(e.get("end"), default_tz=zone)
+        if end is None or end.timestamp() > now.timestamp():
+            continue
+        room = next((k for rx, k in rooms if rx.search(e["title"])), "")
+        candidates.append(dict(day=e["date"], room=room, docs=ids,
+                               title="" if room else e["title"].strip().lower(),
+                               links=[] if room else [_note_key(n.get("url")) for n in docs]))
+    # Empty board selects the latest relevant standup with no assumption
+    # that its notes were read. The verified native board decides that.
+    st = standup_notes({}, days=7 if pending else 366)
+    if st and (not pending or st["ready"]):
+        ids = [identifier(n) for n in st["docs"]]
+        if ids and (pending or requested.intersection(ids)):
+            standup = dict(day=st["date"], ready=st["ready"], docs=ids)
+    return candidates, standup
+
+
+def pending_native(store):
+    """Ask the owner's cached board for a count. No note bodies or URLs cross the pipe."""
+    signature = store._board_signature()
+    if not signature:
+        return None
+    candidates, standup = _note_inputs(records())
+    if not candidates and not standup:
+        return 0
+    return store.calendar_minutes(signature, calls=[], candidates=candidates,
+                                  standup=standup, pending=True)
+
+
+def _native_minutes(events, join):
+    """Resolve local room rules, contiguous calls and civil times at the host.
+
+    The worker needs normalized meeting names and opaque document comparison
+    keys, never event IDs, attendees, credentials, URLs, or note bodies.
+    """
+    rooms = records()
+    main = [rx for rx, field in rooms if field == "meeting_note"]
+    calls, originals, requested = [], [], set()
+    for group in _calls(events):
+        docs = [n for e in group for n in _gemini_docs(e)]
+        keys = {_note_key(doc_id(n.get("url"))) for n in docs}
+        requested.update(keys)
+        slots = {}
+        entries = []
+        for e in group:
+            title = e.get("title", "")
+            entries.append(dict(slot=slots.setdefault(e["id"], len(slots)),
+                                name=_squash(title), main=any(rx.search(title) for rx in main),
+                                at=e.get("at") or "", until=e.get("until") or "99:99"))
+        calls.append(dict(day=group[0].get("date", ""), docs=sorted(keys), entries=entries))
+        originals.append((slots, docs))
+    if not calls:
+        return {}
+
+    candidates, standup = _note_inputs(rooms, requested) if requested else ([], None)
+    result = join(calls=calls, candidates=candidates, standup=standup)
+    out = {}
+    for (slots, docs), info in zip(originals, result, strict=True):
+        for event_id, slot in slots.items():
+            refs = info["refs"][slot]
+            if docs or refs:
+                out[event_id] = dict(notes=docs[0] if docs else None, refs=refs,
+                                     state="unread" if info["unread"] else "read")
+    return out
+
+
+def minutes(board: dict | None, events: list[dict] | None = None, *, native=None) -> dict[str, dict]:
     """What each work meeting did to the board, by calendar event id.
 
     `refs` is every ticket whose timeline has something from that meeting, in
@@ -866,6 +1092,8 @@ def minutes(board: dict, events: list[dict] | None = None) -> dict[str, dict]:
     which meetings nobody has read yet.
     """
     events = (load_raw().get("events") or []) if events is None else events
+    if native is not None:
+        return _native_minutes(events, native)
     unread = unread_notes(board, days=366)
     late = {doc_id(n["url"]) for e in unread for n in e.get("notes") or []
             if GEMINI.search(n.get("title", ""))}
@@ -873,18 +1101,27 @@ def minutes(board: dict, events: list[dict] | None = None) -> dict[str, dict]:
     if st:
         late |= {doc_id(n["url"]) for n in st.get("docs") or []}
     main = [rx for rx, k in records() if k == "meeting_note"]
-    said = [(t.get("ref", ""), ev) for t in board.get("tickets") or [] for ev in t.get("events") or []]
+    # Index once. An undated timeline entry can cite a document for any
+    # meeting. Merge those entries back in original ticket order.
+    by_day: dict[str, list] = {}
+    index = 0
+    for ticket in board.get("tickets") or []:
+        for event in ticket.get("events") or []:
+            by_day.setdefault(event.get("on") or "", []).append((index, ticket.get("ref", ""), event))
+            index += 1
+    undated = by_day.get("", [])
     out: dict[str, dict] = {}
     for call in _calls(events):
         day = call[0].get("date", "")
         docs = [n for e in call for n in e.get("notes") or [] if GEMINI.search(n.get("title", ""))]
         ids = {doc_id(n["url"]) for n in docs}
         refs: dict[str, list[str]] = {e["id"]: [] for e in call}
-        for ref, ev in said:
+        dated = by_day.get(day, [])
+        candidates = heapq.merge(dated, undated) if day and undated else dated
+        valid_ids = ids - {""}
+        for _, ref, ev in candidates:
             on, at = ev.get("on", ""), ev.get("at", "")
-            if on and on != day:
-                continue
-            if doc_id(ev.get("source_url", "")) in ids - {""}:
+            if valid_ids and doc_id(ev.get("source_url", "")) in valid_ids:
                 hit = [e for e in call if _inside(e, at)] or call
             elif on == day and (name := _named(ev.get("where", ""))):
                 if name in {"standup", "thestandup"}:
@@ -921,7 +1158,7 @@ def ago(stamp: str) -> str:
         return f"{mins}m ago"
     if mins < 24 * 60:
         return f"{mins // 60}h ago"
-    return f"{then:%-d %b}"
+    return settings.format_day(then, "%-d %b")
 
 
 def main() -> int:

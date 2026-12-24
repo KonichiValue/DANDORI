@@ -202,6 +202,37 @@ async function run() {
       "no follow-up poll was scheduled, so the page went blind");
   }
 
+  // A passive wake requests status without replacing anything directly.
+  {
+    const page = makePage({stamp: "AAA"});
+    page.ids["view-desk"] = element();
+    page.sandbox.reply = {state:"idle", asks:{}, stamp:"AAA", live_parts:true, desk_cursor:0};
+    const fetch = page.sandbox.fetch;
+    let wake, subscriptions=0;
+    page.sandbox.fetch=(url,init)=>{
+      if(url!=="/api/desk/watch") return fetch(url,init);
+      subscriptions++;
+      check("observer sends only a local cursor",JSON.parse(init.body).after===0 &&
+        !!init.headers["X-Desk-Key"],"missing cursor or request key");
+      return new Promise(resolve=>{wake=resolve;});
+    };
+    await settle();
+    check("idle desk has one passive listener",subscriptions===1 && page.timers.at(-1).ms===8000);
+    page.timers.at(-1).fn();
+    await settle();
+    check("heartbeat reuses the listener",subscriptions===1);
+    wake({ok:true,json:()=>Promise.resolve({changed:true})});
+    await settle();
+    check("wake goes through status without reload",page.timers.at(-1).ms===40 && !page.reloads.count);
+    page.timers.at(-1).fn();
+    await settle();
+    wake({ok:false});
+    await settle();
+    page.timers.at(-1).fn();
+    await settle();
+    check("unavailable observer falls back to periodic checks",subscriptions===2 && page.timers.at(-1).ms===2500);
+  }
+
   // A live server changes two tickets while one is being edited. Only the
   // edited ticket waits. It catches up without another request or reload.
   {
@@ -268,6 +299,65 @@ async function run() {
     await settle();
     check("one changed card skips editor scans on 249 unchanged cards",
       !scans && nodes[10].innerHTML === "new" && !page.reloads.count, String(scans));
+  }
+
+  // A slow week response may arrive during a scroll. The user can change
+  // their mind before the gesture stops, so check the request again then.
+  {
+    const page = makePage({});
+    await settle();
+    const {sandbox, ids} = page;
+    const doc = sandbox.document;
+    const frames = [], actions = [];
+    sandbox.window.deskPlace = {
+      whenStill: () => new Promise(done => frames.push(done)),
+      take(){ actions.push("take"); return "position"; },
+      put(p){ actions.push(p); }
+    };
+    ids.week = element({dataset:{offset:"0"},replaceWith:() => actions.push("replace")});
+    doc.createElement = () => element({firstElementChild:element({id:"week"})});
+    const navigate = week => {
+      const btn = element({dataset:{week}});
+      const event = {target:element({closest:s => s === "[data-week]" ? btn : null}), preventDefault(){}};
+      doc.clicks.forEach(fn => fn(event));
+    };
+    navigate("1");
+    await settle();
+    navigate("2");
+    await settle();
+    check("week responses wait for the gesture", frames.length === 2 && !actions.length);
+    frames.forEach(resolve => resolve());
+    await settle();
+    check("only the newest week swaps and restores the anchor", actions.join(",") === "take,replace,position");
+  }
+
+  // Speaking and work cards have independent order. A highlighted meeting
+  // quote must survive while the adjacent speaking card updates in place.
+  {
+    const page = makePage({});
+    const {sandbox, ids} = page;
+    const doc = sandbox.document;
+    const cards = ["t-a", "speaking", "speaking-s-a", "speaking-s-b"].map(part =>
+      element({dataset:{part, rev:"1"}, innerHTML:"old"}));
+    cards[1].nextElementSibling = cards[2];
+    cards[2].nextElementSibling = cards[3];
+    ids["view-desk"] = element({firstElementChild:cards[0]});
+    ids["view-standup"] = element({firstElementChild:cards[1]});
+    const all = doc.querySelectorAll;
+    doc.querySelectorAll = s => s === "[data-part]" ? cards : all(s);
+    sandbox.window.getSelection = () => ({isCollapsed:false, rangeCount:1,
+      getRangeAt:() => ({intersectsNode:node => node===cards[2]})});
+    sandbox.reply = {state:"idle", live_parts:true, stamp:"B", asks:{}};
+    sandbox.patch = {stamp:"B", board:"B", order:cards.map(n=>n.dataset.part),
+      parts:{"speaking-s-a":["2","quote"],"speaking-s-b":["2","other"]}};
+    await settle();
+    check("selection on one speaking card does not prevent another updating",
+      cards[2].innerHTML==="old" && cards[3].innerHTML==="other");
+    sandbox.window.getSelection = () => ({isCollapsed:true});
+    page.timers.pop().fn();
+    await settle();
+    check("clearing selection lets the speaking card catch up",
+      cards[2].innerHTML==="quote" && !page.reloads.count);
   }
 
   {
@@ -361,6 +451,25 @@ async function run() {
       "it reloaded with nothing changed");
   }
 
+  // An automatic shell reload should not interrupt a trackpad gesture, a
+  // selected quote or the first keystroke of a Japanese reply.
+  for (const guard of ["scroll", "selection", "focus"]) {
+    const page = makePage({});
+    const {sandbox, timers, textarea, reloads} = page;
+    let active = true;
+    sandbox.window.deskPlace = { scrolling: () => guard === "scroll" && active };
+    sandbox.window.getSelection = () => ({isCollapsed: guard !== "selection" || !active});
+    if (guard === "focus") sandbox.document.activeElement = textarea;
+    sandbox.reply.boot = "boot2";
+    await settle();
+    const held = reloads.count === 0;
+    active = false;
+    sandbox.document.activeElement = null;
+    if (timers.length) timers.pop().fn();
+    await settle();
+    check("restart waits for " + guard + " before reloading once", held && reloads.count === 1);
+  }
+
   // 9. Their question was answered and the answer touched nothing but the
   //    conversation. It goes into the card in place; a reload is what used to
   //    put them somewhere else on the board.
@@ -373,6 +482,47 @@ async function run() {
       `reloaded ${page.reloads.count} times, wanted none`);
     check("it redraws that card's thread", page.sandbox.fetched.some((u) => u.indexOf("/api/thread?ref=item%3A1") === 0),
       "never asked the server for the card's thread: " + page.sandbox.fetched.join(", "));
+  }
+
+  // Replies can arrive during a gesture while an image or a reply is in
+  // progress. Live servers should send a single delta. Older servers retry
+  // the thread only once the reply field is safe to update.
+  for (const live of [true, false]) {
+    const page = makePage({running:"q1"});
+    const {sandbox, ids, timers, textarea} = page;
+    const doc = sandbox.document;
+    let resume, reads = 0, restores = 0;
+    sandbox.window.deskPlace = {
+      take(){ reads++; return "anchor"; },
+      put(anchor){ if (anchor === "anchor") restores++; },
+      whenStill: () => new Promise(done => { resume = done; })
+    };
+    const card = element({dataset:{part:"a",rev:"1"},innerHTML:"original",
+      querySelectorAll:s => s === "textarea" ? [textarea] : []});
+    const box = element({dataset:{ask:"item:1"},querySelector:s => s === ".ask-thread" ? card : null});
+    ids["view-desk"] = element({firstElementChild:card});
+    ids["view-standup"] = element();
+    const all = doc.querySelectorAll;
+    doc.querySelectorAll = s => s === "[data-part]" ? [card] : s === ".ask[data-ask]" ? [box] : all(s);
+    sandbox.reply = {state:"idle", asks:{}, stamp:"BBB",board:"B1",live_parts:live};
+    sandbox.patch = {stamp:"BBB",board:"B1",order:["a"],parts:{a:["2","answered"]}};
+    const mode = live ? "live" : "legacy";
+    await settle();
+    check(mode + " answer waits for scroll to settle", !!resume && !reads && card.innerHTML === "original");
+    doc.activeElement = textarea;
+    sandbox.window.deskPlace.whenStill = () => Promise.resolve();
+    if (resume) resume();
+    await settle();
+    check(mode + " answer preserves a newly focused empty reply", !reads && card.innerHTML === "original");
+    doc.activeElement = null;
+    timers.pop().fn();
+    await settle();
+    check(mode + " answer restores the reading line once", reads === 1 && restores === 1 &&
+      card.innerHTML !== "original" && !page.reloads.count);
+    const threads = sandbox.fetched.filter(url => url.startsWith("/api/thread"));
+    const deltas = sandbox.fetchCalls.filter(call => call.url === "/api/changes");
+    check(mode + " answer uses just one update path",
+      live ? !threads.length && deltas.length === 1 : threads.length === 2 && !deltas.length);
   }
 
   // 10. The same answer, but it rewrote the board too (a draft, an item). That
@@ -398,6 +548,8 @@ async function run() {
       add: (c) => on.add(c), remove: (c) => on.delete(c), contains: (c) => on.has(c),
       toggle: (c, f) => { if (f === undefined ? !on.has(c) : f) on.add(c); else on.delete(c); },
     } });
+    let measurements = 0;
+    Object.defineProperty(li, "offsetWidth", {get() { measurements++; return 42; }});
     const list = element({ querySelectorAll: () => [li] });
     const btn = element({ dataset: { stepJob: "59", step: "1" },
       closest: (s) => (s === "li.ds" ? li : s === "ol.steps" ? list : null) });
@@ -406,6 +558,7 @@ async function run() {
       preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} };
     page.sandbox.document.clicks.forEach((fn) => fn(ev));
     await settle();
+    check("step feedback avoids forcing synchronous layout", !measurements && on.has("pop"));
     check("a step press marks the step", on.has("done"), "the step was not struck through");
     check("a step press posts the tick", page.sandbox.fetched.some((u) => u.indexOf("/api/tick") === 0),
       "never told the server: " + page.sandbox.fetched.join(", "));
@@ -455,15 +608,31 @@ async function run() {
 
   // A post can move a job to a different day. Redraw from the saved
   // response, including the remaining draft buttons and the current week.
-  for (const editing of [false, true]) {
+  for (const mode of ["ready", "editing", "focus", "scroll", "invalid", "selection"]) {
     const page = makePage({ stamp: "AAA" });
     await settle();
     const doc = page.sandbox.document;
-    const swaps = [];
+    const swaps = [], anchors = [];
+    const all = doc.querySelectorAll;
+    let globalScans = 0;
+    doc.querySelectorAll = s => {
+      if (s === ".draft-foot" || s === "[data-ask-send]" || s === ".qa[data-live]") globalScans++;
+      return all(s);
+    };
+    page.sandbox.window.deskPlace = {
+      scrolling: () => mode === "scroll",
+      take(){ anchors.push("take"); return 77; },
+      put(p){ if (p === 77) anchors.push("put"); }
+    };
+    if (mode === "focus") doc.activeElement = page.textarea;
+    if (mode === "selection") page.sandbox.window.getSelection = () => ({
+      isCollapsed:false,rangeCount:1,getRangeAt:() => ({intersectsNode:el => el.id === "week"})
+    });
     for (const id of ["week", "todo", "t-test"]) {
       page.ids[id] = element({
         id, dataset: { offset: "1" },
-        querySelector: () => id === "t-test" && editing ? element() : null,
+        querySelector: () => id === "t-test" && mode === "editing" ? element() : null,
+        querySelectorAll: sel => id === "t-test" && sel === "textarea" ? [page.textarea] : [],
         replaceWith: (next) => swaps.push(next.id),
       });
     }
@@ -479,18 +648,32 @@ async function run() {
     page.sandbox.reply = {
       said: "Posted", stamp: "CCC", board: "B2", previous: "AAA",
       status: { state: "waiting", label: "Waiting", tone: "blue", closed: false },
-      views: { id: "t-test", ticket: "t-test", todo: "todo", week: "week", mine: 0 },
+      views: { id: "t-test", ticket: mode === "invalid" ? "wrong" : "t-test", todo: "todo", week: "week", mine: 0 },
     };
     const ev = { target: { closest: (s) => s === "button.posted,button.posted-more" ? btn : null },
       preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} };
     doc.clicks.forEach((fn) => fn(ev));
     await settle();
     const sent = page.sandbox.fetchCalls.find((c) => c.url === "/api/tick");
-    check("Posted it sends the displayed week and board revision",
+    if (mode === "ready") check("Posted it sends the displayed week and board revision",
       sent && JSON.parse(sent.opts.body).week === 1 && JSON.parse(sent.opts.body).board === "B1",
       "lost the selected week or draft revision");
-    check(editing ? "a post keeps an active editor" : "a post refreshes the week, list and ticket together",
-      swaps.join(",") === (editing ? "week" : "week,todo,t-test"), swaps.join(","));
+    const expected = mode === "ready" ? "week,todo,t-test" :
+      mode === "editing" || mode === "focus" ? "week" : "";
+    check("post refreshes only safe views during " + mode, swaps.join(",") === expected, swaps.join(","));
+    check("post batches layout and limits scans during " + mode,
+      anchors.join(",") === (expected ? "take,put" : "") && !globalScans, anchors.join(","));
+    if (mode === "invalid") {
+      page.sandbox.reply = {state:"idle",asks:{},stamp:"CCC",board:"B2",live_parts:true};
+      page.ids["view-desk"] = element();
+      page.ids["view-standup"] = element();
+      page.sandbox.patch = {stamp:"CCC",board:"B2",order:[],parts:{}};
+      page.timers.find(t => t.ms === 6000).fn();
+      page.timers.pop().fn();
+      await settle();
+      check("skipped move catches up after Undo closes", !page.reloads.count &&
+        page.sandbox.fetchCalls.filter(c => c.url === "/api/changes").length === 1);
+    }
   }
 
   // A sign-in walk is progress, not a fault: the run buttons wait for it, the

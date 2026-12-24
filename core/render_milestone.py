@@ -18,6 +18,7 @@ from datetime import date
 
 import board as B
 import settings
+from render import format_day
 from render import day_words, esc, esc_url, item_state, link_btn, ticket_tags
 
 STATUS = {
@@ -193,7 +194,7 @@ def one(ms: dict, refs: dict[str, str], index: dict[str, tuple[dict, dict]],
     now_txt = " / ".join(esc(p.get("what", "")) for p in now)
     target = ms.get("target", "")
     try:
-        target_txt = date.fromisoformat(target).strftime("%a %-d %b %Y")
+        target_txt = format_day(date.fromisoformat(target), "%a %-d %b %Y")
     except (TypeError, ValueError):
         target_txt = target
     note = f' <span class="ms-tn">({esc(ms["target_note"])})</span>' if ms.get("target_note") else ""

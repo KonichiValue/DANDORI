@@ -20,7 +20,8 @@ import hashlib
 import json
 import os
 import re
-import selectors
+import queue
+import threading
 import shlex
 import subprocess
 import sys
@@ -391,14 +392,14 @@ class Claude(Kind):
         conf["hooks"] = {"PreToolUse": [{
             "matcher": "Bash",
             "hooks": [{"type": "command",
-                       "command": f"python3 {shlex.quote(str(settings.CORE / 'guard.py'))}",
+                       "command": settings.hook_command("guard"),
                        "timeout": 10}],
         }]}
         if job in ("refresh", "delta", "prep", "post"):
             conf["hooks"]["PostToolUse"] = [{
                 "matcher": "mcp__.*",
                 "hooks": [{"type": "command",
-                           "command": f"python3 {shlex.quote(str(settings.CORE / 'compact.py'))}",
+                           "command": settings.hook_command("compact"),
                            "timeout": 20}],
             }]
         return conf
@@ -446,7 +447,7 @@ class Claude(Kind):
         them sends it to `~/.claude/settings.json` and the gateway, which is
         where its real credentials are.
         """
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DANDORI_MCP_") and k != "DANDORI_SCOUT_MCP"}
         for var in (
             "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
             "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
@@ -919,65 +920,64 @@ def tools_ready(kind: Kind, timeout: int = 180) -> tuple[bool, str]:
             proc.stdin.close()
     except OSError:
         pass
-    deadline = time.monotonic() + timeout
-    sel = selectors.DefaultSelector()
-    buf = b""
-    try:
-        if proc.stdout:
-            sel.register(proc.stdout, selectors.EVENT_READ)
-            fd = proc.stdout.fileno()
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                if not sel.select(timeout=rem):
-                    break
-                try:
-                    chunk = os.read(fd, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf:
-                    raw_line, buf = buf.split(b"\n", 1)
-                    line = raw_line.decode("utf-8", "replace")
+    # Windows selectors can only watch sockets. One bounded reader thread
+    # works with subprocess pipes on both platforms. A silent child or an
+    # unterminated JSON line cannot block the caller beyond its deadline.
+    reply = queue.Queue(maxsize=1)
+
+    def read_init() -> None:
+        with proc.stdout as stream:
+            try:
+                while True:
+                    raw = stream.readline(2 * 1024 * 1024 + 1)
+                    if not raw or len(raw) > 2 * 1024 * 1024:
+                        break
                     try:
-                        event = json.loads(line)
+                        event = json.loads(raw)
                     except ValueError:
                         continue
-                    if event.get("type") != "system" or event.get("subtype") != "init":
-                        continue
-                    tools = event.get("tools") or []
-                    short = [
-                        name for name in NEEDED_MCPS
-                        if not any(t.startswith(f"mcp__{name}__") for t in tools)
-                    ]
-                    if not short:
-                        return True, ""
-                    pending = {
-                        s.get("name"): s.get("status")
-                        for s in event.get("mcp_servers") or []
-                        if s.get("name") in short
-                    }
-                    return False, (
-                        f"{human(short)} answered the health check but brought no tools into "
-                        f"the run ({pending}). A sweep would read nothing and report gaps that "
-                        "are not there, so it has not been started."
-                    )
-        # No `init` at all. That is not evidence of tools, so fall back to what
-        # the grants say: a needs-auth there is always a real one.
-        short = missing_mcps(kind)
-        if not short:
-            return True, ""
-        return False, f"{human(short)} {'needs' if len(short) == 1 else 'need'} authorising."
+                    if isinstance(event, dict) and event.get("type") == "system" and event.get("subtype") == "init":
+                        reply.put(event)
+                        return
+            except OSError:
+                pass
+        reply.put(None)
+
+    try:
+        threading.Thread(target=read_init, daemon=True).start()
+        try:
+            event = reply.get(timeout=timeout)
+        except queue.Empty:
+            event = None
+        if event:
+            tools = event.get("tools") or []
+            short = [
+                name for name in NEEDED_MCPS
+                if not any(isinstance(t, str) and t.startswith(f"mcp__{name}__") for t in tools)
+            ]
+            if not short:
+                return True, ""
+            pending = {
+                s.get("name"): s.get("status")
+                for s in event.get("mcp_servers") or []
+                if isinstance(s, dict) and s.get("name") in short
+            }
+            return False, (
+                f"{human(short)} answered the health check but brought no tools into "
+                f"the run ({pending}). A sweep would read nothing and report gaps that "
+                "are not there, so it has not been started."
+            )
     finally:
-        sel.close()
         proc.kill()
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
+    # No init at all. Only inspect grants after the stalled child has exited.
+    short = missing_mcps(kind)
+    if not short:
+        return True, ""
+    return False, f"{human(short)} {'needs' if len(short) == 1 else 'need'} authorising."
 
 
 def human(names: list[str]) -> str:

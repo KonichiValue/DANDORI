@@ -58,6 +58,63 @@ class PostedSync(unittest.TestCase):
         self.full.assert_not_called()
         return reply
 
+    def test_compact_move_is_guarded_and_skips_legacy_views(self):
+        def revision():
+            return board.BOARD.read_bytes().hex()
+        with patch.object(serve.workspace_app, "delivery_revision", side_effect=revision):
+            body = dict(verb="waiting", n=1, who="Jordan", compact=True, deliveryRevision=revision())
+            code, result = serve.tick_from_page(body)
+            self.assertEqual(code, 200, result.get("error"))
+            self.assertNotIn("views", result)
+            self.assertEqual(serve.tick_from_page(dict(body, verb="done"))[0], 409)
+            code, undone = serve.tick_from_page(dict(verb="undo", n=1, compact=True, before=result["before"]))
+            self.assertEqual(code, 200, undone.get("error"))
+            self.assertNotIn("views", undone)
+            self.assertEqual(board.by_id(board.load(), 1)[1]["state"], "todo")
+            self.full.assert_not_called()
+
+    def test_ordinary_move_undo_never_overwrites_a_new_draft(self):
+        move = self.move("done")
+        self.assertEqual(set(move["before"]), {"move"})
+        self.assertNotIn("body_en", str(move["before"]))
+        self.assertEqual(serve.undo_tick("1", {"state":"todo","draft":{"body_en":"wrong"}})[0], 409)
+        latest = board.load()
+        board.by_id(latest, 1)[1]["draft"]["body_en"] = "A newer draft"
+        board.save(latest)
+        self.assertEqual(serve.undo_tick("1", move["before"])[0], 409)
+        self.assertEqual(board.by_id(board.load(), 1)[1]["draft"]["body_en"], "A newer draft")
+
+    def test_reopen_restores_fields_once(self):
+        self.item.update(waits_on=None)
+        board.save(self.data)
+        wait = self.move("waiting", who="Sam")
+        self.assertEqual(board.by_id(board.load(),1)[1]["waits_on"]["who"], "Sam")
+        self.move("undo", before=wait["before"])
+        item = board.by_id(board.load(),1)[1]
+        self.assertEqual(item["state"],"todo")
+        self.assertIn("waits_on",item)
+        self.assertIsNone(item["waits_on"])
+        self.assertEqual(serve.undo_tick("1",wait["before"])[0],409)
+
+    def test_invalid_move_numbers_are_rejected_before_loading(self):
+        for key, verb in (("n", "done"), ("step", "step"), ("draft", "posted")):
+            for bad in ("²", "1" * 5000):
+                with self.subTest(key=key, value=bad[:2]), patch.object(board, "load") as load:
+                    body = {"n": "1", "verb": verb, key: bad}
+                    self.assertEqual(serve.tick_from_page(body)[0], 400)
+                    load.assert_not_called()
+
+    def test_old_step_index_cannot_complete_reordered_work(self):
+        revision = serve.render.step_revision(self.item["steps"][0])
+        self.item["steps"].reverse()
+        board.save(self.data)
+        body = dict(n=1, verb="step", step=1, stepRevision=revision)
+        self.assertEqual(serve.tick_from_page(body)[0], 409)
+        self.assertNotIn("steps_done", board.by_id(board.load(),1)[1])
+        body.update(step=2)
+        self.assertEqual(serve.tick_from_page(body)[0], 200)
+        self.assertIn("Send draft 1", board.by_id(board.load(),1)[1]["steps_done"])
+
     def test_two_posts_wait_for_first_reply_then_undo(self):
         first = self.move(draft=1)
         self.assertEqual(first["status"]["state"], "todo")
