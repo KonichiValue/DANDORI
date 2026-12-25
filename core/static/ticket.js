@@ -162,7 +162,8 @@
     }
   }
 
-  window.DandoriTicket = function({root,api,flash,selectJob,selectTicket,move,drafts}) {
+  window.DandoriTicket = function({root,api,flash,selectJob,selectTicket,move,drafts,onHandoff}) {
+    const positions=new Map();
     let currentIndex, indexRequest, detailRequest, sequence=0, identity='', signature='';
     let language='both', readings=true;
     const changed = 'This ticket changed. Check the latest version.';
@@ -556,7 +557,7 @@
         return;
       }
       meta(parent,'Internal team only',date(room.for_date),room.at);
-      if(room.stale)line(parent,'Review the latest milestone updates before speaking.','tk-alert');
+      if(room.stale&&!room.archive)line(parent,'Review the latest milestone updates before speaking.','tk-alert');
       function copyLine(row,value){
         line(row,value);
         if(value&&!room.stale&&window.navigator?.clipboard?.writeText)row.append(button('Copy',async()=>{
@@ -649,6 +650,111 @@
         parent.append(row);
       }
     }
+    function meetingReader(parent,meeting,archive,revision){
+      const locked=archive||!!meeting.warning;
+      if(meeting.warning)line(parent,meeting.warning+' · Check the schedule before using these notes.','tk-alert');
+      if(meeting.kind==='note'){
+        line(parent,meeting.detail.gist,'tk-intro');
+        link(parent,meeting.detail.url,'Open notes');
+        return;
+      }
+      if(meeting.detail){
+        roomNotes(parent,{...meeting.detail,archive,stale:locked||meeting.detail.stale});
+        return;
+      }
+      const list=rows(meeting.lines);
+      if(meeting.before?.length||meeting.headline||meeting.session?.agenda?.length||meeting.session?.timetable?.length||meeting.session?.bring?.length){
+        const prep=fold(parent,'Before the meeting','prep');
+        line(prep,meeting.headline,'tk-emphasis');
+        for(const item of rows(meeting.before))line(prep,join([item.label,item.what]));
+        for(const item of rows(meeting.session?.agenda))line(prep,join([item.owner,item.topic,item.why]));
+        for(const item of rows(meeting.session?.timetable))line(prep,join([item.at,item.what,item.mine?'Your slot':'']));
+        for(const item of meeting.session?.bring||[])line(prep,item);
+      }
+      if(!list.length){line(parent,'No speaking lines prepared yet.','tk-meta');return;}
+      const bar=el('div','tk-controls runbar');
+      const nav=el('div','run-nav'),count=el('span','run-count');
+      count.setAttribute('aria-live','polite');
+      const sections=[];
+      let current=Math.max(0,list.findIndex(l=>l.ref===positions.get(meeting.id)));
+      const go=(index,scroll=true)=>{
+        current=Math.max(0,Math.min(index,list.length-1));
+        positions.set(meeting.id,list[current].ref);
+        sections.forEach((section,i)=>section.setAttribute('aria-current',String(i===current)));
+        count.textContent=(current+1)+' / '+list.length;
+        previous.disabled=!current;
+        next.disabled=current===list.length-1;
+        if(scroll)sections[current].scrollIntoView?.({block:'start',behavior:'instant'});
+      };
+      const previous=button('←',()=>go(current-1)),next=button('Next →',()=>go(current+1));
+      previous.setAttribute('aria-label','Previous ticket');
+      next.setAttribute('aria-label','Next ticket');
+      nav.append(previous,count,next);
+      parent.append(bar);
+      for(const [i,entry] of list.entries()){
+        const sectionEl=el('section','run-ticket'),heading=el('div','run-heading');
+        const title=entry.title_en||entry.title_ja||entry.ref;
+        const marker=button(String(i+1),()=>go(i),'run-number');
+        marker.setAttribute('aria-label','Follow ticket '+(i+1));
+        heading.append(marker,el('h3','',title));
+        if(!archive&&entry.ref&&ticketsByRef.has(entry.ref)){
+          heading.append(button('Ticket ↗',()=>selectTicket(entry.ref,'overview'),'tk-go'));
+        }
+        sectionEl.append(heading);
+        if(entry.stale&&!archive)line(sectionEl,'Review changes before speaking','tk-alert');
+        const notes=entry.stale&&!archive?fold(sectionEl,'Show earlier script','review-'+i):sectionEl;
+        for(const [k,block] of rows(entry.blocks).entries()){
+          const spoken=rows(block.lines);
+          if(entry.blocks.length>1)bilingual(notes,block.heading,block.heading_en);
+          for(const value of spoken)bilingual(notes,value.ja_ruby,value.en);
+        }
+        if(rows(entry.questions).length||rows(entry.answers).length){
+          const extra=fold(notes,'Questions & answers','qa-'+i);
+          for(const q of rows(entry.questions))bilingual(extra,q.ja_ruby,q.en);
+          for(const a of rows(entry.answers)){
+            line(extra,a.q||a.they_say,'tk-emphasis');
+            bilingual(extra,a.say_ja,a.a||a.say_en);
+          }
+        }
+        const actions=el('div','run-actions');
+        if(!locked&&entry.ref&&ticketsByRef.has(entry.ref)&&onHandoff)
+          actions.append(button('Work on this ticket',()=>onHandoff(entry.ref,revision,meeting.kind),'tk-go'));
+        if(!locked&&!entry.stale&&window.navigator?.clipboard?.writeText)
+          actions.append(button('Copy script',async()=>{
+            const words=rows(entry.blocks).flatMap(block=>rows(block.lines))
+              .map(l=>parent.dataset.language==='en'&&isJapanese(l.ja_ruby)?l.en||plain(l.ja_ruby):plain(l.ja_ruby)||l.en)
+              .filter(Boolean).join('\n');
+            if(words){await window.navigator.clipboard.writeText(words);flash('Script copied');}
+          }));
+        if(actions.childElementCount)sectionEl.append(actions);
+        sections.push(sectionEl);parent.append(sectionEl);
+      }
+      const spans=Array.from(parent.querySelectorAll('span'));
+      if(spans.some(s=>s.lang==='ja')&&spans.some(s=>s.lang==='en')){
+        const langs=[];
+        const choose=value=>{
+          language=value;parent.dataset.language=value;
+          for(const [key,b] of langs)b.setAttribute('aria-pressed',String(key===value));
+        };
+        for(const [key,label] of [['both','Both'],['ja','日本語'],['en','English']]){
+          const b=button(label,()=>choose(key));
+          bar.append(b);langs.push([key,b]);
+        }
+        choose(language);
+      }
+      if(parent.querySelectorAll('ruby').length){
+        const toggle=button('Furigana',()=>{
+          readings=!readings;
+          toggle.setAttribute('aria-pressed',String(readings));
+          parent.dataset.readings=String(readings);
+        },'tk-button tk-furigana');
+        toggle.setAttribute('aria-pressed',String(readings));
+        parent.dataset.readings=String(readings);
+        bar.append(toggle);
+      }
+      bar.append(nav);
+      go(current,false);
+    }
     function parkDrafts() {
       if (drafts && root.contains(drafts)) root.after(drafts);
     }
@@ -662,11 +768,11 @@
       root.replaceChildren();
     }
     async function show(options={}) {
-      const {item,ref,mode='overview',milestone,room,brief,day,calendarReady,revision} = options;
+      const {item,ref,mode='overview',milestone,room,slot,archive,brief,day,calendarReady,revision} = options;
       const jobId = text(options.job || item?.job);
       if (!day && brief===undefined && !ref && !milestone && !jobId && mode!=='meeting') { clear(); return false; }
       const run = ++sequence;
-      const key = JSON.stringify([ref,jobId,milestone,mode,room,brief,day?.date]);
+      const key = JSON.stringify([ref,jobId,milestone,mode,room,slot,archive,brief,day?.date]);
       const same = key===identity;
       if (!same) {
         parkDrafts();
@@ -680,7 +786,13 @@
         const data = await index(revision);
         if (run!==sequence) return false;
         if (revision && data.revision!==revision) throw Error(changed);
-        let notes;
+        let notes,meeting;
+        if(slot){
+          const result=await api('meetings',{id:slot,revision:data.revision});
+          if(run!==sequence)return false;
+          if(result.revision!==data.revision||result.meeting?.id!==slot)throw Error(changed);
+          meeting=result.meeting;
+        }
         if(room){
           const result=await api('delivery',{room,revision:data.revision});
           if(run!==sequence)return false;
@@ -698,7 +810,8 @@
         // Unrelated delivery edits can move the board revision without changing
         // this view. Keep its text selection, keyboard focus and folds intact.
         let visible;
-        if(day)visible=[day,calendarReady,data.revision];
+        if(meeting)visible=[meeting,archive,data.revision];
+        else if(day)visible=[day,calendarReady,data.revision];
         else if(brief!==undefined)visible=[data.brief,data.tickets];
         else if(notes)visible=notes;
         else if (mode==='meeting') {
@@ -714,7 +827,8 @@
           return true;
         }
         const pane = el('div','tk-pane');
-        if(day)workDay(pane,data,day,calendarReady);
+        if(meeting)meetingReader(pane,meeting,archive,data.revision);
+        else if(day)workDay(pane,data,day,calendarReady);
         else if(brief!==undefined)briefing(pane,data,brief);
         else if(notes)roomNotes(pane,notes);
         else if (mode==='meeting') {

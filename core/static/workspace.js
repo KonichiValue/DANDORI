@@ -32,13 +32,14 @@
     (top ? $(top) : document.querySelector('main')).append(box);
     box.textContent = text;
     box.hidden = false;
+    box.classList.remove('completed');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => box.hidden = true, 5800);
   }
   class RevisionChanged extends Error {}
   class Unreachable extends Error {}
   async function api(action, input={}, url='/api/workspace', retry=true, abort=new AbortController()) {
-    const boardRead=['state','delivery','detail'].includes(action);
+    const boardRead=['state','delivery','detail','meetings'].includes(action);
     const read=boardRead || action==='status' || action==='catalog';
     const limit = setTimeout(() => abort.abort(), read ? 12000 : action==='watch' ? 26000 : 110000);
     try {
@@ -183,7 +184,103 @@
   let selectionRequest=0, loaded='', moving=false;
   let detailTimer, detailFailures=0, detailDue=false;
   const compact=matchMedia('(max-width: 760px)');
-  const ticketView=window.DandoriTicket({root:$('ticket'),drafts:$('drafts'),api,flash,selectJob,selectTicket,move});
+  const ticketView=window.DandoriTicket({root:$('ticket'),drafts:$('drafts'),api,flash,selectJob,selectTicket,move,onHandoff:(ref,rev,kind)=>prepareBrief(0,ref,rev,kind)});
+  const workTabs=['Open','Briefing','Due today','To do','Waiting','On hold','Closed','Updates','Drafts','Archived'];
+  let tabOrders={},savingOrder=false;
+  function arrange(bar,group,entries){
+    if(!bar || !bar.appendChild)return;
+    const map=new Map(entries);
+    const allKeys=tabOrders[group]||(group==='today'?workTabs:entries.map(([key])=>key));
+    const order=allKeys.filter(key=>map.has(key));
+    if(order.length!==map.size||order.some(key=>!map.has(key)))return;
+    for(const [i,key] of order.entries()){
+      const tab=map.get(key);
+      if(bar.children[i]!==tab)bar.insertBefore(tab,bar.children[i]||null);
+      if(tab.dataset.sortGroup===group)continue;
+      tab.dataset.sortGroup=group;tab.dataset.tabKey=key;
+      tab.draggable=true;
+      tab.title='Drag to reorder or press Option + Left / Right';
+      tab.setAttribute('aria-keyshortcuts','Alt+ArrowLeft Alt+ArrowRight');
+      tab.ondragstart=e=>{
+        e.dataTransfer.setData('application/x-dandori-tab',group+':'+key);
+        e.dataTransfer.effectAllowed='move';
+      };
+      tab.ondragover=e=>{if(e.dataTransfer.types.includes('application/x-dandori-tab'))e.preventDefault();};
+      tab.ondrop=e=>{
+        e.preventDefault();
+        const [from,source]=e.dataTransfer.getData('application/x-dandori-tab').split(':');
+        if(from===group)reorder(source,key);
+      };
+      tab.onkeydown=e=>{
+        if(!e.altKey||!['ArrowLeft','ArrowRight'].includes(e.key))return;
+        e.stopPropagation();e.preventDefault();
+        const visible=Array.from(bar.children).filter(t=>!t.hidden);
+        reorder(key,visible[visible.indexOf(tab)+(e.key==='ArrowRight'?1:-1)]?.dataset.tabKey);
+      };
+    }
+    async function reorder(key,target){
+      if(!map.has(key)||!map.has(target)||key===target||savingOrder)return;
+      const previous=tabOrders[group]||allKeys;
+      const next=[...previous];
+      next.splice(previous.indexOf(target),0,next.splice(previous.indexOf(key),1)[0]);
+      savingOrder=true;
+      tabOrders[group]=next;
+      arrange(bar,group,entries);map.get(key).focus();
+      try{await api('tabOrder',{group,order:next});}
+      catch(e){
+        tabOrders[group]=previous;
+        if(bar.contains(map.get(key)))arrange(bar,group,entries);
+        flash('Could not save tab order. Try again.');
+      }finally{savingOrder=false;}
+    }
+  }
+  let book=null, bookRead=null, bookTimer, bookError='';
+  function scheduleMeetings(){
+    clearTimeout(bookTimer);
+    if(mode!=='meeting'||!book)return;
+    const now=Date.now()/1000+book.offset;
+    const future=book.meetings.flatMap(m=>[m.start,m.end]).filter(t=>t>now);
+    if(future.length)bookTimer=setTimeout(()=>{if(mode==='meeting')render(true);},
+      Math.min(86400000,Math.ceil((Math.min(...future)-now)*1000)+100));
+  }
+  async function openBook(revision){
+    if(bookRead===revision)return;
+    bookRead=revision;bookError='';
+    try{
+      const data=await api('meetings',{revision});
+      if(data.revision!==revision||!Array.isArray(data.meetings))throw Error('Check the latest meeting list.');
+      if(desk?.revision===revision)book={...data,offset:data.now-Date.now()/1000};
+    }catch(e){
+      if(desk?.revision===revision)bookError=e.message||'Meeting list unavailable.';
+    }finally{
+      if(bookRead===revision){
+        bookRead=null;
+        if(mode==='meeting'&&desk?.revision===revision)render(true);
+      }
+    }
+  }
+  function meetingRows(){
+    if(book?.revision!==desk.revision){
+      if(!bookError)openBook(desk.revision);
+      return [];
+    }
+    scheduleMeetings();
+    const now=Date.now()/1000+book.offset;
+    const archive=filter==='Archive';
+    return book.meetings.filter(m=>archive===!!(m.end&&m.end<=now))
+      .sort((a,b)=>((a.start||Infinity)-(b.start||Infinity))*(archive?-1:1))
+      .map(m=>{
+        const live=!archive&&m.at&&m.start&&m.start<=now&&!m.warning;
+        const tag=({huddle:'Internal',rollup:'Cross-team',note:'Notes'})[m.kind];
+        const status=m.warning||(live?'In progress':tag||(archive?'Past meeting':m.count?'Prepared':'Agenda'));
+        const unit=m.kind==='main'?'ticket':'point';
+        const count=m.count?m.count+' '+unit+(m.count===1?'':'s'):'';
+        return {key:'slot-'+m.id,slot:m.id,archive,title:m.title,
+          tone:archive?'past':m.warning?'review':live?'live':m.kind,
+          meta:[targetDate(m.date),m.at],sub:[status,count,!archive&&m.review?m.review+' to review':''],
+          search:(m.topics||[]).flatMap(t=>[t.ref,t.title_en,t.title_ja])};
+      });
+  }
   const jobs=new Map();
   const jobStates={todo:'To do',waiting:'Waiting',hold:'On hold',sent:'Sent',done:'Done',dropped:'Dropped'};
   const modes={work:'Today',week:'Week',meeting:'Meeting scripts',milestone:'Milestones'};
@@ -216,7 +313,7 @@
     const b=nodes.get(row.key)||button('',()=>choose(row.key,true).catch(reportDetail));
     const meta=[row.item && !row.item.done && fresh(row.item)?'New':'',...row.meta].filter(Boolean).join(' · ');
     const sub=row.sub.filter(Boolean).join(' · ');
-    b.dataset.state=statusOf(row);
+    b.dataset.state=statusOf(row);b.dataset.tone=row.tone||'';
     const sig=JSON.stringify([row.title,meta,sub]);
     if(b.dataset.sig!==sig){
       b.dataset.sig=sig;
@@ -323,39 +420,42 @@
     if(mode==='milestone')return desk.milestones.map(m=>({
       key:'milestone-'+m.id,milestone:m.id,title:m.name,meta:[({'on-track':'On track','at-risk':'At risk','off-track':'Off track',done:'Done'})[m.status]||m.status,targetDate(m.target)||m.target_note],
       sub:[progress(m),m.lead],search:[m.outcome,...(m.tickets||[]).flatMap(t=>[t.ref,t.title])]}));
+    if(filter!=='All tickets')return meetingRows();
     const slot=ticketView.meetingSlot(desk.script,desk.sessions);
-    const rows=desk.tickets.filter(t=>filter!=='Ready'||(t.has_script && !t.stale && !slot.warning))
+    const rows=[...desk.tickets]
       .sort((a,b)=>(a.order??Infinity)-(b.order??Infinity))
       .map(t=>({key:'ticket-'+t.ref,ref:t.ref,title:t.title_en||t.title_ja||t.ref,
         meta:[t.ref,t.has_script?slot.warning || (t.stale?'Review changes':'Script ready'):'No script yet',
           t.has_script?slot.label:''],
         sub:[t.status,progress(t)],search:[t.title_ja,...t.jobs.map(j=>jobNumber(j.id))]}));
-    if(filter!=='Ready')rows.unshift(...(desk.rooms||[]).map(room=>({
-      key:'room-'+room.kind,room:room.kind,title:room.kind==='huddle'?'Team huddle':room.kind==='notes'?'Meeting notes':'Programme rollup',
-      meta:[room.kind==='huddle'?'Internal':room.kind==='notes'?'Sources & talking points':'Cross-team',room.stale?'Review changes':''],sub:[targetDate(room.for_date),room.at],search:[]})));
-    if(filter!=='Ready' && (desk.sessions?.length || desk.script?.for_date))
-      rows.unshift({key:'meeting',title:'Meeting overview',meta:[slot.warning||'Agenda'],sub:[slot.label],search:[]});
+    if(desk.rooms?.some(r=>r.kind==='notes'))rows.unshift({key:'room-notes',room:'notes',
+      title:'Meeting notes',meta:['Sources & talking points'],sub:[],search:[]});
     return rows;
   }
   function filters(all){
     const due=all.filter(r=>r.source==='desk'&&!r.done&&jobs.get(String(r.job))?.job.action_today).length;
-    const options=mode==='meeting'?['All tickets','Ready']:mode==='milestone'?['All milestones']:
+    const options=mode==='meeting'?['Upcoming','All tickets','Archive']:mode==='milestone'?['All milestones']:
       ['Open',...(desk?.brief?.lines?.length?['Briefing']:[]),...(due||filter==='Due today'?['Due today']:[]),'To do','Waiting','On hold','Closed','Updates',
        ...(all.some(r=>!r.done&&r.draft_count)?['Drafts']:[]),'Archived'];
     if(!options.includes(filter))filter=options[0];
     const bar=$('tabs'), unread=all.filter(r=>!r.done&&fresh(r)).length;
     if(bar.dataset.keys!==options.join()){
       bar.dataset.keys=options.join();
-      bar.replaceChildren(...options.map(t=>button(t,()=>{filter=t;$('board').classList.remove('has-detail');render(true);})));
+      bar.replaceChildren(...options.map(t=>button(t,()=>{
+        filter=t;bookError='';$('board').classList.remove('has-detail');render(true);
+      })));
+      if(mode==='meeting'||mode==='work')
+        arrange(bar,mode==='work'?'today':'meetings',options.map((name,i)=>[name,bar.children[i]]));
     }
     Array.from(bar.children).forEach((b,i)=>{
-      b.dataset.state=({'To do':'todo','Waiting':'waiting','On hold':'hold',Closed:'done'})[options[i]]||'';
-      b.setAttribute('aria-pressed',String(options[i]===filter));
-      if(options[i]==='Due today'){
+      const name=b.dataset.tabKey||options[i];
+      b.dataset.state=({'To do':'todo','Waiting':'waiting','On hold':'hold',Closed:'done'})[name]||'';
+      b.setAttribute('aria-pressed',String(name===filter));
+      if(name==='Due today'){
         b.textContent='Due today · '+due;
         b.title='Work due now, follow-ups and holds to revisit, including overdue jobs';
       }
-      if(options[i]==='Updates')b.textContent=unread?'Updates · '+unread:'Updates';
+      if(name==='Updates')b.textContent=unread?'Updates · '+unread:'Updates';
     });
     const types=[...new Set([...all.map(feature),...state.sources.map(s=>s.feature)])];
     const kind=$('kind');
@@ -397,7 +497,8 @@
     if(!state || (next!=='work'&&!desk))return false;
     if(!canLeave())return;
     resetDetail();
-    mode=next;filter='';sourceFilter='';$('search').value='';
+    clearTimeout(bookTimer);bookError='';
+    mode=next;filter=next==='meeting'&&prefer.startsWith('ticket-')?'All tickets':'';sourceFilter='';$('search').value='';
     $('queue').scrollTop=0;cursor=prefer;desiredPane=view;
     ++weekRequest;
     if(mode==='week'){
@@ -417,7 +518,7 @@
     render(true);reveal();
   }
   function selectTicket(ref,view){
-    if(!ref){if(setMode('meeting','meeting','meeting'))reveal();return;}
+    if(!ref){if(setMode('meeting','','meeting'))reveal();return;}
     if(shown.some(r=>r.key===cursor && r.ref===ref))return switchTab(view);
     if(setMode('meeting','ticket-'+ref,view))reveal();
   }
@@ -440,9 +541,10 @@
       btn.hidden=name!=='work'&&!desk;
       btn.setAttribute('aria-pressed',String(name===mode));
     }
+    $('board').dataset.mode=mode;
     $('viewTitle').textContent=modes[mode];
     $('prep').hidden=mode!=='meeting'||!state.legacy;
-    $('search').placeholder=mode==='meeting'?'Find a ticket':mode==='milestone'?'Find a milestone':'Find a job or ticket';
+    $('search').placeholder=mode==='meeting'?'Find a meeting or ticket':mode==='milestone'?'Find a milestone':'Find a job or ticket';
     if(mode==='week'){
       // Wait for the matching week before reconciling the selected day.
       if(weekPage && weekPage.revision!==desk.revision)return;
@@ -451,6 +553,9 @@
     }
     const n=mode==='week'?all.filter(r=>!r.done&&fresh(r)).length:filters(all);
     overview(all,n);
+    const meetingList=mode==='meeting'&&filter!=='All tickets';
+    $('board').dataset.meetings=String(meetingList);
+    $('newTask').hidden=mode==='meeting'&&$('capture').hidden;
     const rows=mode==='work'?workRows(all):mode==='week'?weekRows():agenda();
     if(mode==='work'&&filter==='Due today'){
       rows.sort((a,b)=>(a.task.action_date||state.today).localeCompare(b.task.action_date||state.today));
@@ -465,6 +570,7 @@
     $('read').hidden=!pending.length || filter==='Archived';
     $('read').textContent=pending.length>500?'Mark first 500 as seen':'Mark '+pending.length+' shown as seen';
     $('count').textContent=shown.length+(shown.length===1?' result':' results');
+    if(meetingList)$('count').textContent=shown.length+(shown.length===1?' meeting':' meetings');
     const list=$('items'),queue=$('queue');
     const box=queue.getBoundingClientRect();
     const anchor=document.elementFromPoint(box.left+24,box.top+57)?.closest('.item');
@@ -483,9 +589,10 @@
     $('empty').hidden=!!shown.length;
     $('emptyTitle').textContent=q?'No matches':mode==='milestone'?'No milestones yet':filter==='Due today'?'You’re caught up for today':filter==='Updates'?'You’ve seen every update':filter==='Closed'?'No closed jobs':'Nothing here yet';
     $('emptyBody').textContent=mode==='work'&&!all.length?'Choose New task or add a connection.':'Try a different view or search.';
-    if(mode==='meeting'&&filter==='Ready'&&!q){
-      $('emptyTitle').textContent='No scripts ready';
-      $('emptyBody').textContent='Check Meeting overview under All tickets for changes or cancellations.';
+    if(meetingList&&!q){
+      const loading=book?.revision!==desk.revision;
+      $('emptyTitle').textContent=bookError||(loading?'Opening meetings…':filter==='Archive'?'No past meetings yet':'No upcoming meetings prepared');
+      $('emptyBody').textContent=bookError?'Choose the tab again to retry.':loading?'':filter==='Archive'?'Saved meetings move here when they end.':'Use Update scripts or browse All tickets.';
     }
     if(mode==='week'&&!weekPage){
       $('emptyTitle').textContent='Opening week…';$('emptyBody').textContent='';
@@ -555,7 +662,13 @@
     }
     theme();
     $('board').hidden=false;
-    $('legacy').hidden=!state.legacy;
+    if(data.reset){
+      tabOrders=data.tabOrder||{};
+      $('tabs').dataset.keys='';
+      $('detailTabs').replaceChildren();
+      arrange($('modes'),'modes',['work','week','meeting','milestone'].map(k=>[k,$(k+'Mode')]));
+    }
+    if(oldBoard!==state.deliveryRevision){book=null;bookError='';}
     $('quit').hidden=!state.desktop;
     updateCoverage();
     checkBrief();
@@ -603,7 +716,7 @@
         state.deliveryRevision=data.deliveryRevision;
         if(typeof data.legacy==='boolean'){
           state.legacy=data.legacy;
-          $('legacy').hidden=!state.legacy;
+          if(updateDesk){book=null;bookError='';}
         }
         if(data.deskTheme && data.deskTheme!==state.deskTheme){
           state.deskTheme=data.deskTheme;theme();
@@ -822,6 +935,7 @@
     $('advanced').href=state.legacy?'/desk':'/setup';
     accounts();
     if(!$('preferences').open)$('preferences').showModal();
+    $('orderHelp').hidden=!desk;
     $('deliveryLinks').hidden=!state.legacy;
     if(state.legacy)readConnections(true);
     theme();
@@ -1237,7 +1351,7 @@
     ++selectionRequest;++activeRequest;
     clearTimeout(detailTimer);detailFailures=0;detailDue=false;
     loaded='';selected=null;cursor='';pane='overview';showingJob='';boundRevision='';desiredPane='';
-    $('hint').textContent='Choose a task to see its details.';
+    $('hint').textContent=mode==='meeting'?'Choose a meeting or ticket.':'Choose a task to see its details.';
     ticketView.clear();
     $('detail').hidden=true;$('hint').hidden=false;
     $('board').classList.remove('has-detail');
@@ -1265,8 +1379,11 @@
     bar.hidden=!row.ref;
     if(!row.ref) return;
     const contents=[['overview','Overview'],['meeting','Script'],['timeline','Timeline'],['milestones','Milestones']];
-    if(!bar.children.length)bar.replaceChildren(...contents.map(([view,title])=>button(title,()=>switchTab(view))));
-    Array.from(bar.children).forEach((b,i)=>b.setAttribute('aria-pressed',String(contents[i][0]===pane)));
+    if(!bar.children.length){
+      bar.replaceChildren(...contents.map(([view,title])=>button(title,()=>switchTab(view))));
+      arrange(bar,'details',contents.map(([view],i)=>[view,bar.children[i]]));
+    }
+    Array.from(bar.children).forEach((b,i)=>b.setAttribute('aria-pressed',String((b.dataset.tabKey||contents[i][0])===pane)));
   }
   function switchTab(view){
     if(pane===view)return;
@@ -1287,53 +1404,105 @@
     }
     return ok;
   }
-  async function prepareBrief(draft=0){
-    const row=shown.find(r=>r.key===cursor);
-    if(!row?.ref||boundRevision!==desk?.revision||!boundRevision||row.job!==showingJob)
-      throw Error('Select the current job or ticket first.');
-    const target=state.prefs.ai;
-    const script=pane==='meeting';
-    const ref=script||!row.job?'ticket:'+row.ref:'item:'+row.job;
-    const mode=script?'script':row.job?'work':'default';
-    const info={ref,mode,draft,deliveryRevision:boundRevision};
-    const profile=state.rev;
-    const request=++activeRequest;
-    const data=await api('prepare',{...info,target:'copy-brief'},'/api/open-ai',false);
-    if(request!==activeRequest||cursor!==row.key||profile!==state.rev||info.deliveryRevision!==desk?.revision)return;
-    if(!data.portable||data.opened||!data.brief)throw Error('Could not prepare this handoff.');
-    const name=Array.from($('ai').options).find(o=>o.value===target)?.textContent.split(' · ')[0];
-    brief={...info,profile,target};
-    $('briefTitle').textContent=row.ref+(draft?' · Draft '+draft:script?' · Script':row.job?' · Job #'+row.job:'');
-    $('briefScope').textContent='This copy includes selected delivery context and recent activity. Private workspace notes are excluded.';
-    $('briefText').value=data.brief;
-    $('copyBrief').disabled=$('openBrief').disabled=false;
-    $('copyBrief').textContent=target==='chatgpt'?'Copy for ChatGPT':'Copy brief';
-    $('openBrief').hidden=!['claude-code','claude-desktop','grok-build','cursor','codex'].includes(target);
+  function targetChanged(){
+    if(!brief)return;
+    const target=$('handoffTarget').value;
+    const name=$('handoffTarget').selectedOptions[0]?.textContent;
+    const chat=target==='chatgpt';
+    const desktop=!chat&&target!=='copy-brief';
+    $('chatLink').hidden=!chat;
+    $('copyBrief').textContent=chat?'Copy for ChatGPT':'Copy brief';
+    $('openBrief').hidden=!desktop;
     $('openBrief').textContent='Open in '+name;
-    $('briefNote').textContent=$('openBrief').hidden?'Paste into an approved chat. Nothing is sent automatically.':
-      'Opening '+name+' shares a local task file and allows the assistant to use your project folder, including internal ticket context.';
-    $('briefDialog').showModal();
+    $('briefNote').textContent=desktop?
+      'Opens a local file with the text above. The app may also read your project folder. Use an approved assistant.':
+      chat?'Copy the text, then open ChatGPT and paste it into a new chat.':'Copy the reviewed text to paste wherever you choose.';
+    $('handoffTarget').disabled=$('handoffScope').disabled=!!brief.launching;
+    $('copyBrief').disabled=$('openBrief').disabled=!!brief.launching||!$('briefText').value.trim();
+    checkBrief();
   }
+  async function prepareBrief(draft=0,ticketRef='',revision='',kind='main'){
+    const row=shown.find(r=>r.key===cursor);
+    if(!row||boundRevision!==desk?.revision||!boundRevision||
+       (ticketRef?revision!==boundRevision||!row.slot||row.archive||!desk.tickets.some(t=>t.ref===ticketRef):
+         !row.ref||row.job!==showingJob))
+      throw Error('Select the current job or ticket first.');
+    const ref=ticketRef||row.ref;
+    const initial=draft?'draft':pane==='meeting'&&kind==='main'?'script':row.job?'job':'ticket';
+    const target=state.prefs.ai;
+    $('handoffTarget').value=target==='cursor'?'grok-build':['claude-desktop','claude-code','codex','chatgpt'].includes(target)?target:'copy-brief';
+    for(const o of $('handoffScope').options)o.disabled=o.value==='draft'?!draft:o.value==='job'?!row.job:o.value==='script'&&kind!=='main';
+    $('handoffScope').value=initial;
+    brief={ticket:ref,job:row.job,number:draft,profile:state.rev,deliveryRevision:boundRevision};
+    $('briefTitle').textContent=ref+' · Work on this ticket';
+    $('briefScope').textContent='Choose what to share. Private Today notes are excluded.';
+    $('briefText').value='';
+    $('briefDialog').showModal();
+    await previewBrief();
+  }
+  async function previewBrief(){
+    const saved=brief;
+    if(!saved||!checkBrief()||saved.launching)return;
+    const scope=$('handoffScope').value;
+    if(saved.original!==undefined&&$('briefText').value!==saved.original&&
+       !confirm('Replace your edited brief with a new preview?')){
+      $('handoffScope').value=saved.scope;return;
+    }
+    const item=scope==='job'||scope==='draft';
+    const info={ref:item?'item:'+saved.job:'ticket:'+saved.ticket,
+      mode:scope==='script'?'script':item?'work':'default',
+      draft:scope==='draft'?saved.number:0,deliveryRevision:saved.deliveryRevision};
+    const request=Symbol();saved.request=request;
+    saved.scope=scope;saved.original=undefined;saved.info=null;
+    $('briefText').value='';$('briefText').disabled=true;
+    targetChanged();$('briefNote').textContent='Preparing a local preview…';
+    try{
+      const data=await api('prepare',{...info,target:'copy-brief'},'/api/open-ai',false);
+      if(brief!==saved||request!==saved.request||!checkBrief())return;
+      if(!data.portable||data.opened||!data.brief)throw Error('Could not prepare this handoff.');
+      saved.info=info;saved.original=data.brief;
+      $('briefText').disabled=false;$('briefText').value=data.brief;
+      targetChanged();
+    }catch(e){
+      if(brief===saved&&request===saved.request){
+        saved.info=null;$('briefNote').textContent=e.message;
+      }
+    }
+  }
+  $('handoffTarget').onchange=targetChanged;
+  $('handoffScope').onchange=previewBrief;
+  $('briefText').oninput=targetChanged;
   on('jobBrief',()=>prepareBrief());
   on('closeBrief',()=>$('briefDialog').close());
   $('briefDialog').onclose=()=>{brief=null;$('briefText').value='';};
   on('copyBrief',async()=>{
-    if(!checkBrief())return;
+    if(!checkBrief()||!brief.info||!$('briefText').value.trim())return;
     await navigator.clipboard.writeText($('briefText').value);
     $('briefNote').textContent='Copied. Paste into your approved assistant.';
   });
   on('openBrief',async()=>{
-    if(!checkBrief())return;
+    if(!checkBrief()||!brief.info||!$('briefText').value.trim()||brief.launching)return;
     const saved=brief;
-    const target=saved.target==='grok-build'?'cursor':saved.target;
-    const result=await api('handoff',{...saved,target},'/api/open-ai',false);
-    if(brief!==saved)return;
-    $('briefNote').textContent=result.message;
-    if(result.fallback_copy){
-      $('briefText').value=result.fallback_copy;
-      $('copyBrief').textContent='Copy local file instructions';
+    const target=$('handoffTarget').value==='grok-build'?'cursor':$('handoffTarget').value;
+    saved.launching=true;targetChanged();$('briefText').readOnly=true;
+    try{
+      const result=await api('handoff',{...saved.info,target,reviewed:$('briefText').value},'/api/open-ai',false);
+      if(brief!==saved)return;
+      $('briefNote').textContent=result.message;
+      if(result.fallback_copy){
+        const pointer=button('Copy file instructions',async()=>{
+          if(checkBrief())await navigator.clipboard.writeText(result.fallback_copy);
+        });
+        $('briefNote').append(' ',pointer);
+      }
+      $('openBrief').hidden=true;
+    }finally{
+      if(brief===saved){
+        saved.launching=false;$('briefText').readOnly=false;
+        $('handoffTarget').disabled=$('handoffScope').disabled=$('copyBrief').disabled=false;
+        checkBrief();
+      }
     }
-    $('openBrief').hidden=true;
   });
   function showDrafts(drafts=[]){
     const section=$('drafts');
@@ -1359,7 +1528,7 @@
         const sent=button('Mark as posted',()=>move(job,'posted',{draft:d.number,deliveryRevision:boundRevision}));
         sent.title='Record a message you already posted. Nothing is sent.';
         actions.append(sent);
-        if(state.prefs.ai!=='off')actions.append(button('Review with AI',()=>prepareBrief(d.number)));
+        actions.append(button('Review with AI',()=>prepareBrief(d.number)));
       }
       const original=el('a','More options ↗');
       original.href='/desk#job-'+job+'-draft-'+d.number;
@@ -1406,7 +1575,7 @@
     const item=row.item;
     const version=[key,item?.revision,item?.edit,item?.done,state.rev,source(item?.source)?.error,
       (row.ref||row.milestone||!item)?desk?.revision:''].join('|');
-    const next=version+'|'+pane+(row.day?'|'+weekPage.request:'');
+    const next=version+'|'+pane+(row.slot?'|'+row.archive:'')+(row.day?'|'+weekPage.request:'');
     if(next===loaded && !compare && !(retrying&&(detailDue||explicit)))return;
     clearTimeout(detailTimer);detailDue=false;
     const existing=selected && item && selected.id===item.id;
@@ -1455,8 +1624,8 @@
     $('origin').textContent=row.meta.filter(Boolean).join(' · ');
     $('hint').hidden=true;$('detail').hidden=false;
     $('privateNote').hidden=!item;
-    $('jobBrief').hidden=!row.ref || state.prefs.ai==='off' || !desk?.board || pane==='milestones';
-    $('jobBrief').textContent=pane==='meeting'?'Review script with AI':row.job?'Work on this job with AI':'Prepare ticket brief';
+    $('jobBrief').hidden=!row.ref || !desk?.board;
+    $('jobBrief').textContent='Work on this ticket';
     $('workActions').hidden=!row.job || !desk?.board || pane!=='overview';
     if(row.job){
       $('mineJob').hidden=row.task.state==='todo';
@@ -1469,7 +1638,7 @@
     else $('drafts').hidden=pane!=='overview'||!selected?.drafts?.length;
     if(row.ref || !item){
       const verified=await ticketView.show({item:selected||{job:row.job},ref:row.ref,mode:pane,
-        milestone:row.milestone,room:row.room,brief:row.brief,day:row.day,
+        slot:row.slot,archive:row.archive,milestone:row.milestone,room:row.room,brief:row.brief,day:row.day,
         calendarReady:weekPage?.calendar&&!state.calendarBehind,revision:desk.revision});
       if(request===selectionRequest && verified===false){reportDetail(null);return;}
     }else ticketView.clear();
@@ -1497,6 +1666,10 @@
       const result=await api('move',{...fields,deliveryRevision:boundRevision,n:job,verb,compact:true},'/api/tick',false);
       if(String(showingJob)===String(job)){$('waitWho').value='';$('waitForm').hidden=true;editState();}
       flash(result.said);
+      if(verb==='done'||verb==='posted'||verb==='sent'){
+        const msg=$('message');
+        msg.classList.add('completed');
+      }
       if(result.before){
         const undo=button('Undo',()=>move(job,'undo',{before:result.before}));
         $('message').append(' ',undo);

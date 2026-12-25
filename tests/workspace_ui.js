@@ -11,7 +11,11 @@ function el(){
     focus(){},scrollIntoView(){},scrollTop:0,
     addEventListener(){}, setAttribute(){}, removeAttribute(){},remove(){},
     append(...children){this.children.push(...children);},
-    insertBefore(child){this.children.push(child);},
+    insertBefore(child,anchor){
+      child.remove();
+      this.children.splice(anchor?this.children.indexOf(anchor):this.children.length,0,child);
+      child.remove=()=>{this.children=this.children.filter(n=>n!==child);};
+    },
     replaceChildren(...children){this.replaced=(this.replaced||0)+1;this.children=children;},
     showModal(){this.open=true;}, close(){this.open=false;}};
 }
@@ -460,21 +464,34 @@ async function meetingQueue(){
   for(const skipped of [false,true]){
     const sessions=[{date:script.for_date,at:script.at,title:'Delivery review',skipped},
       {date:script.for_date,at:'11:30',title:'Team huddle'}];
-    syntheticTab(async()=>reply({...snapshot(),legacy:true,deliveryRevision:'test'}),{
+    const meetings=[{id:'one',kind:'main',title:'Delivery review',date:script.for_date,at:script.at,
+      start:200,end:300,count:2,review:1,warning:skipped?'Cancelled':''},
+      {id:'past',kind:'huddle',title:'Past meeting',date:'2026-12-22',start:5,end:40}];
+    syntheticTab(async(url,req)=>reply(JSON.parse(req.body).action==='meetings'?
+      {revision:'test',meetings,now:100}:{...snapshot(),legacy:true,deliveryRevision:'test'}),{
       location:{hash:'#meeting'},window:{innerWidth:900,DandoriTicket:()=>({
         meetingSlot,clear(){},show:async()=>true,index:async revision=>({revision,script,sessions,tickets})
       })}
     });
     await settle();
-    const meta=get('items').children.map(c=>c.children[0].textContent);
-    assert.match(meta[1],/Delivery review.*28 Dec 2026.*10:30/);
-    assert.doesNotMatch(meta[1],/Team huddle/);
-    assert.match(meta[1],skipped?/Cancelled/:/Script ready/);
-    assert.match(meta[2],skipped?/Cancelled/:/Review changes/);
-    assert.doesNotMatch(meta[3],/Delivery review/);
+    assert.equal(get('count').textContent,'1 meeting');
+    const first=get('items').children[0];
+    assert.equal(first.children[1].children[0].textContent,'Delivery review');
+    assert.match(first.children[0].textContent,/28 Dec 2026.*10:30/);
+    assert.match(first.children[1].children[1].textContent,skipped?/Cancelled/:/2 tickets.*1 to review/);
     get('tabs').children[1].onclick();
     await settle();
-    assert.equal(get('count').textContent,skipped?'0 results':'1 result');
+    const meta=get('items').children.map(c=>c.children[0].textContent);
+    assert.equal(get('count').textContent,'3 results');
+    assert.match(meta[0],/Delivery review.*28 Dec 2026.*10:30/);
+    assert.doesNotMatch(meta[0],/Team huddle/);
+    assert.match(meta[0],skipped?/Cancelled/:/Script ready/);
+    assert.match(meta[1],skipped?/Cancelled/:/Review changes/);
+    assert.doesNotMatch(meta[2],/Delivery review/);
+    get('tabs').children[2].onclick();
+    await settle();
+    assert.equal(get('count').textContent,'1 meeting');
+    assert.equal(get('headline').textContent,'Past meeting');
   }
   console.log('Meeting queue passed · only current scripts for one confirmed slot are ready');
 }

@@ -16,6 +16,7 @@ from datetime import datetime
 import connector_auth
 import connectors
 import settings
+import meeting_book
 from workspace_store import Store, Conflict, digest, delivery_theme
 
 _lock = threading.RLock()
@@ -201,6 +202,10 @@ def run():
                         s.shadow(settings.STATE_DIR / "board.json")
                     except (OSError, ValueError, sqlite3.Error) as exc:
                         logging.warning("Delivery projection delayed (%s)", type(exc).__name__)
+                    try:
+                        meeting_book.remember(s)
+                    except Exception as exc:
+                        logging.warning("Speaking copy delayed (%s)", type(exc).__name__)
                     available = 3 - len(tasks)
                     if available:
                         jobs, due = s.schedule(int(time.time()), available)
@@ -408,10 +413,45 @@ def _delivery(s, body):
     return dict(result, revision=revision, board=stamp)
 
 
+_TAB_SETS = {"modes": {"work", "meeting", "week", "milestone"},
+             "meetings": {"Upcoming", "All tickets", "Archive"},
+             "today": {"Open", "Briefing", "Due today", "To do", "Waiting", "On hold",
+                       "Closed", "Updates", "Drafts", "Archived"},
+             "details": {"overview", "meeting", "timeline", "milestones"}}
+
+
+def _tab_order(s, update=None):
+    import io_util
+    path = s.path.parent / "tab-order.json"
+    if path.is_symlink():
+        raise ValueError("Check saved tab order.")
+    with _lock:
+        orders = {}
+        if path.is_file() and path.stat().st_size < 2048:
+            try:
+                raw = json.loads(path.read_bytes())
+                if isinstance(raw, dict):
+                    orders = {k: v for k, v in raw.items() if k in _TAB_SETS and isinstance(v, list)
+                              and len(v) == len(_TAB_SETS[k]) and set(v) == _TAB_SETS[k]}
+            except (TypeError, ValueError):
+                pass
+        if update is not None:
+            group, order = update["group"], update["order"]
+            if group not in _TAB_SETS or not isinstance(order, list) or len(order) != len(_TAB_SETS[group]) or set(order) != _TAB_SETS[group]:
+                raise ValueError("Invalid tab order.")
+            orders[group] = order
+            io_util.atomic_write_bytes(path, json.dumps(orders).encode())
+        return orders
+
+
 def command(body, desktop=False):
     s = store()
     now = int(time.time())
     action = body.get("action")
+    if action == "tabOrder":
+        return {"order": _tab_order(s, body)}
+    if action == "meetings":
+        return meeting_book.read(s, body, delivery_revision())
     if action == "delivery":
         return _delivery(s, body)
     native = getattr(s, "backend", None) == "rust"
@@ -466,7 +506,7 @@ def command(body, desktop=False):
                          calendarBehind=plan["behind"],
                          waitingNotes=bool(plan["waiting"]), calendarPlan=plan)
         if state.get("reset"):
-            state.update(catalog=list(catalog().values()), presets=connectors.PRESETS)
+            state.update(catalog=list(catalog().values()), presets=connectors.PRESETS, tabOrder=_tab_order(s))
         return state
     if action == "catalog":
         return {"catalog": list(catalog().values()), "managed": os.getenv("DANDORI_MANAGED") == "1"}

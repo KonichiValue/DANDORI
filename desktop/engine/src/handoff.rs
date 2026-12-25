@@ -159,10 +159,22 @@ fn select(board: &Value, req: &Value) -> Result<Value> {
     let mut out = fields(board, "checked_at");
     out["tickets"] = Value::Array(vec![t]);
     if mode == "script" {
-        out["script"] = fields(&board["script"], "for_date");
-        if let Some(first) = board["sessions"].as_array().and_then(|a| a.first()) {
-            out["sessions"] = json!([first]);
-        }
+        let script = &board["script"];
+        out["script"] = fields(script, "for_date at");
+        let day = script["for_date"].as_str().filter(|v| !v.is_empty());
+        let at = script["at"].as_str().filter(|v| !v.is_empty());
+        // Retain ambiguous matches so the host can flag them. Do not forward
+        // other sessions or private notes to a ticket-scoped handoff.
+        out["sessions"] = Value::Array(
+            rows(&board["sessions"])
+                .filter(|s| {
+                    day.is_some()
+                        && s["date"].as_str() == day
+                        && (at.is_none() || at == s["at"].as_str())
+                })
+                .map(|s| fields(s, "date at title label skipped"))
+                .collect(),
+        );
     }
     Ok(out)
 }
@@ -176,6 +188,19 @@ pub fn read(db: &Connection, req: &Value, cache: &mut projection::BoardCache) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn script_uses_the_matching_slot() -> Result<()> {
+        let board = json!({"tickets":[{"ref":"T"}],"script":{"for_date":"2026-10-05","at":"10:30"},
+            "sessions":[{"date":"2026-10-05","at":"08:00","title":"unrelated"},
+            {"date":"2026-10-05","at":"10:30","title":"Review","notes":["private"]}]});
+        let req = json!({"focus":"ticket:T","draft":0,"mode":"script","portable":true});
+        let out = select(&board, &req)?;
+        assert_eq!(out["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(out["sessions"][0]["title"], "Review");
+        assert!(!out.to_string().contains("private"));
+        Ok(())
+    }
+
     #[test]
     fn only_selected_evidence_leaves_the_worker() -> Result<()> {
         let board = json!({"tickets":[{"ref":"A","internal_ticket":"secret","prep":{"issue":["課題"],"script":["secret"]},

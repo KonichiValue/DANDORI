@@ -69,6 +69,8 @@ let cancelled=false;
 let version='v1', waitFor='', release, failed=false, failCheck=false;
 async function api(action,input={}) {
   calls.push([action,input]);
+  if(action==='meetings')return {revision:version,meeting:{id:input.id,kind:'main',
+    lines:[ticket,second].map(t=>({ref:t.ref,title_en:t.title_en,blocks:t.prep.script,stale:t.stale}))}};
   assert.equal(action,'delivery');
   if(input.room==='rollup')return {revision:version,room:{kind:'rollup',raised:[
     {ref:'T1',say:[{ja_ruby:'{確認|かくにん}しています。',en:'Checking.'}]}]}};
@@ -84,7 +86,7 @@ async function api(action,input={}) {
   if(failed) throw Error('Check source');
   return {revision:version,ticket:JSON.parse(JSON.stringify(input.ref==='T2'?second:ticket))};
 }
-const ui=window.DandoriTicket({api,root,drafts,flash:s=>logs.push(s),selectJob:id=>events.push(id),
+const ui=window.DandoriTicket({api,root,drafts,onHandoff:(ref,rev,kind)=>events.push([ref,rev,kind]),flash:s=>logs.push(s),selectJob:id=>events.push(id),
   selectTicket:(ref,mode)=>events.push([ref,mode]),move:(job,verb,fields)=>{
     events.push([job,verb,fields]);
     if(failCheck) throw Error('Stale step');
@@ -136,6 +138,21 @@ async function run() {
   await click('English');
   await click('Copy');
   assert.equal(copies.pop(),'I checked.');
+  const slot={mode:'meeting',slot:'review',revision:version};
+  assert.equal(await ui.show(slot),true);
+  assert.ok(root.textContent.indexOf('Balance')<root.textContent.indexOf('No open jobs'));
+  assert.doesNotMatch(root.textContent,/Internal CE detail|Private draft/);
+  assert.equal(all('button').filter(b=>b.textContent==='Copy script').length,1);
+  await click('English');
+  await click('Copy script');
+  assert.equal(copies.pop(),'I checked.');
+  await click('Next →');
+  assert.equal(all('section')[1].attributes['aria-current'],'true');
+  await click('Work on this ticket');
+  assert.deepEqual(events.pop(),['T1',version,'main']);
+  await ui.show({...slot,archive:true});
+  assert.doesNotMatch(root.textContent,/Work on this ticket|Copy script|Review changes/);
+  await ui.show({...initial,mode:'meeting'});
   const original=root.children[0];
   original.querySelectorAll('details')[0].open=true;
   version='v2';
