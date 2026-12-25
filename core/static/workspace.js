@@ -323,16 +323,18 @@
     if(mode==='milestone')return desk.milestones.map(m=>({
       key:'milestone-'+m.id,milestone:m.id,title:m.name,meta:[({'on-track':'On track','at-risk':'At risk','off-track':'Off track',done:'Done'})[m.status]||m.status,targetDate(m.target)||m.target_note],
       sub:[progress(m),m.lead],search:[m.outcome,...(m.tickets||[]).flatMap(t=>[t.ref,t.title])]}));
-    const rows=desk.tickets.filter(t=>filter!=='Ready'||(t.has_script && !t.stale))
+    const slot=ticketView.meetingSlot(desk.script,desk.sessions);
+    const rows=desk.tickets.filter(t=>filter!=='Ready'||(t.has_script && !t.stale && !slot.warning))
       .sort((a,b)=>(a.order??Infinity)-(b.order??Infinity))
       .map(t=>({key:'ticket-'+t.ref,ref:t.ref,title:t.title_en||t.title_ja||t.ref,
-        meta:[t.ref,t.stale?'Review changes':t.has_script?'Script ready':'No script yet'],
+        meta:[t.ref,t.has_script?slot.warning || (t.stale?'Review changes':'Script ready'):'No script yet',
+          t.has_script?slot.label:''],
         sub:[t.status,progress(t)],search:[t.title_ja,...t.jobs.map(j=>jobNumber(j.id))]}));
     if(filter!=='Ready')rows.unshift(...(desk.rooms||[]).map(room=>({
       key:'room-'+room.kind,room:room.kind,title:room.kind==='huddle'?'Team huddle':room.kind==='notes'?'Meeting notes':'Programme rollup',
       meta:[room.kind==='huddle'?'Internal':room.kind==='notes'?'Sources & talking points':'Cross-team',room.stale?'Review changes':''],sub:[targetDate(room.for_date),room.at],search:[]})));
     if(filter!=='Ready' && (desk.sessions?.length || desk.script?.for_date))
-      rows.unshift({key:'meeting',title:'Meeting overview',meta:['Agenda'],sub:[],search:[]});
+      rows.unshift({key:'meeting',title:'Meeting overview',meta:[slot.warning||'Agenda'],sub:[slot.label],search:[]});
     return rows;
   }
   function filters(all){
@@ -481,6 +483,10 @@
     $('empty').hidden=!!shown.length;
     $('emptyTitle').textContent=q?'No matches':mode==='milestone'?'No milestones yet':filter==='Due today'?'You’re caught up for today':filter==='Updates'?'You’ve seen every update':filter==='Closed'?'No closed jobs':'Nothing here yet';
     $('emptyBody').textContent=mode==='work'&&!all.length?'Choose New task or add a connection.':'Try a different view or search.';
+    if(mode==='meeting'&&filter==='Ready'&&!q){
+      $('emptyTitle').textContent='No scripts ready';
+      $('emptyBody').textContent='Check Meeting overview under All tickets for changes or cancellations.';
+    }
     if(mode==='week'&&!weekPage){
       $('emptyTitle').textContent='Opening week…';$('emptyBody').textContent='';
     }
@@ -772,7 +778,8 @@
           return row;
         }));
       }
-      const note=signing||auth.state==='failed'?auth.message:checking?'Checking connections…':
+      const note=signing||auth.state==='failed'?auth.message:db.state==='running'?
+        db.said||'Approve database access in your browser…':checking?'Checking connections…':
         h.state==='failed'?h.note:rows.length?rows.filter(r=>r.ok===true).length+' of '+rows.length+' ready'+(h.at?' · Checked at '+h.at:''):'Test connections to check access and see sign-in options.';
       if($('checkStatus').textContent!==note)$('checkStatus').textContent=note;
       const anchor=$('authLink');
@@ -784,7 +791,12 @@
       if(href){if(anchor.href!==href)anchor.href=href;}
       else if(!anchor.hidden)anchor.removeAttribute('href');
       anchor.hidden=!href;
-      for(const b of panel.querySelectorAll('button'))b.disabled=pending;
+      for(const b of panel.querySelectorAll('button')){
+        // run() finishes before browser consent. Preserve the pending state
+        // even when the status poll reuses the original sign-in button.
+        b.dataset.paused=String(pending);
+        b.disabled=pending;
+      }
       $('checkLinks').disabled=pending;
       linkTimer=setTimeout(readConnections,pending?1600:30000);
     }catch(e){

@@ -65,6 +65,7 @@ const second={ref:'T2',title_en:'No open jobs',has_script:true,stale:true,jobs:[
 const milestone={id:'m1',status:'at-risk',name:'Release',target:'2026-12-31',
   phases:[{state:'done',what:'Stage'},{state:'blocked',what:'Launch',items:['13']}],
   tickets:[{ref:'T2',title:'No open jobs'}]};
+let cancelled=false;
 let version='v1', waitFor='', release, failed=false, failCheck=false;
 async function api(action,input={}) {
   calls.push([action,input]);
@@ -75,7 +76,8 @@ async function api(action,input={}) {
     blockers:[{blocker:'Internal issue',waiting_on:'Owner',next_step:'Verify'}],plate:['Team tasks']}};
   if(!input.ref) return {revision:version,script:{for_date:'2026-12-29',at:'09:00',
     before_start:[{ref:'T1',label:'Bring deck',what:'Find the latest estimates'}]},tickets:[ticket,second],
-    sessions:[{date:'2026-12-29',at:'09:00',title:'Delivery review',
+    sessions:[{date:'2026-12-29',at:'08:00',title:'Other meeting'},
+      {date:'2026-12-29',at:'09:00',title:'Delivery review',skipped:cancelled,
       agenda:[{owner:'Alex',topic:'Approvals',why:'Scope agreement'}],
       timetable:[{at:'10:30',what:'Demos',mine:true}],bring:['Agenda sheet']}],milestones:[milestone]};
   if(input.ref===waitFor) await new Promise(resolve=>release=resolve);
@@ -150,13 +152,28 @@ async function run() {
   assert.match(root.textContent,/out of date/);
   assert.ok(!all('button').some(b=>b.textContent==='Copy'));
   await ui.show({revision:version,mode:'meeting'});
-  assert.match(root.textContent,/Speaking order/);
+  assert.match(root.textContent,/Delivery review.*09:00.*Speaking order.*T1.*Scheduled meetings.*Other meeting/s);
+  const slots=first.sessions;
+  assert.equal(ui.meetingSlot(first.script,slots).room.title,'Delivery review');
+  assert.equal(ui.meetingSlot({for_date:first.script.for_date},slots).warning,'Confirm meeting');
+  assert.equal(ui.meetingSlot(first.script,[slots[1],slots[1]]).room,null);
+  assert.equal(ui.meetingSlot(first.script,[]).warning,'Confirm meeting');
   assert.match(root.textContent,/Bring deck/);
   assert.match(root.textContent,/Your slot/);
   assert.match(root.textContent,/Scope agreement/);
   assert.match(root.textContent,/Agenda sheet/);
   await click('T2 · No open jobs');
   assert.deepEqual(events.pop(),['T2','meeting']);
+  cancelled=true;
+  version='cancelled';
+  await ui.show({revision:version,mode:'meeting'});
+  assert.match(root.textContent,/Cancelled.*Notes to review/s);
+  assert.doesNotMatch(root.textContent,/Speaking order/);
+  await ui.show({...initial,revision:version,mode:'meeting'});
+  assert.match(root.textContent,/Cancelled/);
+  assert.ok(!all('button').some(b=>b.textContent==='Copy'));
+  cancelled=false;
+  version='rescheduled';
   await ui.show({revision:version,mode:'meeting',room:'huddle'});
   assert.match(root.textContent,/Waiting on Owner/);
   assert.match(root.textContent,/Team tasks/);

@@ -18,6 +18,16 @@
     return Number.isFinite(+d) ? d.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}) : text(s);
   };
   const due = (label,s) => s ? label+' '+date(s) : '';
+  // A script belongs to one scheduled slot. Never guess between same-day
+  // meetings, or silently move notes from a cancelled slot to another one.
+  function meetingSlot(script={},sessions=[]) {
+    const matches = rows(sessions).filter(s=>script.for_date && s.date===script.for_date &&
+      (!script.at || s.at===script.at));
+    const room = matches.length===1 ? matches[0] : null;
+    const label = join([room?.title || room?.label || room?.kind, date(script.for_date), script.at || room?.at]);
+    const warning = !room ? 'Confirm meeting' : room.skipped ? 'Cancelled' : '';
+    return {room,label,warning};
+  }
   function el(tag, cls='', value='') {
     const n = document.createElement(tag);
     if (cls) n.className = cls;
@@ -359,10 +369,14 @@
       parent.append(group);
     }
     function speaking(parent,ticket,script,sessions) {
-      const room = sessions.find(s=>s.date===script.for_date && (!script.at || s.at===script.at));
+      const slot = meetingSlot(script,sessions);
       const prep = ticket.prep || {}, blocks = rows(prep.script);
-      meta(parent,room?.title || room?.label,date(script.for_date),script.at || room?.at,prep.estimate);
-      if (room?.skipped) line(parent,room.reason || 'This meeting is cancelled.','tk-alert');
+      if (script.kind==='rollup') meta(parent,'Programme rollup',date(script.for_date),script.at);
+      else if (blocks.length) {
+        line(parent,slot.label,'tk-emphasis');
+        if (slot.warning) line(parent,join([slot.warning,slot.room?.reason]),'tk-alert');
+      }
+      meta(parent,prep.estimate);
       if (ticket.stale) {
         line(parent,'This script may be out of date. Check the timeline before speaking.','tk-alert');
       }
@@ -381,7 +395,7 @@
         const title = el('div','tk-heading');
         bilingual(title,block.heading,block.heading_en);
         const spoken = rows(block.lines);
-        if (spoken.length && !ticket.stale && !room?.skipped && window.navigator?.clipboard?.writeText) {
+        if (spoken.length && !ticket.stale && (script.kind==='rollup' || !slot.warning) && window.navigator?.clipboard?.writeText) {
           title.append(button('Copy',async()=>{
             const preferEn = parent.dataset.language==='en';
             const copy = spoken.map(l=>preferEn && isJapanese(l.ja_ruby) ? l.en || plain(l.ja_ruby) : plain(l.ja_ruby) || l.en)
@@ -576,7 +590,12 @@
     }
     function agenda(parent,data) {
       const {script={},sessions=[],tickets=[]} = data;
-      meta(parent,date(script.for_date),script.at);
+      const slot = meetingSlot(script,sessions);
+      const scripted = tickets.filter(t=>t.has_script).sort((a,b)=>(a.order??Infinity)-(b.order??Infinity));
+      if (scripted.length || script.for_date) {
+        line(parent,slot.label,'tk-emphasis');
+        if (slot.warning) line(parent,join([slot.warning,slot.room?.reason]),'tk-alert');
+      }
       line(parent,script.headline,'tk-intro');
       if (rows(script.before_start).length) {
         const prep = section(parent,'Before the meeting');
@@ -590,6 +609,17 @@
           prep.append(row);
         }
       }
+      if (!scripted.length) line(parent,'No speaking notes prepared yet.','tk-meta');
+      else {
+        const group = section(parent,slot.warning ? 'Notes to review' : 'Speaking order');
+        for (const t of scripted) {
+          const row = el('div','tk-entry');
+          row.append(button(join([t.ref,t.title_en || t.title_ja]),()=>selectTicket(t.ref,'meeting'),'tk-go'));
+          if (t.stale) line(row,'Check latest activity','tk-alert');
+          group.append(row);
+        }
+      }
+      if (sessions.length) line(parent,'Scheduled meetings','tk-emphasis');
       for (const [i,session] of sessions.entries()) {
         const row = el('div','tk-entry');
         row.append(el('strong','',session.label || session.title || session.kind || 'Meeting'));
@@ -617,17 +647,6 @@
           }
         }
         parent.append(row);
-      }
-      const scripted = tickets.filter(t=>t.has_script).sort((a,b)=>(a.order??Infinity)-(b.order??Infinity));
-      if (!scripted.length) line(parent,'No speaking notes prepared yet.','tk-meta');
-      else {
-        const group = section(parent,'Speaking order');
-        for (const t of scripted) {
-          const row = el('div','tk-entry');
-          row.append(button(join([t.ref,t.title_en || t.title_ja]),()=>selectTicket(t.ref,'meeting'),'tk-go'));
-          if (t.stale) meta(row,'Check latest activity');
-          group.append(row);
-        }
       }
     }
     function parkDrafts() {
@@ -740,6 +759,6 @@
         if (run===sequence) root.removeAttribute('aria-busy');
       }
     }
-    return {show,clear,index,japanese,plain};
+    return {show,clear,index,japanese,plain,meetingSlot};
   };
 })();

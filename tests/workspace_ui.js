@@ -450,6 +450,100 @@ async function connectionCheck(){
   console.log('Connection check passed · sign-in control survives health polling');
 }
 
+async function meetingQueue(){
+  const window={innerWidth:900};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../core/static/ticket.js'),'utf8'),{window});
+  const {meetingSlot}=window.DandoriTicket({});
+  const script={for_date:'2026-12-28',at:'10:30'};
+  const tickets=[{ref:'A',has_script:true},{ref:'B',has_script:true,stale:true},{ref:'C'}]
+    .map(t=>({...t,jobs:[]}));
+  for(const skipped of [false,true]){
+    const sessions=[{date:script.for_date,at:script.at,title:'Delivery review',skipped},
+      {date:script.for_date,at:'11:30',title:'Team huddle'}];
+    syntheticTab(async()=>reply({...snapshot(),legacy:true,deliveryRevision:'test'}),{
+      location:{hash:'#meeting'},window:{innerWidth:900,DandoriTicket:()=>({
+        meetingSlot,clear(){},show:async()=>true,index:async revision=>({revision,script,sessions,tickets})
+      })}
+    });
+    await settle();
+    const meta=get('items').children.map(c=>c.children[0].textContent);
+    assert.match(meta[1],/Delivery review.*28 Dec 2026.*10:30/);
+    assert.doesNotMatch(meta[1],/Team huddle/);
+    assert.match(meta[1],skipped?/Cancelled/:/Script ready/);
+    assert.match(meta[2],skipped?/Cancelled/:/Review changes/);
+    assert.doesNotMatch(meta[3],/Delivery review/);
+    get('tabs').children[1].onclick();
+    await settle();
+    assert.equal(get('count').textContent,skipped?'0 results':'1 result');
+  }
+  console.log('Meeting queue passed · only current scripts for one confirmed slot are ready');
+}
+
+async function openCards(){
+  const states=['todo','waiting','hold'];
+  const items=states.map((status,i)=>({...item,id:i+1,status}));
+  syntheticTab(async (url,request)=>reply(JSON.parse(request.body).action==='detail'?
+    {...items[0],note:''}:{...snapshot(),items}));
+  await settle();
+  const cards=get('items').children;
+  assert.deepEqual(cards.map(c=>c.dataset.state).sort(),states.sort());
+  const css=fs.readFileSync(path.join(__dirname,'../core/static/workspace.css'),'utf8');
+  for(const state of states)assert.ok(css.includes('[data-state='+state+']{--status:var(--'+state+')}'));
+  assert.ok(css.includes('.item .rowMeta')&&css.includes('color:var(--status,'));
+  console.log('Open cards passed · task states drive status text colours');
+}
+
+async function deliveryConsent(){
+  const paths=[];
+  const health={state:'ready',rows:[{name:'Google',target:'google',ok:false,action:'Sign in'},
+    {name:'Database session',target:'database',ok:false,action:'Log in'}]};
+  let status={health,db:{configured:true,state:'expired'}};
+  const {listeners}=syntheticTab(async url=>{
+    if(url==='/api/status')return reply(status);
+    if(url.startsWith('/api/login')||url==='/api/db-login'){
+      paths.push(url);
+      if(url==='/api/db-login')status.db={configured:true,state:'running',said:'Approve in browser'};
+      else status.repair={state:'signing_in',message:'Continue sign-in',url:'https://login.example/consent'};
+      return reply({},202);
+    }
+    return reply({...snapshot(),legacy:true});
+  });
+  await settle();
+  const panel=get('checks');
+  panel.querySelectorAll=()=>panel.children.map(r=>r.children[2]).filter(Boolean);
+  get('profile').elements={namedItem:()=>({})};
+  get('settings').onclick();
+  await settle();
+  const sign=panel.children[0].children[2];
+  sign.onclick();
+  await settle();
+  assert.equal(get('authLink').href,'https://login.example/consent');
+  assert.equal(get('authLink').hidden,false);
+  assert.equal(sign.disabled,true);
+  sign.onclick();
+  await settle();
+  assert.deepEqual(paths,['/api/login?target=google']);
+  delete status.repair;
+  Object.assign(health.rows[0],{ok:true,action:''});
+  await listeners.online();
+  await settle();
+  assert.equal(get('authLink').hidden,true);
+  const login=panel.children[0].children[2];
+  assert.equal(login.textContent,'Log in');
+  login.onclick();
+  await settle();
+  assert.equal(get('checkStatus').textContent,'Approve in browser');
+  assert.equal(get('checkLinks').disabled,true);
+  status.db={configured:true,state:'ok',said:'Connected'};
+  await listeners.online();
+  await settle();
+  assert.deepEqual(paths,['/api/login?target=google','/api/db-login']);
+  assert.equal(get('checkStatus').textContent,'2 of 2 ready');
+  assert.equal(panel.querySelectorAll('button').length,0);
+  assert.equal(get('checkLinks').disabled,false);
+  console.log('Delivery approval passed · one consent request, browser prompt and automatic recovery');
+}
+
 async function racingIndex(){
   let version='v1';
   const {listeners,advance}=syntheticTab(
@@ -584,6 +678,6 @@ async function stalePreview(){
 }
 
 run().then(weekNavigation).then(protectDraft).then(()=>nativeWake()).then(()=>nativeWake(true))
-  .then(receipts).then(recoverView).then(visibility).then(detailRecovery).then(connectionCheck).then(racingIndex)
+  .then(receipts).then(recoverView).then(visibility).then(detailRecovery).then(connectionCheck).then(deliveryConsent).then(meetingQueue).then(openCards).then(racingIndex)
   .then(reconnectSource).then(stalePreview).then(nativeUpdates)
   .catch(err=>{console.error('FAIL',err);process.exitCode=1;});
