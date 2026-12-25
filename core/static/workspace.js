@@ -1430,7 +1430,8 @@
     const ref=ticketRef||row.ref;
     const initial=draft?'draft':pane==='meeting'&&kind==='main'?'script':row.job?'job':'ticket';
     const target=state.prefs.ai;
-    $('handoffTarget').value=target==='cursor'?'grok-build':['claude-desktop','claude-code','codex','chatgpt'].includes(target)?target:'copy-brief';
+    $('handoffTarget').value=target==='cursor'?'grok-build':
+      ['grok-build','claude-desktop','claude-code','codex','chatgpt'].includes(target)?target:'copy-brief';
     for(const o of $('handoffScope').options)o.disabled=o.value==='draft'?!draft:o.value==='job'?!row.job:o.value==='script'&&kind!=='main';
     $('handoffScope').value=initial;
     brief={ticket:ref,job:row.job,number:draft,profile:state.rev,deliveryRevision:boundRevision};

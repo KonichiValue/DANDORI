@@ -496,7 +496,49 @@ async function meetingQueue(){
   console.log('Meeting queue passed · only current scripts for one confirmed slot are ready');
 }
 
+async function handoffPreview(){
+  for(const [pref,target] of [['off','copy-brief'],['cursor','grok-build'],['grok-build','grok-build'],
+                               ['claude-desktop','claude-desktop'],['codex','codex']]){
+    const calls=[];
+    const tickets=[{ref:'Books',title_en:'Library',jobs:[]}];
+    syntheticTab(async(url,request)=>{
+      const a=JSON.parse(request.body);
+      if(url==='/api/open-ai'){
+        calls.push(a);
+        return reply(a.action==='prepare'?{portable:true,brief:'Sample'}:{opened:true,message:'Simulated'});
+      }
+      const record=snapshot();
+      return reply({...record,prefs:{...record.prefs,ai:pref},legacy:true,deliveryRevision:'guard'});
+    },{location:{hash:'#meeting'},window:{innerWidth:900,DandoriTicket:()=>({
+      clear(){},meetingSlot:()=>({}),show:async()=>true,index:async revision=>({revision,board:'stamp',tickets})
+    })}});
+    await settle();
+    get('tabs').children[1].onclick();
+    await settle();
+    const picker=get('handoffTarget');
+    picker.selectedOptions=[{textContent:target}];
+    assert.equal(get('jobBrief').hidden,false);
+    get('jobBrief').onclick();
+    await settle();
+    assert.equal(picker.value,target);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].target,'copy-brief');
+    assert.equal(calls[0].ref,'ticket:Books');
+    assert.equal(get('briefText').value,'Sample');
+    if(pref==='off'){assert.equal(get('openBrief').hidden,true);continue;}
+    get('briefText').value='Reviewed';
+    get('briefText').oninput();
+    get('openBrief').onclick();
+    await settle();
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].reviewed,'Reviewed');
+    assert.equal(calls[1].target,target==='grok-build'?'cursor':target);
+  }
+  console.log('Ticket handoff passed · copy-only default, desktop preferences and reviewed text');
+}
+
 async function openCards(){
+  await handoffPreview();
   const states=['todo','waiting','hold'];
   const items=states.map((status,i)=>({...item,id:i+1,status}));
   syntheticTab(async (url,request)=>reply(JSON.parse(request.body).action==='detail'?
