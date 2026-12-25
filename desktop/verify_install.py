@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as isolated:
 
 
 TEAM = "ABCDE12345"
-BUILD = "2.0.0"
+BUILD = "2.0.2"
 
 
 def make_bundle(app, version, number, identifier):

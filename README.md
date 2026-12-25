@@ -1,180 +1,231 @@
+<img src="packaging/icon-192.png" alt="DANDORI daruma" width="76" align="right">
+
 # DANDORI (段取り)
 
-<img src="packaging/icon-192.png" alt="The DANDORI daruma" width="84">
+**A desktop workspace for the work between meetings.** Open Today to see what needs your attention, who owes you a reply and what to say on the next call. You can start with a single local task. Connect a delivery board when you need ticket history, prepared replies, bilingual scripts and milestones.
 
-**2.0.0 · Daruma Preview** brings tasks, replies, reviews and meeting records
-together in Today. Pick Delivery, Engineering or Custom and work locally
-without a model account. Choose the sources and AI tools you actually use.
+**Stable download · 2.0.1 · Build 10**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.0.1/DANDORI-2.0.1-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.0.1)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
 
-DANDORI’s original code and documentation are available under the [MIT License](LICENSE).
-You can use, change and redistribute them with the license notice. Third-party
-components retain their own terms. Private workspaces and provider data are excluded.
+![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-### Start here
+*This guide previews version 2.0.2 (build 11) on this branch. The stable download above still uses the earlier meeting list. Screenshots show a fictional library book drive. Follow job #48 from the first draft to the morning meeting and the delivery milestone.*
 
-- **Desktop preview** · Launch DANDORI Preview, select a role, then add your first task. A Mac with a registered DANDORI service reopens that desk. A fresh installation uses private application storage.
-- **Existing delivery desk** · The standalone v2 preview opens Today with a searchable queue beside the selected job. Use Meeting scripts for talking points and Q&A, or Milestones for progress and linked tickets. Your delivery board stays authoritative. Mark done changes the job. Archive in Today only hides the mirrored item. An already running older desk keeps its original interface.
-- **Connections** · Use a team OAuth profile and explicitly preview a read before enabling it. See [connector setup](CONNECTORS.md) for supported data shapes, scopes and manual configuration. Verify each account and feature on the target tenant.
-- **Updates** · Open Settings → App updates. The standalone preview requires a manual replacement. See [desktop release and transfer](packaging/RELEASE.md) for signed Mac and Windows update channels.
-- **AI** · Claude Code can answer questions on a selected record using an approved model credential. Other assistants receive a reviewable copy. To allow a supported MCP client read-only access, explicitly enable sharing and run `python3 core/mcp_server.py --workspace-only` or the desktop executable with `--mcp --workspace-only`.
-- **Privacy** · Personal notes are excluded from the AI preview. Backups are private local files. Use the encrypted transfer command when moving to another machine. Exit the app from Settings to stop the local server.
+[Install](#install) · [First launch](#first-launch) · [Today](#today) · [Meeting scripts](#meeting-scripts) · [Week](#week) · [Milestones](#milestones) · [Connections](#connections) · [AI and privacy](#ai-and-privacy) · [Updates and backups](#updates-and-backups) · [Troubleshooting](#troubleshooting)
 
-### Native rewrite in progress
+## Install
 
-[The Tauri 2 desktop build](desktop/README.md) opens the editable Today
-workspace. Rust runs the loopback server, validates connections and OAuth
-callbacks, schedules sync, and stores the workspace. It also handles concurrent
-board merges, individual job edits, ticket projections and AI review checks.
-Rust also handles native credential storage and workspace transfer records.
-The Python host still runs Full desk rendering, client hooks, some application
-commands, agent orchestration and transfer encryption.
-Existing managed desks retain a single service. See the
-[release checks](packaging/RELEASE.md) before switching that service to Rust.
+**This repository publishes the signed Mac app and the Sparkle update feed.**
 
-Settings → Theme includes all nine original themes. On an existing
-delivery desk, Today follows its saved theme until you choose a different
-one. Closing Settings without saving restores the previous choice.
+### New Mac installation
 
-### Working in Today
+1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.0.1-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
+2. Double-click the ZIP in Finder. Drag **DANDORI.app** into Applications, then launch it from there. Keep the installed copy in one place so that your Dock shortcut continues to work.
+3. Confirm that you see **Make DANDORI yours** or your existing workspace. Open the gear and scroll to **App updates** to check the installed version.
 
-- **Start the day** with Briefing when a brief exists for today. Due today also includes overdue work, follow-ups and holds to revisit. A job behind an open prerequisite stays in Open.
-- **Track a job** by entering its number or ticket name. Red means it is yours, blue means waiting, amber means on hold, green means sent or done and grey means dropped. The next follow-up and owner appear in the queue.
-- **Prepare a meeting** from Meeting scripts. Choose a ticket to switch between Japanese, English and both. Furigana controls the readings. Copy takes the spoken lines only. Team huddles and programme rollups have separate views. Meeting notes links to the sources recorded on the board.
-- **Review a draft** before pasting it into the intended destination. Mark as posted records a message you already posted. It can move the job to Waiting. Undo is available briefly.
-- **Check freshness** by selecting the sync status in the header. Check for changes starts a delivery check. Use the gear for Settings → Connections to reconnect a provider. A saved view can be out of date during an interruption.
-- **Use an assistant** from the selected job, draft or script. Copy brief creates a portable handoff. Opening a desktop assistant can give it access to local project context. Only use an approved destination.
-- **Week** groups meetings, notes, follow-ups and milestones by workday. Open a job directly or check which notes still need review. Suggested days are labelled separately from deadlines.
-- **Open Full desk** for the original views and advanced delivery controls.
+The signed app includes its runtime. Local tasks work without a separate Python installation, a company account or an AI subscription. Your organisation may require extra setup for its data sources.
 
-### Delivery desk
+### Already running a delivery desk?
 
-The original delivery workflow keeps My Work and What I Say together. It
-checks Asana, Slack, Calendar and meeting notes, drafts replies for review,
-and keeps every job on one permanent number until it closes. The following
-sections describe that workflow and its original Mac setup.
+If a registered Mac service owns your desk, the native window attaches to it. **Settings → Connections → Open full delivery desk** opens the existing delivery interface on the same board. You can move between the two views without copying your tickets.
 
-![DANDORI desk: morning brief, weekly strip, and numbered to-do list](.github/DANDORI.png)
+- Save edits and make a backup before upgrading. Leave the registered checkout, client directory and service in place.
+- Opening a new window leaves the managed engine at its current version. To upgrade both, follow [Switch a managed Mac to the signed release](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release) with the matching source and signed app.
+- Confirm that a familiar job number, its history and the last sync time still appear. Keep the previous build as an inactive rollback copy. Keep only one scheduler for the workspace.
 
-### What you actually get
+**Windows and development builds** have a separate [build and test guide](desktop/README.md). The download above is the signed Mac release.
 
-- **Focus and Find.** Focus brings the to-do list to the top. Today only keeps due work and chases on that list. Both choices reset when you reopen the page. Press `/` and type an item number or words from its title. Exact job numbers come first, including full-width digits.
-- **Automatic checks.** Checks run every 15 minutes by default on weekdays from 08:00 to 20:00 in your configured timezone. The open page updates changed sections in place, leaving a card you are editing alone until you finish. Open the sync menu to see the last verified check, next check and latest changes.
-- **Meeting notes.** Calendar runs hourly from 07:00 to 20:00 on weekdays. After a work meeting, it checks for notes after about two minutes, then every five minutes for the first half-hour and every 15 minutes for up to two hours. New notes bring the next incremental check forward. The Mac must be awake and Google connected.
-- **Quiet alerts.** Settings → Updates controls count-only macOS alerts for ticket changes and new meeting notes. Routine checks are silent.
-- **Drafts ready to paste, with instant `Ask / Revise`.** Client language for the client, English for Kraken. Need a draft shorter, sharper, or softer? Click **`+ Ask / Revise`** right on the card for an in-place edit with 1-click **`Undo`**.
-- **Choose an AI app.** Open the focused job in Grok Build, Claude Code, Claude Desktop or Codex. Review and edit the text before sharing it with ChatGPT or another assistant.
-- **Your standup script (`What I say`).** Written in your house style before the room, with a pre-standup briefing, running order, and meeting notes folded back into the board after the call ends.
-- **Automatic Asana Status on your tickets.** When a ticket is assigned to you and the work moves forward, DANDORI updates its Asana Status dropdown so you don't forget.
+## First launch
 
-![Ticket card with Kraken build progress, numbered path to closing, and inline Ask / Revise](.github/card.png)
+![The welcome screen offers Delivery, Engineering and Custom profiles, theme selection and an optional assistant.](.github/guide/setup.png)
 
-![What I say view: pre-standup briefing, running order, and spoken script](.github/standup.png)
+1. Choose **Delivery** for commitments and replies, **Engineering** for issues and reviews, or **Custom** to start with tasks. A role sets preferences. Connecting an account and granting access are separate steps.
+2. Choose a theme and, optionally, a name and preferred assistant. **No AI** works for tasks and connected reads. You can change these choices later.
+3. Open **Sync and privacy** to set the check interval, Mac notifications, quiet hours and assistant access. Leave sharing off unless you intend to let an assistant read Today.
+4. Select **Start using Today**, then **＋ New task**. Try “Confirm the pickup window”. Select it to add a private note and save it.
 
----
+A fresh workspace starts with Today. **Meeting scripts**, **Week** and **Milestones** appear with a delivery board. If your team uses the Asana and Slack desk, go to **Settings → Set up the Asana and Slack delivery desk**. For individual sources, use [Connections](#connections).
 
-## 🚀 Install
+In **Settings → Theme**, preview Light, Dark, Plain, Kraken, Ukiyo-e, Ai 藍, Sakura 桜, Christmas, Koke 苔, Sumi 墨 or Yoru 夜. System follows the OS. On an existing desk, **Follow delivery desk** keeps its saved appearance. Select **Save settings** to keep a change.
 
-Check three things first:
-- [ ] Kraken Mac with **Zscaler** connected
-- [ ] **1Password** app signed in
-- [ ] Access to **[hub.ai.ktl.net](https://hub.ai.ktl.net)**
+## Today
 
-Grab a coffee (~15 minutes, mostly clicking "Approve" in browser tabs).
+### Decide what to work on
 
-### Option A: Signed Mac app
+Start with **Due today** to see overdue delivery jobs, replies to chase and holds to revisit. **Open** keeps the rest of the work visible, including jobs that depend on another step. If a morning brief is available, **Briefing** links its highlights back to the work.
 
-1. Open [Releases](https://github.com/KonichiValue/DANDORI/releases). Under **Assets**, look for `DANDORI-<version>-notarized.zip`.
-2. If no signed ZIP appears, ask the maintainer. Skip older disk images, installer packages and GitHub source archives.
-3. Unzip it, drag **DANDORI.app** to **Applications**, then open it. Keep macOS security settings unchanged.
-4. If macOS blocks the app, stop and share the warning and version with your IT team.
+The coloured text above each title gives the job number, ticket and status. The selected card has a matching edge. Each status also has a written label.
 
-DANDORI needs Python 3.9 or newer. Setup uses `~/Projects/DANDORI`. Back up existing work before switching from a source checkout.
+| Status | What it means | What to do next |
+| --- | --- | --- |
+| Red · To do | The next action is yours. | Open the checklist or review a draft. |
+| Blue · Waiting | Someone else owes you a reply. | Check the owner and follow-up date. Choose **Back to me** when the work returns. |
+| Amber · On hold | The work is paused. | Check the reason and revisit date before resuming. |
+| Green · Done or Sent | The action is complete. | Find it in **Closed** and use **Reopen** if needed. |
+| Grey · Dropped | The action is no longer needed. | Check the history before reopening it. |
 
-### Option B: One line in Terminal
+Use **Updates** to see unread changes. **Mark … shown as seen** applies to the visible results, up to 500 at once. It leaves hidden items and later replies unread. Search for a ticket title, a source or a job number such as `#48`. An exact number rises to the top.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/KonichiValue/DANDORI/main/bootstrap.sh | zsh
+### Follow a ticket without losing your place
+
+Select a job in the left column. Its ticket opens on the right with four tabs.
+
+| Tab | What to look for |
+| --- | --- |
+| **Overview** | Current position, draft, checklist, dependencies and other jobs on the ticket. |
+| **Script** | What to say, the meeting it belongs to and likely questions. |
+| **Timeline** | Recent activity and links back to the evidence. |
+| **Milestones** | The larger outcome, current phase and linked work. |
+
+In the example, job #48 has three steps. Check off the box count, read the driver draft and choose **Copy**. Review the destination and send it yourself. **Mark as posted** records the message after you have sent it. Choose **Waiting on…** to name the person you need to hear from.
+
+**Mark done** closes the job on the delivery board. **Private notes → Archive** hides the item in Today and leaves the delivery job open. If a newer edit arrives while you’re writing, keep your draft, choose **See latest** and compare before saving. Use **Undo** when offered.
+
+Use **Settings → Connections → Open full delivery desk** for the original **My Work**, **What I Say**, detailed draft revision and delivery-specific controls. This is also where to check the wider context before sending a reply.
+
+## Meeting scripts
+
+### Pick a meeting
+
+![The Library check-in is selected. Four numbered tickets share one reading pane, with the first update highlighted.](.github/guide/meeting.png)
+
+Open **Meeting scripts → Upcoming**. Each prepared meeting has a card with its date, start time and the number of updates. Choose **Library check-in** at 10:30 to see the four tickets for that call. The 14:00 volunteer orientation has its own card. Search by meeting name, ticket reference or title.
+
+- **Upcoming** includes meetings in progress. The list starts with the earliest meeting. The main script follows the prepared speaking order. Team huddles show internal blockers and requests, while programme rollups use the cross-team talking points.
+- **All tickets** includes tickets without a script. Open a ticket to check its timeline, actions and milestones. **Meeting notes** links to the saved sources when available.
+- **Archive** shows past meetings, newest first. A meeting moves here at its scheduled end. If there is no length, the desk uses the configured standup length or 30 minutes. Date-only entries move at the end of the day. The local workspace retains prepared copies for up to 180 days after the meeting. Older meetings may have source notes only.
+
+Drag a tab or focus it and press **Option + ←** or **Option + →** on Mac. This works for the main views, Today filters, meeting filters and ticket tabs. DANDORI saves the order on this device. The speaking order stays the same.
+
+### During the call
+
+Use **Next →** or select a numbered ticket to move the highlight. Choose **日本語**, **English** or **Both** when translations are available. **Furigana** toggles the readings above kanji. **Copy script** copies just that ticket’s spoken lines. In the example, the first sentence confirms that the library can take all 120 books. The next explains who will confirm the pickup time. **Questions & answers** stays folded until someone asks.
+
+![All tickets includes the Books script, the changed Posters ticket and two tickets that still need scripts.](.github/guide/agenda.png)
+
+- **Review changes** means activity has moved on since the script was prepared. Open **Ticket ↗ → Timeline**. Use **Update scripts** when the delivery assistant is configured. The earlier wording is folded in the meeting and copying is disabled until you have a current script.
+- **Confirm meeting** means the date and time do not identify a unique slot. Check the calendar before speaking. A cancelled slot is marked **Cancelled**. Neither allows one-click copying from the meeting.
+
+## Week
+
+![Week in the Ai theme shows Monday’s two meetings, calendar links and the two jobs to follow up.](.github/guide/week.png)
+
+Pick a weekday to see meetings, notes, follow-ups and milestone targets together. **Previous week**, **This week** and **Next week** change the five-day view. Search by meeting name, date, ticket or job number.
+
+Use **Join**, **Calendar** or **Open notes** when the event supplies a link. A ticket reference opens its context. A job number takes you back to the action in Today. **Suggested day** is a planning hint. **Calendar unverified** means the displayed schedule may be incomplete.
+
+## Milestones
+
+![Autumn reading week is on track with two of four phases complete. The current delivery phase links to jobs 48 and 47.](.github/guide/milestones.png)
+
+Select a milestone to check the owner, target date, intended outcome and current phase. The example shows two of four phases complete. The third phase depends on pickup and route confirmation. Select **#48** or **#47** to work on the specific blocker, or open a linked ticket for its history.
+
+A phase count measures progress toward the milestone. A checklist count measures progress within one job. Completing a step on #48 can leave the delivery phase open while #47 still needs a reply.
+
+## Connections
+
+There are two ways for records to reach Today. **Add a source** connects a specific read tool to your workspace. **Delivery connections** checks access for a configured delivery desk. If the desk already brings in the work you need, start by checking its connections.
+
+### Add a read-only source
+
+1. Open **Settings → Connections → Add a source**. If your team has already provisioned an account, choose it. Otherwise, use **Open connections folder**, add the approved OAuth profile and select **Find new servers**. Managed devices may hide the folder action.
+2. Choose **Sign in** and finish consent in your browser. Check the provider, account and requested permissions. Use a separate account ID for a second tenant.
+3. Choose a team connection or **Find read tools**. Pick the service, read tool and feature. For a manual mapping, check the tool arguments and result fields against the [connector examples](CONNECTORS.md).
+4. Select **Preview records**. Confirm the scope and sample before choosing **Connect this source**. Repeat for each feature you want to read.
+
+A Calendar connection and a meeting-notes connection can have different permissions. A successful calendar preview alone cannot establish access to the transcript. Which providers and tools appear depends on your team’s configuration.
+
+### Repair a delivery connection
+
+![Delivery connections in Settings shows four ready services and a Reconnect action for Google. The signed Mac update controls are below.](.github/guide/connections.png)
+
+1. Open **Settings → Connections → Delivery connections** and choose **Test connections**. Check the individual rows as well as the ready count.
+2. Use **Reconnect** on the affected row, or **Log in** for a database replica. Complete the request with the intended account. If a browser tab does not appear, use **Continue sign-in** when offered.
+3. Return to DANDORI. The sign-in controls stay disabled while approval is pending. Wait for the check to finish and verify that the row has a check mark. In the example, only Google needs attention.
+4. Open the sync status in the header and choose **Check for changes**. Confirm the new check time. If a service still reports missing access, check the account and permissions before starting another request.
+
+### How freshness works
+
+**Settings → Sync and privacy** lets you check connected sources every 2, 5, 15 or 30 minutes, or manually. The delivery desk also has its own schedule. Its default is a check every 15 minutes on weekdays from 08:00 to 20:00 in the configured time zone. The device needs to be awake and the service running.
+
+Routine checks look for changes since the last verified read. A source can require a fresh read if its checkpoint expires. A failed check leaves the saved view available and marks the gap. Open the header status to see coverage, new updates and meeting notes. New notes can bring the next check forward.
+
+A call can finish before its transcript arrives. If the notes are still pending, check **Week** for the event and the time of the last calendar read. Give the source time to publish the notes before preparing another script.
+
+## AI and privacy
+
+![A job brief ready to edit, with Codex selected as the destination.](.github/guide/handoff.png)
+
+- **Ask about an item.** Choose an assistant in Settings. On a supported record, enter a question and choose **Review evidence**. Check the text and source before copying or asking Claude Code. Private notes stay out of the item preview.
+- **Work on this ticket.** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **No AI** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Review with AI** beside the draft.
+- **Choose the context.** Use **Selected job** for one task, **Whole ticket** for related open work, **Meeting script** for speaking lines or **Selected draft** for a specific reply. Only relevant choices are enabled. Review the text and remove anything unnecessary. If the board or preferences change, reopen the preview before sharing.
+- **Choose the destination.** Select **Grok Build / Cursor**, **Claude Desktop**, **Claude Code** or **Codex**, then use **Open in…**. DANDORI saves the reviewed text in a private local file and gives the app instructions to read it. If opening fails, copy the brief or the file instructions. For **ChatGPT**, copy the text, open ChatGPT and paste it into a new chat. Your choice here leaves the default assistant unchanged.
+- **Check access.** A desktop assistant may have access to other project files and may send data to its provider. Use an approved assistant. The local preview excludes private Today notes.
+- **Share Today through MCP only when needed.** Enable the option under **Sync and privacy** with an assistant selected. A supported client can use `python3 core/mcp_server.py --workspace-only` from the matching checkout. The read-only view includes source summaries and excludes private notes. Turn sharing off when finished.
+
+Drafts stay drafts until you post them in the intended service. **Mark as posted** records your action locally. A configured delivery workflow can separately update the Status field on assigned Asana tickets. Check your team’s settings before enabling that automation.
+
+Keep client folders, connector credentials, screenshots of live work, exports and backups out of Git. Report issues with fictional records or redacted examples. Never put access tokens or client secrets in a connection profile, issue or tool argument.
+
+## Updates and backups
+
+| Situation | How to handle it |
+| --- | --- |
+| Signed standalone Mac app | In **Settings → App updates**, enable **Check automatically** or choose **Check for updates**. Review the release and save any open drafts before restarting. |
+| Registered Mac service | The update notice tells you when a release is available. Use the [managed upgrade procedure](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release) so the app and service agree on the build. |
+| Development or preview build | Check the mode shown in Settings. A build without a signed feed requires manual replacement. |
+| Local recovery | Choose **Settings → Back up locally**. Keep the backup private. A recovery copy and a portable export serve different purposes. |
+
+**Moving to another computer?** Read [Moving work to a new computer](packaging/RELEASE.md#moving-work-to-a-new-computer) first. Quit DANDORI on both machines, export to a new encrypted file and store its key separately. Restore before first launch on an empty target. Keep the old installation paused while you verify the board, job numbers and notes. Reconnect accounts and explicitly re-enable sync, AI and sharing.
+
+The export includes the current delivery board, local tasks, notes and presentation preferences. Provider grants, external caches, client configuration, executable plugins and historical backups stay on the original machine.
+
+## Keyboard shortcuts
+
+| Action | Mac | Windows desktop |
+| --- | --- | --- |
+| Today | ⌘1 | Ctrl+1 |
+| Meeting scripts | ⌘2 | Ctrl+2 |
+| Milestones | ⌘3 | Ctrl+3 |
+| Week | ⌘4 | Ctrl+4 |
+| Find work | ⌘K or `/` | Ctrl+K or `/` |
+| Sync status | ⌘⇧U | Ctrl+Shift+U |
+| Settings | ⌘, | Ctrl+, |
+| New task | `N` | `N` |
+| Move through results | ↑ / ↓ | ↑ / ↓ |
+| Back to list | Esc | Esc |
+
+Close open dialogs first. Single-key shortcuts work outside text fields. Delivery shortcuts require the corresponding view.
+
+## Troubleshooting
+
+| What you see | What to check |
+| --- | --- |
+| The download seems to disappear | Check Downloads for an extracted **DANDORI.app**. Move it to Applications and open that copy. Use the signed ZIP linked above if you downloaded source code. |
+| macOS blocks the app | Stop and record the warning and version. Confirm that the ZIP came from the release page and ask your administrator to check it. Keep macOS security settings enabled. |
+| A blank workspace instead of your usual tickets | Confirm which app and workspace you opened. Check that the existing service is available before setting up another desk. Avoid starting a second scheduler. |
+| Only Today is visible | Local tasks work before delivery setup. Check **Settings → Connections** and confirm that the intended delivery board is configured. |
+| An item is missing | Clear the search and source filter. Check **Open**, **Closed** and **Archived**. Use **Settings → Connections → Open full delivery desk** to look up the job number. |
+| Several cards have the same colour | Read their status lines. If all are Waiting, all will be blue. Use **Open** to see mixed states when present. |
+| A script is missing from Upcoming | Open **All tickets** and check the slot, cancellation flag and latest ticket activity. |
+| A source says changes are pending | Check the last verified time, finish any browser approval and retry **Check for changes**. An expired grant may require reconnecting the source. |
+| A save conflicts with another change | Preserve your text and reload the latest item before applying the edit. Check whether the earlier edit already landed. |
+| Restart is paused | Save drafts, finish any sign-in and let active checks finish. On a managed Mac, coordinate the service upgrade. |
+
+## For contributors
+
+The native desktop uses Tauri 2. Rust handles the local HTTP service, Today storage, sync scheduling, connection checks, board projections and credential access. Python still handles Full desk rendering, client hooks, some application commands, agent orchestration and transfer encryption.
+
+Start with the [architecture guide](GUIDE.md) and [native build instructions](desktop/README.md). Use a clean checkout and a disposable workspace. With Node and the project’s Python dependencies installed, these checks exercise the UI, connector consent and managed installation logic.
+
+```sh
+node tests/workspace_ui.js
+node tests/ticket_ui.js
+python3 tests/connector_auth_test.py
+python3 desktop/verify_install.py
 ```
 
-(Clones if fresh, updates `core/` in place while preserving `clients/` if already installed.) Or clone directly:
+See [delivery setup fields](core/setup/QUESTIONS.md) for team configuration, [the connector guide](CONNECTORS.md) for approved read tools and [release engineering](packaging/RELEASE.md#native-window-and-managed-service) for packaging, notarization, signed updates and rollback.
 
-```bash
-git clone https://github.com/KonichiValue/DANDORI.git ~/Projects/DANDORI && ~/Projects/DANDORI/install.sh
-```
+## License
 
----
-
-## ✅ Setup
-
-One page, seven green ticks, zero guesswork.
-
-![DANDORI setup wizard](.github/setup.png)
-
-1. **Install Claude Code.** Click the button (downloads over TLS and runs the official installer).
-2. **Connect Kraken's model gateway.** Turn on **Integrate with 1Password CLI** in `1Password -> Settings -> Developer`. Create a key at [litellm.kraken.tech](https://litellm.kraken.tech), save it in your `Employee` vault as `LiteLLM API Key` (field `credential`), and click **Connect gateway**.
-3. **Connect Asana, Slack, Google & Notion.** Enable all four at [hub.ai.ktl.net](https://hub.ai.ktl.net) (**MCP gateway -> My servers**), then click **Connect them** and approve each browser tab.
-4. **Answer the setup questions.** Type your client's name (short code, terminal command, and standup title auto-fill), paste your Asana project link (both modern `/1/.../project/<gid>` and legacy `/0/<gid>` URLs work), and click **Save my answers**.
-5. **Teach it your house style.** Edit your playbook right on the page (and click **Auto-fill Asana & Slack IDs**).
-6. **Install the app.** The Mac app or `install.sh` completes this step.
-7. **Build your board.** Click **Run the first refresh** (5 to 10 minutes while it reads your open world).
-
-Your client settings (`0600` local permissions), house style, scripts, and board live in `clients/<client>/`, which git ignores completely.
-
----
-
-## Working with an AI app
-
-Use the arrow beside a job, draft or speaking card to choose the destination. Each handoff uses a fresh snapshot and flags pending sync or research that predates a ticket change. Preparing it uses no model calls.
-
-- **Grok Build (Cursor), Claude Desktop and Codex** open the workspace or chat with a short pointer to a private local file. Open the folder in the selected app if prompted. If opening fails or links are restricted, paste the copied pointer into a chat with local file access.
-- **Claude Code** starts in Terminal. A recent session for the same job can resume, or fork if still open. Local handoff files and screenshots are eligible for removal after 48 hours on the next desktop handoff.
-- **ChatGPT and Copy brief** show an editable preview. Review confidential text and links before copying. Attach any screenshots separately. Opening ChatGPT opens a blank site without submitting the brief.
-
-Use only destinations approved for the data involved. A local assistant may send what it reads to its model provider. Clients supporting DANDORI’s MCP App can also open `dandori_board` and use `dandori_context` for one job.
-
----
-
-## Manual setup in Terminal
-
-Prefer Terminal over the browser wizard, or running headless? Every step works from the shell:
-
-```bash
-cd ~/Projects/DANDORI
-./install.sh                    # wire CLI, launchd agents, and Cursor/Claude MCP
-./core/scripts/setup-mcp.sh     # connect Asana, Slack, Google, Notion MCPs
-./core/setup.py                 # interactive Q&A for config.json and profile.md
-./core/setup.py --check         # verify config, profile, and credentials
-DANDORI refresh                 # build your first board
-DANDORI check                   # verify syntax, security checks, and board integrity
-```
-
-See [core/setup/QUESTIONS.md](core/setup/QUESTIONS.md) for every field in `config.json`, or [core/setup/INTERVIEW.md](core/setup/INTERVIEW.md) to let an AI chat interview you instead.
-
----
-
-## 🔧 When it sulks
-
-| You see | Do this |
-|---|---|
-| `Permission denied (publickey)` on `git clone` | Use the signed ZIP if available, or use the HTTPS `bootstrap.sh` command above. |
-| A service needs approval | Open **Settings → Connections** and click **Reconnect** next to the service. Approve in your browser. The desk verifies access and checks for missed changes when automatic updates are enabled. |
-| Changes pending | A source check or board update is incomplete. Check **Connections** for a missing approval. **Check now** retries the delta. Full reconciliation runs automatically on first sync, after three days without verified coverage, and weekly. |
-| Database replica expired | Click the sync pill and press **Log in** next to Database replica. |
-| 1Password / credential error | Unlock 1Password and try again. Still stuck? Check step 2 on `/setup` (**#litellm**). |
-| `UNKNOWN_CERTIFICATE_VERIFICATION_ERROR` | Zscaler is doing yoga. Give it 60 seconds to reconnect. |
-| Anything else | Run `DANDORI check` (or `./core/check.py`). Ask in **#claudecode-help** or **#team-ai-foundations-requests**. |
-
-### Updating & Packaging
-
-- **Update to latest:** `~/Projects/DANDORI/bootstrap.sh` (updates `core/` for both git checkouts and `.dmg`/`.pkg` installs, never touches `clients/`).
-- **Local testing only:** `DANDORI package`. Maintainers can [sign and notarize a release](packaging/RELEASE.md).
-- **Deep dive:** Read [GUIDE.md](GUIDE.md) for the architecture and [AGENTS.md](AGENTS.md) for the AI rulebook.
-
----
-
-## 📜 The four laws
-
-1. **Never sends external messages.** Slack, Asana, Notion, and email are strictly draft-only. (Only your own Asana ticket's `Status` dropdown moves automatically if you leave that on.)
-2. **Your board is yours.** Tickets appear because Asana assigns them to you, not because someone shouted in Slack.
-3. **Nothing internal reaches the client.** Story points, queue positions, internal KT links, and engineer names are blocked by automated checks. Ask me how I know.
-4. **Zero personal data in git.** Everything about you and your client stays inside gitignored `clients/<client>/`, and `DANDORI check` fails if anything personal leaks into a tracked file.
+DANDORI’s original code and documentation are available under the [MIT License](LICENSE). Keep the license notice when redistributing them. Third-party components retain their own terms. Private workspaces and provider data are excluded.

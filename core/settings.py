@@ -51,7 +51,7 @@ STATIC = CORE / "static"
 SETUP_DIR = CORE / "setup"
 SCRIPTS = CORE / "scripts"
 
-VERSION = "2.0.0"
+VERSION = "2.0.2"
 VERSION_NAME = "Daruma"
 WORKSPACE_UI = True
 
