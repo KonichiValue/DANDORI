@@ -699,13 +699,16 @@ def _validate_before_save(board: dict) -> None:
         )
 
 
-def save(board: dict, path: Path | None = None) -> None:
+def save(board: dict, path: Path | None = None, *, require_current=False) -> None:
     path = path or BOARD
     owner = _native_writer(path)
     if owner is None:
         _validate_before_save(board)
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked():
+        if require_current and (not isinstance(board, _LoadedBoard) or not path.exists()
+                                or path.read_text(encoding="utf-8") != board._base_text):
+            raise ValueError("The board changed. Reopen the ticket before editing.")
         if isinstance(board, _LoadedBoard):
             base_text = board._base_text
         else:

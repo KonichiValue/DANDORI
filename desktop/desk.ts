@@ -54,7 +54,7 @@ async function inspect(id:number|undefined){
       section.className='draft'
       section.append(text('small',[draft.posted?'Posted':'For review',draft.target].filter(Boolean).join(' · ')))
       for(const body of [draft.japanese,draft.english])if(body)section.append(text('p',body))
-      if(!draft.japanese&&!draft.english)section.append(text('p','Open the full desk for the original format.'))
+      if(!draft.japanese&&!draft.english)section.append(text('p','This draft has no text preview.'))
       detail.append(section)
     }
   }catch{

@@ -43,7 +43,7 @@ The [Rust credential library](vault/README.md) opens the existing Keychain
 or Credential Manager namespace in process. A missing or incompatible library
 prevents native startup before any credential is read.
 
-Python still hosts application routes, Full desk rendering, the shared
+Python still hosts application routes, offline report rendering, the shared
 writer lock, non-Today recovery copies, client plugins,
 timezone conversion, agent orchestration and the Fernet encryption envelope.
 Rust validates, snapshots and restores native transfer records. The Python

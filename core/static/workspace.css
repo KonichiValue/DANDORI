@@ -385,3 +385,13 @@ button[data-sort-group]{-webkit-user-select:none;user-select:none}
   #jobBrief:active,#workActions button:active,#ticket .run-nav button:active{transform:scale(.97)}
   @keyframes tick-in{from{opacity:0;transform:scale(.4) rotate(-30deg)}}
 }
+
+#revisionDialog {width:min(650px,94vw);max-height:90vh;overflow:auto}
+#reviewHistory {max-height:32vh;overflow:auto;overflow-wrap:anywhere}
+#reviewHistory article {border-inline-start:3px solid var(--accent);background:var(--tint);padding:12px 16px;margin:10px 0;border-radius:0 12px 12px 0}
+#reviewHistory p {white-space:pre-wrap;margin:.45rem 0}
+#reviewHistory a {display:block}
+#revisionNotice {color:var(--accent);overflow-wrap:anywhere;flex:1}
+#revisionDialog textarea {resize:vertical;line-height:1.6}
+#targetList details {padding:.6rem;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#ticketTools {justify-content:flex-start;flex-wrap:wrap;margin:8px 0}

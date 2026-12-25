@@ -159,7 +159,7 @@ def _run_update_tasks(tasks_payload: list[dict], wanted_gids: list[str], timeout
     return landed, ""
 
 
-def set_status(ref: str, timeout: int = 120) -> dict:
+def set_status(ref: str, timeout: int = 120, *, expected=None) -> dict:
     """Set one ticket's Status to its status_should (owner-assigned tickets only)."""
     b = B.load()
     t = find(b, str(ref))
@@ -176,6 +176,8 @@ def set_status(ref: str, timeout: int = 120) -> dict:
     if not (field.get("gid") and option and re.fullmatch(r"\d+", gid)):
         return {"error": "the Status field is not set up in config.json (asana.status_field)"}
 
+    if expected is not None and expected != (gid, should):
+        return {"error": "The proposed Asana update changed. Review it again."}
     landed, err = _run_update_tasks(
         [{"task": gid, "custom_fields": {field["gid"]: option}}],
         [gid],

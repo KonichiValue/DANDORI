@@ -103,12 +103,41 @@ class Evidence(unittest.TestCase):
             self.assertEqual(status["unlinked_dm"], 1)
             self.assertNotIn("private", str(status))
 
+    def test_watcher_rearms_on_first_setup(self):
+        import desk_watch
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current = root / "default"
+            current.mkdir()
+            changes = []
+            watcher = desk_watch.DeskWatch(lambda: current, lambda **kw: changes.append(kw))
+            seen = []
+            def observe():
+                nonlocal current
+                seen.append(watcher.directory())
+                if len(seen) == 1:
+                    current = current.rename(root / "selected")
+                    (current / "board.json").write_text("{}")
+                    raise OSError("directory replaced")
+            try:
+                with patch.object(desk_watch.select, "kqueue", create=True), patch.object(watcher, "_native", observe):
+                    watcher._run()
+                self.assertEqual(seen, [root / "default", root / "selected"])
+                self.assertEqual(changes, [{"board_changed": True}])
+            finally:
+                watcher.reader.close()
+                watcher.writer.close()
+
     def test_editor_acknowledgements_out_of_order(self):
         tab = "sample-test-tab"
         release_updates.editor(tab, True, 3)
         release_updates.editor(tab, False, 2)
         self.assertIn(tab, release_updates._editors)
         release_updates.editor(tab, False, 4)
+        release_updates.editor(tab, True, 3)
+        release_updates.editor(tab, True, 4)
+        release_updates.editor(tab, True)
         self.assertNotIn(tab, release_updates._editors)
 
 

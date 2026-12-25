@@ -82,16 +82,20 @@ class DeskWatch:
             os.close(fd)
 
     def _run(self):
-        if hasattr(select, "kqueue"):
-            try:
-                self._native()
-                return
-            except OSError:
-                pass
-        # One cheap metadata sample for all clients on other platforms.
+        native = hasattr(select, "kqueue")
         while not self.closed.is_set():
-            self._check()
-            self.closed.wait(1 if self.previous[0] is not None else 5)
+            if native:
+                try:
+                    self._native()
+                    return
+                except OSError:
+                    # First setup can rename or replace the watched directory.
+                    # Poll during the gap, then arm a fresh vnode descriptor.
+                    self._check()
+                    self.closed.wait(0.5)
+            else:
+                self._check()
+                self.closed.wait(1 if self.previous[0] is not None else 5)
 
     def wait(self, after, timeout=15):
         if type(after) is not int or not 0 <= after < 2**63:
