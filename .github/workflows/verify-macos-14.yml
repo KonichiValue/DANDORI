@@ -9,12 +9,10 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 8
     steps:
-      - name: Read only the two pinned GitHub release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Download the latest feed and package anonymously
         run: |
-          gh api -H 'Accept: application/octet-stream' repos/KonichiValue/DANDORI/releases/assets/938898817 > app.zip
-          gh api -H 'Accept: application/octet-stream' repos/KonichiValue/DANDORI/releases/assets/938898819 > appcast.xml
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' https://github.com/KonichiValue/DANDORI/releases/latest/download/dandori-appcast.xml -o appcast.xml
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' https://github.com/KonichiValue/DANDORI/releases/download/v2.0.4/DANDORI-2.0.4-notarized.zip -o app.zip
       - name: Check exact bytes, stapled ticket and Developer ID
         run: |
           shasum -a 256 -c - <<'SUMS'
