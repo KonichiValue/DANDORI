@@ -8,9 +8,9 @@
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-**New in 2.0.4 · Build 14**
+**In this source tree · 2.0.5 · Build 15**
 
-See what changed on a ticket, follow the work blocking it and open the script for one meeting. Edit drafts, check sync coverage and review Asana updates directly in Today. Standalone Mac users can choose **Settings → App updates → Check for updates**.
+Today shows the latest ticket changes alongside the job state, Asana status, assignee and due date. Open a saved reply or request a draft for an active to-do. The download above stays on 2.0.4 until the next public release.
 
 *The screenshots follow a fictional library book drive. Start with job #48, confirm the collection with the driver and take the update into the morning meeting.*
 
@@ -43,7 +43,7 @@ A registered Mac service continues to own the board. The native window opens Tod
 ![The welcome screen offers Delivery, Engineering and Custom profiles, theme selection and an optional assistant.](.github/guide/setup.png)
 
 1. Choose **Delivery** for commitments and replies, **Engineering** for issues and reviews, or **Custom** to start with tasks. A role sets preferences. Connecting an account and granting access are separate steps.
-2. Choose a theme and, optionally, a name and preferred assistant. **No AI** works for tasks and connected reads. You can change these choices later.
+2. Choose a theme and, optionally, a name and **Default app for briefs**. **Copy only** turns off item AI. The separate delivery assistant remains available through **Ask DANDORI**. You can change these choices later.
 3. Open **Sync and privacy** to set the check interval, Mac notifications, quiet hours and assistant access. Leave sharing off unless you intend to let an assistant read Today.
 4. Select **Start using Today**, then **＋ New task**. Try “Confirm the pickup window”. Select it to add a private note and save it.
 
@@ -80,17 +80,19 @@ Select a job in the left column. Its ticket opens on the right with four tabs.
 | **Timeline** | Recent activity and links back to the evidence. |
 | **Milestones** | The larger outcome, current phase and linked work. |
 
-In the example, job #48 has three steps. Check off the box count, read the driver draft and choose **Copy**. Review the destination and send it yourself. **Mark as posted** records the message after you have sent it. Choose **Waiting on…** to name the person you need to hear from.
+In the example, job #48 has three steps. Check off the box count, choose **View draft** and review the driver message. **Copy message** copies the original language. **Copy translation** copies the reading version. Open the destination link when available. Review the destination and send it yourself. **Mark as posted** records the message after you have sent it. Choose **Waiting on…** to name the person you need to hear from.
 
 **Mark done** closes the job on the delivery board. **Private notes → Archive** hides the item in Today and leaves the delivery job open. If a newer edit arrives while you’re writing, keep your draft, choose **See latest** and compare before saving. Use **Undo** when offered.
 
-Choose **Today → My Work** for one card per active ticket on the connected board. Due actions come first, followed by recently changed tickets. **Tracking** keeps tickets with no open action in view. A completed ticket stays visible while you have unfinished work on it. Open a card for the full checklist, timeline, milestones or **Work on this ticket**.
+Choose **Today → My Work** for one card per active ticket on the connected board. Due actions come first, followed by recently changed tickets. **Tracking** keeps tickets with no open action in view. A completed ticket stays visible while you have unfinished work on it. Open a card for the full checklist, timeline, milestones or **Share brief…**.
 
 ### Edit and review without leaving Today
 
-- **Edit draft** saves the original languages locally. Keep readings such as `{本|ほん}` when changing Japanese text. **Undo edit** restores the prior wording while the item is unchanged. A conflicting edit leaves your text available to copy.
-- **Ask or revise** opens the delivery assistant for a job, ticket walkthrough, meeting script or draft. Choose a model, add an optional screenshot and review the scope before submitting. The assistant can change board content. A saved conversation stays attached to its subject. Use **Clear conversation** to forget it.
-- **Review Asana status** previews an eligible change on an assigned ticket. Confirm the exact change to update Asana or cancel to leave it alone. **Posted and close** records a message you already sent.
+- **Updates** shows unread items. Select one to see the recorded changes and open its timeline. If there is no comparison, the card shows the current summary or latest activity.
+- **Request a draft…** opens an editable instruction on an active to-do without a saved draft. Review it and choose **Ask DANDORI**. The preview can read evidence and suggest a reply. It cannot change the job or send the message. A held draft stays available for review until the hold clears.
+- **Edit or share draft → Edit draft** saves the original languages locally. Keep readings such as `{本|ほん}` when changing Japanese text. **Undo edit** restores the prior wording while the item is unchanged. A conflicting edit leaves your text available to copy.
+- **Ask DANDORI** opens the delivery assistant for a job, ticket walkthrough, meeting script or draft. Choose a model, add an optional screenshot and review the scope before submitting. The assistant can change board content. A saved conversation stays attached to its subject. Use **Clear conversation** to forget it.
+- **Change Asana status to…** previews an eligible change on an assigned ticket. Confirm the exact change to update Asana or cancel to leave it alone. **Posted and close** records a message you already sent.
 - **Settings → Connections → View sync coverage** lists the sources and scan schedule. **Edit delivery setup** opens the configuration form.
 
 ## Meeting scripts
@@ -179,7 +181,7 @@ A call can finish before its transcript arrives. If the notes are still pending,
 ![A job brief ready to edit, with Codex selected as the destination.](.github/guide/handoff.png)
 
 - **Ask about an item.** Choose an assistant in Settings. On a supported record, enter a question and choose **Review evidence**. Check the text and source before copying or asking Claude Code. Private notes stay out of the item preview.
-- **Work on this ticket.** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **No AI** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Review with AI** beside the draft.
+- **Share brief…** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **Copy only** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Edit or share draft → Share draft brief…**.
 - **Choose the context.** Use **Selected job** for one task, **Whole ticket** for related open work, **Meeting script** for speaking lines or **Selected draft** for a specific reply. Only relevant choices are enabled. Review the text and remove anything unnecessary. If the board or preferences change, reopen the preview before sharing.
 - **Choose the destination.** Select **Grok Build / Cursor**, **Claude Desktop**, **Claude Code** or **Codex**, then use **Open in…**. DANDORI saves the reviewed text in a private local file and gives the app instructions to read it. If opening fails, copy the brief or the file instructions. For **ChatGPT**, copy the text, open ChatGPT and paste it into a new chat. Your choice here leaves the default assistant unchanged.
 - **Check access.** A desktop assistant may have access to other project files and may send data to its provider. Use an approved assistant. The local preview excludes private Today notes.

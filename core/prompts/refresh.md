@@ -651,6 +651,12 @@ to post it: set the draft's `step` to that step's number (1 is the first) when
 the step does not name the draft's recipient or say "draft N" itself.
 `audit.py` flags a step that names `tick.py`.
 
+For each message the owner owes now, include a paste-ready draft. Set its
+`target` to the recipient and destination, and its `link` to the verified
+HTTPS URL of that exact Asana task, Slack thread or required form. Check it
+again when revising the draft. If the destination is uncertain, omit `link`
+and flag the gap rather than guessing. Never send it or bypass a hold.
+
 **A draft is either the message the owner would send now, or it is gone.** The
 work view is only worth trusting if nothing on it is left over, so read every
 `draft` still on the ticket against what you have just found. If the thread

@@ -120,7 +120,6 @@ main{position:relative;flex:1;display:flex;flex-direction:column;width:min(100%,
 #pulse button[data-active=true]{color:var(--accent);background:var(--tint)}
 #otherMoves{margin:0}
 #otherMoves[open]{flex-basis:100%}
-#jobBrief{margin-top:10px;color:var(--accent)}
 #briefNote{font-size:14px}
 
 /* Match Lab's list-to-reading width ratio. A minimum height keeps the
@@ -143,6 +142,8 @@ button.item{display:block;width:100%;padding:15px 20px;margin:0;background:trans
 .item .rowMeta{margin-bottom:5px}
 .rowCopy,.rowSub{display:block}
 .rowCopy strong{font-size:15px;font-weight:590}
+.rowChange{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;
+  margin:6px 0;font-size:13px;line-height:1.48;font-weight:520;color:var(--accent)}
 .rowSub{margin-top:4px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:13px;color:var(--muted)}
 .fresh .rowMeta:before{content:"";display:inline-block;width:7px;height:7px;vertical-align:1px;background:var(--accent);border-radius:50%;margin-right:7px}
 #empty,#hint{text-align:center;padding:clamp(28px,8vh,72px) 18px}
@@ -357,9 +358,6 @@ dialog #message{position:sticky;left:auto;transform:none;bottom:0;margin-top:12p
   background:var(--primary);color:var(--on-primary);border-color:transparent;box-shadow:var(--shadow)}
 #detailTabs button[aria-pressed=true]{background:var(--tint)}
 button[data-sort-group]{-webkit-user-select:none;user-select:none}
-#jobBrief,#jobBrief:hover {margin:2px 0 5px;background:var(--tint);color:var(--accent);
-  border:1px solid color-mix(in srgb,var(--accent) 32%,var(--line))}
-#jobBrief:hover {border-color:var(--accent)}
 #briefDialog textarea{font-size:14px;line-height:1.55;min-height:120px;height:34vh}
 #briefDialog label{display:block;margin-bottom:12px}
 #briefDialog .pair{gap:14px}
@@ -394,4 +392,24 @@ button[data-sort-group]{-webkit-user-select:none;user-select:none}
 #revisionNotice {color:var(--accent);overflow-wrap:anywhere;flex:1}
 #revisionDialog textarea {resize:vertical;line-height:1.6}
 #targetList details {padding:.6rem;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
-#ticketTools {justify-content:flex-start;flex-wrap:wrap;margin:8px 0}
+#ticketFields,#ticketTags {display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+#ticketFields {margin:6px 0 12px;gap:8px 12px;font-size:13px}
+#ticketTags {flex:1 1 230px;min-width:0}
+#ticketTags span {max-width:100%;overflow-wrap:anywhere;padding:3px 9px;border-radius:10px;line-height:1.45;font-size:12px;font-weight:600;
+  color:var(--status,var(--fg));background:color-mix(in srgb,currentColor 9%,var(--paper))}
+#ticketLink {align-self:flex-start;padding-top:2px}
+#ticketLink:empty {display:none}
+#ticketTools {justify-content:flex-start;flex-wrap:wrap;margin:10px 0;gap:7px}
+#ticketTools button,#statusReview,#changeSummary button {padding:7px 10px;font-size:13px}
+#jumpDraft {color:var(--accent);background:var(--tint)}
+#changeSummary {margin:12px 0;padding:11px 14px;background:var(--tint);
+  border-inline-start:3px solid var(--accent);border-radius:0 10px 10px 0;font-size:14px}
+#changeSummary strong,#changeSummary small {display:block}
+#changeSummary strong {font-size:13px;color:var(--accent)}
+#changeSummary p {color:var(--fg);margin:5px 0}
+#changeSummary button {margin:5px 0 0;padding:2px 0;background:transparent;border:none;color:var(--accent)}
+#changeSummary a {margin-right:12px;font-size:13px}
+#drafts .draftDestination {margin-top:6px}
+#drafts .line {gap:7px}
+#drafts details details {border:0;padding:4px 0}
+#drafts details details summary {font-size:13px;color:var(--muted);margin-bottom:6px}

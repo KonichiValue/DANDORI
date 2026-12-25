@@ -465,6 +465,43 @@ async function connectionCheck(){
   console.log('Connection check passed · sign-in control survives health polling');
 }
 
+async function ticketControls(older=false){
+  const at='2026-12-25T12:30:00Z';
+  const job={id:'17',state:'waiting',waits_on:{who:'Client'},title:'Check dates'};
+  const ticket={ref:'Review',status:'In progress',priority:'High',jobs:[job],asana_url:'https://app.asana.com/0/123/456'};
+  const record={...item,source:'desk',job:job.id,seen:0,stamp:Date.parse(at)/1000+(older?120:0)};
+  const state={...snapshot(),items:[record],legacy:true,deliveryRevision:'test',lastChange:{at}};
+  const calls=[];
+  const window={innerWidth:900};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../core/static/ticket.js'),'utf8'),{window,URL,document:context.document});
+  const {link}=window.DandoriTicket({});
+  window.DandoriTicket=()=>({link,clear(){},index:async revision=>({revision,board:'board',tickets:[ticket]}),
+    async show({onTicket}){onTicket(ticket,job);return true;}});
+  syntheticTab(async(url,request)=>{
+    const {action}=JSON.parse(request.body);
+    calls.push(action);
+    if(action==='detail')return reply({...record,note:''});
+    if(action==='activity')return reply({recent:[{ref:ticket.ref,at,lines:['Date changed','Client requested Monday']}]});
+    return reply(state);
+  },{window});
+  await settle();
+  assert.equal(get('statusReview').hidden,true);
+  assert.equal(get('jumpDraft').hidden,true);
+  assert.equal(get('ticketLink').children[0].href,ticket.asana_url);
+  assert.deepEqual(get('ticketTags').children.map(n=>n.textContent),['Waiting','Asana: In progress','Priority: High']);
+  ticket.status_target='Ready for review';
+  get('seeChanges').onclick();
+  await settle();
+  assert.equal(get('statusReview').hidden,false);
+  assert.match(get('statusReview').textContent,/Ready for review/);
+  assert.equal(get('changeSummary').children.some(n=>n.textContent==='Client requested Monday'),!older);
+  assert.equal(calls.filter(a=>a==='activity').length,1);
+  assert.ok(!calls.includes('asana'));
+  get('ai').value='off';get('ai').onchange();
+  assert.match(get('aiHint').textContent,/Copy only/);
+  console.log('Ticket controls passed · tags, destination, eligible status action, receipt and assistant settings');
+}
+
 async function meetingQueue(){
   const window={innerWidth:900};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../core/static/ticket.js'),'utf8'),{window});
@@ -534,7 +571,9 @@ async function handoffPreview(){
       const record=snapshot();
       return reply({...record,prefs:{...record.prefs,ai:pref},legacy:true,deliveryRevision:'guard'});
     },{location:{hash:'#meeting'},window:{innerWidth:900,DandoriTicket:()=>({
-      clear(){},meetingSlot:()=>({}),show:async()=>true,index:async revision=>({revision,board:'stamp',tickets})
+      clear(){},meetingSlot:()=>({}),link(){},
+    show:async({onTicket})=>{onTicket(tickets[0],tickets[0].jobs[0]);return true;},
+    index:async revision=>({revision,board:'stamp',tickets})
     })}});
     await settle();
     get('tabs').children[1].onclick();
@@ -576,7 +615,9 @@ async function reviewInPlace(){
     if(a.action==='detail')return reply({...job,note:'',drafts:[{number:1,en:'First draft'}]});
     return reply({...snapshot(),items:[job],legacy:true,deliveryRevision:'guard'});
   },{confirm:()=>approved,location:{hash:'#job-12-draft-1'},window:{innerWidth:900,DandoriTicket:()=>({
-    clear(){},meetingSlot:()=>({}),show:async()=>true,index:async revision=>({revision,board:'stamp',tickets})
+    clear(){},meetingSlot:()=>({}),link(){},
+    show:async({onTicket})=>{onTicket(tickets[0],tickets[0].jobs[0]);return true;},
+    index:async revision=>({revision,board:'stamp',tickets})
   })}});
   await settle();
   assert.equal(get('ticketTools').hidden,false);
@@ -586,7 +627,7 @@ async function reviewInPlace(){
   approved=true;
   get('statusReview').onclick();await settle();
   assert.equal(requests.filter(a=>a.expectedStatus==='Review'&&a.gid==='17').length,1);
-  const actions=get('drafts').children[0].children.at(-1);
+  const actions=get('drafts').children[0].children.find(n=>n.children[0]?.textContent==='Edit or share draft').children[1];
   actions.children.find(x=>x.textContent==='Edit draft').onclick();await settle();
   assert.equal(get('enText').value,'First draft');
   get('enText').value='Local change';
@@ -808,7 +849,7 @@ async function stalePreview(){
   console.log('Preview isolation passed · ignored stale sample after switching accounts');
 }
 
-run().then(weekNavigation).then(protectDraft).then(()=>nativeWake()).then(()=>nativeWake(true))
+run().then(()=>ticketControls()).then(()=>ticketControls(true)).then(weekNavigation).then(protectDraft).then(()=>nativeWake()).then(()=>nativeWake(true))
   .then(receipts).then(recoverView).then(visibility).then(detailRecovery).then(connectionCheck).then(deliveryConsent).then(meetingQueue).then(openCards).then(racingIndex)
   .then(reconnectSource).then(stalePreview).then(nativeUpdates)
   .catch(err=>{console.error('FAIL',err);process.exitCode=1;});

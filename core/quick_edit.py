@@ -416,6 +416,7 @@ def _call_llm(
     images: list | None = None,
     extra_blocks: list[dict] | None = None,
     allow_tools: bool = True,
+    preview_only: bool = False,
 ) -> tuple[str, str]:
     """Return `(raw_text, error)`.
 
@@ -438,6 +439,11 @@ def _call_llm(
 
     if allow_tools:
         cmd = kind.command(model_id, effort=agent.effort_for("ask"), job="ask")
+        if preview_only:
+            # Keep evidence readers, but exclude shell, file changes and board actions.
+            cmd[cmd.index("--tools") + 1] = "Read,Glob,Grep,ToolSearch"
+            for name in ("Bash", "Write", "Edit", "NotebookEdit", "TodoWrite"):
+                cmd += ["--disallowedTools", name]
         cmd += ["--output-format", "stream-json", "--verbose"]
         if img_blocks:
             cmd += ["--input-format", "stream-json"]
@@ -570,6 +576,7 @@ def _ask_json(
     model_id: str,
     images: list | None = None,
     extra_blocks: list[dict] | None = None,
+    preview_only: bool = False,
 ) -> tuple[dict | None, str]:
     """`_call_llm` plus parsing. Returns `(parsed, error)`.
 
@@ -578,7 +585,8 @@ def _ask_json(
     with no images, and the model returns the same content as valid JSON. The
     raw reply is kept in `logs/quick-edit-unparsed.log` so the next failure can
     be read rather than guessed at."""
-    raw, err = _call_llm(system_prompt, user_prompt, model_id, images=images, extra_blocks=extra_blocks, allow_tools=True)
+    raw, err = _call_llm(system_prompt, user_prompt, model_id, images=images, extra_blocks=extra_blocks, allow_tools=True,
+                         preview_only=preview_only)
     if err:
         return None, err
     parsed = _parse_json_obj(raw)
@@ -948,9 +956,11 @@ def _record(body: dict, code: int, reply: dict, tier: str) -> dict:
         "summary": str(reply.get("summary") or reply.get("error") or "").strip()[:2000],
     }
     if action == "answer":
-        for k in ("answer_html", "answer_text", "flow", "files", "suggested_prompt"):
+        for k in ("answer_html", "answer_text", "flow", "files", "suggested_prompt", "reply_preview"):
             if reply.get(k):
                 turn[k] = reply[k]
+    if "reply_preview" in turn:
+        turn["preview_revision"] = body.get("deliveryRevision")
     if action == "edit" and reply.get("undo_id"):
         turn["undo_id"] = reply["undo_id"]
     with _hist_lock:
@@ -1056,20 +1066,39 @@ def _ask_or_answer(
     *,
     default_item_id: str | None = None,
     edit_predicate=None,
+    reply_job=None,
+    preview_only=False,
 ) -> tuple[dict | None, tuple[int, dict] | None]:
     """Run `_ask_json`, apply any `tick`, and return either `(parsed, None)` for an edit
     or `(None, (status, response))` for an error or answer."""
     ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
     board_before = _board_mtime()
-    parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs)
+    parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs,
+                            preview_only=preview_only)
     if err:
         return None, (502, {"error": err})
+    if preview_only and (parsed.get("action") != "answer" or parsed.get("tick")):
+        return None, (409, {"error": "The assistant proposed an edit. No changes were made. Request a new draft."})
     if parsed.get("tick") and _board_mtime() == board_before:
         _apply_tick(parsed.get("tick"), default_item_id=default_item_id)
     board_changed = _board_mtime() != board_before
     is_edit = edit_predicate(parsed) if edit_predicate else (parsed.get("action") != "answer")
+    if preview_only and board_changed:
+        return None, (409, {"error": "This job changed. Reopen it before requesting a new draft."})
     if not is_edit:
         resp = _format_answer_response(parsed, ticket)
+        # A preview belongs to this answer, never to the posted-message workflow.
+        # Only offer a destination already recorded on the job or ticket.
+        message = parsed.get("reply_text")
+        if (reply_job and not board_changed and reply_job.get("state", "todo") == "todo"
+                and not reply_job.get("hold") and isinstance(message, str) and message.strip()):
+            destinations = [reply_job.get("link"), ticket.get("asana_url")]
+            destinations.extend(t.get("url") for t in ticket.get("threads") or [] if isinstance(t, dict))
+            link = parsed.get("reply_link")
+            if not isinstance(link, str) or not link.startswith("https://"):
+                link = ""
+            resp["reply_preview"] = {"text": message.strip(),
+                                     "link": link if link in destinations else ""}
         if board_changed:
             resp["reload"] = True
         return None, (200, resp)
@@ -1365,28 +1394,47 @@ def _edit_job(b: dict, req: dict) -> tuple[int, dict]:
     ticket, item = B.by_id(b, item_id)
     if not ticket or not item:
         return 404, {"error": f"no job matching {ref}"}
+    preview_only = req.get("preview_only", False)
+    if preview_only and (item.get("state", "todo") != "todo" or item.get("hold")):
+        return 409, {"error": "Request a reply only for an active to-do."}
     ctx = {
         "ticket": _ticket_context(ticket, b),
         "focused_job_id": item.get("id"),
+        "job_link": item.get("link"),
+        "hold": item.get("hold"),
     }
     u_prompt = (
         f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
         + (f"Earlier exchange:\n{req['prior']}\n\n" if req["prior"] else "")
         + req["quote_block"]
         + f"Owner's request on Job {item_id}:\n{req['instruction']}\n\n"
-        + "Default to `action: \"answer\"` when the owner asks a question or asks you to walk through how to do a step. "
-        + "Set `action: \"edit\"` only when the owner asks to update/simplify `steps` or `where_it_stands` on the board.\n"
-        + "Return ONLY valid JSON:\n{\n"
-        + '  "action": "answer" or "edit",\n'
-        + '  "summary": "When action==\'edit\': 1-sentence summary of what you edited",\n'
-        + '  "where_it_stands": "Optional updated status string when action==\'edit\'",\n'
-        + '  "steps": ["Optional updated list of actionable steps when action==\'edit\'"],\n'
-        + ANSWER_SCHEMA_FIELDS + "\n}"
     )
+    if preview_only:
+        u_prompt += (
+            'Return JSON with "action":"answer" and "headline" explaining whether a reply is owed. '
+            'Only when a reply is owed, include "reply_text" in the recipient’s language, with no '
+            'commentary or placeholders. Include "reply_link" only for an exact verified URL from '
+            'the context. Never change a job, post a message or return a tick.'
+        )
+    else:
+        u_prompt += (
+            "Default to `action: \"answer\"` when the owner asks a question or asks you to walk through how to do a step. "
+            + "Set `action: \"edit\"` only when the owner asks to update/simplify `steps` or `where_it_stands` on the board.\n"
+            + "Return ONLY valid JSON:\n{\n"
+            + '  "action": "answer" or "edit",\n'
+            + '  "summary": "When action==\'edit\': 1-sentence summary of what you edited",\n'
+            + '  "where_it_stands": "Optional updated status string when action==\'edit\'",\n'
+            + '  "steps": ["Optional updated list of actionable steps when action==\'edit\'"],\n'
+            + '  "reply_text": "Only for a requested draft, action answer, when a reply is owed now. Check live evidence and holds first. Put only the paste-ready message in the recipient’s language here, no commentary, translation or placeholders. Otherwise omit and explain in the answer.",\n'
+            + '  "reply_link": "For reply_text, the exact matching job_link, asana_url or thread URL from context. Omit if uncertain.",\n'
+            + ANSWER_SCHEMA_FIELDS + "\n}"
+        )
     parsed, early = _ask_or_answer(
         req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
         default_item_id=str(item_id),
+        preview_only=preview_only,
         edit_predicate=lambda p: p.get("action") == "edit",
+        reply_job=item,
     )
     if early is not None:
         return early
@@ -1485,12 +1533,18 @@ def _run(body: dict) -> tuple[int, dict]:
     except OSError:
         profile_txt = ""
 
-    sys_prompt = (
-        "You are DANDORI's senior inline assistant and surgical editor.\n"
-        "You have live read-only access to ALL the same tools as DANDORI's refresher: Asana (`mcp__asana__*`), Slack (`mcp__slack__*`), Google Drive/Gmail/Calendar/Sheets (`mcp__google__*`), Notion (`mcp__notion__*`), Miro (when configured), the read-only replica DB (when configured), and local repo/codebase files (`Read`, `Grep`, `Glob`, `Bash`).\n"
-        "- NEVER say you cannot see Asana, Slack, Drive, Notion, or the database after the last sweep: when the owner asks whether a comment was already posted, whether someone replied, or what the latest status is, CHECK THE LIVE SOURCE WITH YOUR TOOLS before answering.\n"
-        "- Never send external messages (Asana, Slack, Notion, email). You MAY update DANDORI's own board status.\n"
-        "- Status updates: if the owner tells you something, asks you to check something, or your live check shows a job's status has changed (for example: the draft was already posted in Asana or Slack, the task is finished, the ball moved to someone else, a reply arrived making it the owner's again, or the task is no longer needed), update the job's status right away. Either run `./core/tick.py` via `Bash` OR return the `tick` object in your JSON reply, and state clearly in your answer what you moved and why. Remember: posting a message that expects a reply moves the job to `waiting` (`-w <who>` or `--draft <k>`), while work where nothing comes back closes as `done`.\n"
+    preview_only = body.get("previewOnly") is True
+    if preview_only and kind != "job":
+        return 400, {"error": "Choose a job for a reply preview."}
+    sys_prompt = ("Read evidence only. Never send or edit anything. Prepare a reply for review.\n"
+                  if preview_only else (
+            "You are DANDORI's senior inline assistant and surgical editor.\n"
+            "You have live read-only access to ALL the same tools as DANDORI's refresher: Asana (`mcp__asana__*`), Slack (`mcp__slack__*`), Google Drive/Gmail/Calendar/Sheets (`mcp__google__*`), Notion (`mcp__notion__*`), Miro (when configured), the read-only replica DB (when configured), and local repo/codebase files (`Read`, `Grep`, `Glob`, `Bash`).\n"
+            "- NEVER say you cannot see Asana, Slack, Drive, Notion, or the database after the last sweep: when the owner asks whether a comment was already posted, whether someone replied, or what the latest status is, CHECK THE LIVE SOURCE WITH YOUR TOOLS before answering.\n"
+            "- Never send external messages (Asana, Slack, Notion, email). You MAY update DANDORI's own board status.\n"
+            "- Status updates: if the owner tells you something, asks you to check something, or your live check shows a job's status has changed (for example: the draft was already posted in Asana or Slack, the task is finished, the ball moved to someone else, a reply arrived making it the owner's again, or the task is no longer needed), update the job's status right away. Either run `./core/tick.py` via `Bash` OR return the `tick` object in your JSON reply, and state clearly in your answer what you moved and why. Remember: posting a message that expects a reply moves the job to `waiting` (`-w <who>` or `--draft <k>`), while work where nothing comes back closes as `done`.\n"
+    ))
+    sys_prompt += (
         "Follow ALL house-style, domain, and confidentiality rules in the owner's profile below:\n"
         "- Never use em dashes (—) in any output.\n"
         "- Never include AI disclaimers such as '※AIを使って…' unless explicitly asked.\n"
@@ -1519,5 +1573,6 @@ def _run(body: dict) -> tuple[int, dict]:
         "sys_prompt": sys_prompt,
         "quote_block": quote_block,
         "baseline_problems": baseline_problems,
+        "preview_only": preview_only,
     }
     return handler(b, req)

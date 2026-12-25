@@ -320,6 +320,8 @@ fn ticket(
     row["done"] = json!(jobs.iter().filter(|j| !open(text(&j["state"]))).count());
     row["jobs"] = Value::Array(jobs);
     if full {
+        row["asana"] = pick(asana, "status status_should assignee completed section due_on");
+        row["build_stage"] = json!(text(&t["internal_ticket"]["build"]["stage"]));
         row["closes_when"] = list(&t["closes_when"], "what who state note");
         row["terms"] = list(&t["terms"], "term say means source_url");
         events.sort_by_key(|e| std::cmp::Reverse(when(e)));

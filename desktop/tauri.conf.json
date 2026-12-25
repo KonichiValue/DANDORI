@@ -1,6 +1,6 @@
 {
   "productName": "DANDORI Lab",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "identifier": "app.dandori.lab",
   "build": { "frontendDist": "ui" },
   "app": {

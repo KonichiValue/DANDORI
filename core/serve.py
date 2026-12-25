@@ -633,6 +633,8 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
         prior_status = posted_status = None
         before = {fld: copy.deepcopy(item.get(fld)) for fld in TICK_FIELDS if fld in item}
         if verb == "posted":
+            if item.get("state") == "hold":
+                return 409, {"error": "This job is on hold. Review the hold before recording a message."}
             drafts = board.drafts(item)
             if not 1 <= int(k) <= len(drafts) or not board.unsent(drafts[int(k) - 1]):
                 return 409, {"error": "that draft is no longer open. Reload to see the latest ticket."}

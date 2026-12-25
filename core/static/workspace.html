@@ -65,11 +65,17 @@
 </section>
 <article id="detail" hidden tabindex="-1" aria-labelledby="headline">
 <div class="line"><small id="origin"></small><button class="plain" id="backToList">Back to list</button></div>
-<h2 id="headline"></h2><p id="when"></p><a id="link" target="_blank" rel="noopener noreferrer" hidden>View original ↗</a>
-<div class="line" id="ticketTools" hidden>
-<button id="reviseTicket">Ask or revise</button><button id="statusReview">Review Asana status</button>
+<div id="ticketFields" hidden>
+<div id="ticketTags"></div><span id="ticketLink"></span>
+<button id="statusReview" hidden></button>
 </div>
-<button id="jobBrief" class="plain" hidden>Work on this ticket</button>
+<h2 id="headline"></h2><p id="when"></p><a id="link" target="_blank" rel="noopener noreferrer" hidden>View original ↗</a>
+<section id="changeSummary" aria-label="Update details" hidden></section>
+<div class="line" id="ticketTools" hidden>
+<button id="reviseTicket" aria-haspopup="dialog" title="Ask a question or edit this board with the delivery assistant">Ask DANDORI</button>
+<button id="jobBrief" aria-haspopup="dialog" title="Preview and copy context or open it in another app">Share brief…</button>
+<button id="jumpDraft" hidden></button>
+</div>
 <div id="detailTabs" role="group" aria-label="Ticket details" hidden></div>
 <pre id="evidence"></pre>
 <div id="ticket" hidden></div>
@@ -111,8 +117,8 @@
 <div id="reviewHistory" aria-live="polite"></div>
 <label>Question or revision<textarea id="reviewPrompt" maxlength="4000" rows="3" placeholder="Check the latest reply or shorten this draft…"></textarea></label>
 <label>Optional screenshot<input id="reviewImage" type="file" accept="image/jpeg,image/png,image/webp"></label>
-<p class="muted">Your configured delivery assistant receives the ticket, relevant board context, prior conversation and evidence. It can check sources and edit this board. Review changes before posting.</p>
-<div class="line"><button id="forgetReview">Clear conversation</button><button class="primary" id="submitReview">Ask or revise</button></div>
+<p id="reviewHelp" class="muted">Your configured delivery assistant receives the ticket, relevant board context, prior conversation and evidence. It can check sources and edit this board. Review changes before posting.</p>
+<div class="line"><button id="forgetReview">Clear conversation</button><button class="primary" id="submitReview">Ask DANDORI</button></div>
 </section>
 <div class="line"><p id="revisionNotice" role="status"></p><button id="undoRevision" hidden>Undo edit</button></div>
 </dialog>
@@ -149,7 +155,7 @@
 <label><input type="radio" name="role" value="ce"><b>Engineering</b><span>Issues &amp; reviews</span></label>
 <label><input type="radio" name="role" value="custom"><b>Custom</b><span>Start with tasks</span></label></fieldset>
 <div class="pair"><label>Your name <input id="name" maxlength="80" placeholder="Optional"></label>
-<label>Preferred assistant<select id="ai"><option value="off">No AI</option><option value="claude-code">Claude Code · Ask</option>
+<label>Default app for briefs<select id="ai" aria-describedby="aiHint"><option value="off">Copy only · item AI off</option><option value="claude-code">Claude Code · Ask</option>
 <option value="claude-desktop">Claude Desktop</option><option value="chatgpt">ChatGPT</option><option value="codex">Codex</option><option value="grok-build">Grok Build</option><option value="cursor">Cursor</option></select></label></div>
 <p class="muted" id="aiHint">No messages are sent automatically.</p>
 <details id="more"><summary>Sync and privacy</summary>

@@ -143,6 +143,8 @@ def _ticket(ticket, data, states, script, today, full):
                has_script=scripted, stale=scripted and (not built or when < today or changed))
     if full:
         row.update(_pick(ticket, "asana_url where_it_stands"))
+        row["asana"] = _pick(asana, "status status_should assignee completed section due_on")
+        row["build_stage"] = _text(_obj(_obj(ticket.get("internal_ticket")).get("build")).get("stage"))
         row["closes_when"] = _list(ticket.get("closes_when"), "what who state note")
         row["terms"] = _list(ticket.get("terms"), "term say means source_url")
         row["events"] = [_pick(e, "on at who what so_what where source_url")

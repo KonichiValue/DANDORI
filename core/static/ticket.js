@@ -76,6 +76,7 @@
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
       parent.append(a);
+      return a;
     } catch { /* An invalid source is text only. */ }
   }
   function progress(parent,done,total,noun) {
@@ -736,7 +737,7 @@
         }
         const actions=el('div','run-actions');
         if(!locked&&entry.ref&&ticketsByRef.has(entry.ref)&&onHandoff)
-          actions.append(button('Work on this ticket',()=>onHandoff(entry.ref,revision,meeting.kind),'tk-go'));
+          actions.append(button('Share ticket brief…',()=>onHandoff(entry.ref,revision,meeting.kind),'tk-go'));
         if(!locked&&!entry.stale&&window.navigator?.clipboard?.writeText)
           actions.append(button('Copy script',async()=>{
             const words=rows(entry.blocks).flatMap(block=>rows(block.lines))
@@ -823,6 +824,7 @@
         if (currentIndex!==data) throw Error(changed);
         const job = ticket && rows(ticket.jobs).find(j=>text(j.id)===jobId);
         if (!day && brief===undefined && !milestone && (jobId && !job || !ticket && mode!=='meeting')) throw Error(changed);
+        if (ticket) options.onTicket?.(ticket,job);
         const linked = data.milestones.filter(m=>milestone ? milestone===m.id : rows(ticket?.milestones).includes(m.id));
         if (milestone && !linked.length) throw Error('This milestone is no longer on the board.');
         // Unrelated delivery edits can move the board revision without changing
@@ -858,7 +860,7 @@
           if (ticket) wave(pane,ticket.builds);
         } else if (mode==='timeline') timeline(pane,ticket,job);
         else overview(pane,ticket,job);
-        if (ticket) link(pane,ticket.asana_url,'View ticket');
+        if (ticket && !options.onTicket) link(pane,ticket.asana_url,'View ticket');
         const step = document.activeElement?.dataset?.step;
         if (same) {
           const opened = new Set(Array.from(root.querySelectorAll('details[open]'),d=>d.dataset.fold));
@@ -891,6 +893,6 @@
         if (run===sequence) root.removeAttribute('aria-busy');
       }
     }
-    return {show,clear,index,japanese,plain,meetingSlot};
+    return {show,clear,index,japanese,plain,meetingSlot,link};
   };
 })();

@@ -330,7 +330,10 @@ fn preview(board: &Value, remote: &str, revision: &str) -> Result<Value> {
                     } else {
                         &draft["body"]
                     };
-                    let mut row = json!({"number":n+1,"target":draft["target"],"en":body,"ja":draft["body_ja"]});
+                    let mut row = json!({
+                        "number":n+1, "target":draft["target"], "link":draft["link"],
+                        "language":draft["language"], "en":body, "ja":draft["body_ja"]
+                    });
                     if truthy(&draft["body_ruby"]) {
                         row["ruby"] = draft["body_ruby"].clone();
                     }
@@ -479,7 +482,10 @@ mod tests {
     fn detail_discloses_only_requested_current_drafts() -> Result<()> {
         let db = Connection::open_in_memory()?;
         crate::init(&db)?;
-        let req = request("a", None, &example());
+        let mut source = example();
+        source["tickets"][0]["items"][0]["drafts"][1]["link"] = json!("https://example.org/reply");
+        source["tickets"][0]["items"][0]["drafts"][1]["language"] = json!("ja");
+        let req = request("a", None, &source);
         shadow(&db, &req)?;
         assert_eq!(unpack(&db)?, req["raw"].as_str().unwrap().as_bytes());
         let brief = detail(&db, &json!({"item":1}))?;
@@ -495,7 +501,7 @@ mod tests {
         let item = detail(&db, &json!({"item":1,"with_drafts":true,"signature":"a"}))?;
         assert_eq!(
             item["drafts"],
-            json!([{"number":2,"target":"A","en":"Please check.","ja":"確認ください。"}])
+            json!([{"number":2,"target":"A","link":"https://example.org/reply","language":"ja","en":"Please check.","ja":"確認ください。"}])
         );
         let waiting = detail(&db, &json!({"item":2,"with_drafts":true,"signature":"a"}))?;
         assert!(waiting.get("drafts").is_none());
