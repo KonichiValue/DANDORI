@@ -620,6 +620,9 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
                 serve.invalidate_render_cache()
                 render.invalidate_prefs_cache()
                 settings.invalidate_prefs_cache()
+                # Release the native worker before TemporaryDirectory tries
+                # to remove its SQLite files. Windows locks open databases.
+                serve.workspace_app.shutdown()
     return bad
 
 
