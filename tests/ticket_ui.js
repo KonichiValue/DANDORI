@@ -157,10 +157,10 @@ async function run() {
   await click('Focus');
   assert.equal(all('section')[0].parent.dataset.focused,'false');
   assert.equal(all('section')[1].attributes['aria-current'],'true');
-  await click('Work on this ticket');
+  await click('Share ticket brief…');
   assert.deepEqual(events.pop(),['T1',version,'main']);
   await ui.show({...slot,archive:true});
-  assert.doesNotMatch(root.textContent,/Work on this ticket|Copy script|Review changes/);
+  assert.doesNotMatch(root.textContent,/Share ticket brief…|Copy script|Review changes/);
   await ui.show({...initial,mode:'meeting'});
   const original=root.children[0];
   original.querySelectorAll('details')[0].open=true;

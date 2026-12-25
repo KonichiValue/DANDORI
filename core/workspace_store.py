@@ -563,7 +563,8 @@ class Store:
                     raw = db.execute("SELECT data FROM shadow WHERE id=1").fetchone()[0]
                     _, job = board.by_id(json.loads(zlib.decompress(raw)), r["remote"])
                     data["drafts"] = [
-                        dict(number=n, target=d.get("target"), en=d.get("body_en") or d.get("body"),
+                        dict(number=n, target=d.get("target"), link=d.get("link"), language=d.get("language"),
+                             en=d.get("body_en") or d.get("body"),
                              ja=d.get("body_ja"), **({"ruby": d["body_ruby"]} if d.get("body_ruby") else {}))
                         for n, d in enumerate(board.drafts(job), 1) if board.unsent(d)
                     ]

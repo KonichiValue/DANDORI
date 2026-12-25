@@ -58,6 +58,15 @@ class PostedSync(unittest.TestCase):
         self.full.assert_not_called()
         return reply
 
+    def test_held_job_cannot_record_a_post(self):
+        self.item.update(state="hold", hold={"until": "2026-02-01", "why": "Wait"})
+        board.save(self.data)
+        before = board.BOARD.read_bytes()
+        code, result = serve.tick_from_page(dict(verb="posted", n=1, draft=1, close=True))
+        self.assertEqual(code, 409)
+        self.assertIn("hold", result["error"])
+        self.assertEqual(board.BOARD.read_bytes(), before)
+
     def test_compact_move_is_guarded_and_skips_legacy_views(self):
         def revision():
             return board.BOARD.read_bytes().hex()

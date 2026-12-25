@@ -161,7 +161,9 @@ class Workspace(unittest.TestCase):
         t["items"][1]["steps_done"] = {"確認":"2026-10-24 12:30"}
         t["items"][1]["after"] = 3
         t["items"][2]["after"] = 8
-        t["items"][2]["draft"] = {"target":"Review", "body_ruby":"{下書|したが}き", "extra":"PRIVATE"}
+        destination = "https://example.org/reply"
+        t["items"][2]["draft"] = {"target":"Review", "body_ruby":"{下書|したが}き", "link":destination, "extra":"PRIVATE"}
+        t.setdefault("asana", {}).update(assignee="Alex", section="Review", due_on="2099-01-01", completed=False)
         fixture.write_text(json.dumps(data))
         index = app.command({"action":"delivery"})
         state = app.command({"action":"state"})
@@ -179,6 +181,8 @@ class Workspace(unittest.TestCase):
         def read(ref):
             return app.command({"action":"delivery", "ref":ref, "revision":index["revision"]})["ticket"]
         active = read("READ-GAP")
+        self.assertEqual((active["assignee"], active["section"], active["due_on"]), ("Alex","Review","2099-01-01"))
+        self.assertNotIn("asana", active)
         self.assertTrue(active["stale"])
         self.assertEqual(active["events"][0]["what"], "Newest")
         self.assertEqual(active["milestones"], ["release"])
@@ -191,6 +195,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(active["jobs"][1]["after"], "3")
         self.assertEqual(active["jobs"][2]["after"], "")
         quiet = read("QUIET")
+        self.assertFalse(quiet["status_target"])
         self.assertEqual(quiet["prep"]["script"][0]["lines"][0]["ja_ruby"], "{確認|かくにん}します")
         self.assertEqual(quiet["milestones"], ["release"])
         for secret in ("PRIVATE","OTHER-WAVE","{確認|かくにん}します","{下書|したが}き"):
@@ -198,7 +203,10 @@ class Workspace(unittest.TestCase):
         for secret in ("Newest","When?","Wave 1"):
             self.assertNotIn(secret, str(index))
         item = next(i for i in state["items"] if i["job"] == "5")
-        self.assertEqual(app.command({"action":"detail","id":item["id"]})["drafts"][0]["ruby"],"{下書|したが}き")
+        draft = app.command({"action":"detail","id":item["id"]})["drafts"][0]
+        self.assertEqual(draft["ruby"],"{下書|したが}き")
+        self.assertEqual(draft["link"], destination)
+        self.assertNotIn(destination, str(index)+str(state)+str(active))
         self.assertEqual(app.dispatch({"action":"delivery","ref":"missing"})[0],409)
         self.assertEqual(app.dispatch({"action":"delivery","ref":[]})[0],400)
         data["milestones"][0]["status"]="at-risk"
@@ -534,6 +542,42 @@ class Workspace(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             jobs = list(pool.map(self.s.claim,[400]*6))
         self.assertEqual(sum(x is not None for x in jobs),1)
+
+    def test_preview_cannot_tick_edit_or_return_text_after_board_changes(self):
+        import quick_edit
+        task = {"id": 7, "state": "todo"}
+        def check(answer, times):
+            with patch.object(quick_edit, "_ask_json", return_value=(answer, None)) as model, \
+                    patch.object(quick_edit, "_board_mtime", side_effect=times), \
+                    patch.object(quick_edit, "_apply_tick") as tick:
+                parsed, (status, data) = quick_edit._ask_or_answer(
+                    "", "", "", [{}], {"items": [task]}, reply_job=task, preview_only=True)
+                self.assertTrue(model.call_args.kwargs["preview_only"])
+                tick.assert_not_called()
+                self.assertIsNone(parsed)
+                self.assertEqual(status, 409)
+                self.assertNotIn("reply_preview", data)
+        check(dict(action="edit", steps=["Moved"]), [1])
+        check(dict(action="answer", tick={"mode": "done"}), [1])
+        check(dict(action="answer", reply_text="Old draft"), [1, 2])
+
+    def test_reply_preview_is_separate_from_explanation_and_never_guesses_a_destination(self):
+        import quick_edit
+        task = {"id": 7, "state": "todo"}
+        url = "https://example.org/task"
+        ticket = {"asana_url": url, "items": [task]}
+        answer = dict(action="answer", headline="Review before sending.", reply_text="Hello.", reply_link=url)
+        def preview():
+            with patch.object(quick_edit, "_ask_json", return_value=(answer, None)):
+                _, (code, result) = quick_edit._ask_or_answer("", "", "", [{}], ticket, reply_job=task)
+            self.assertEqual(code, 200)
+            return result.get("reply_preview")
+        self.assertEqual(preview(), {"text": "Hello.", "link": url})
+        answer["reply_link"] = "https://example.org/another-task"
+        self.assertEqual(preview()["link"], "")
+        for state in ("hold", "waiting", "done"):
+            task["state"] = state
+            self.assertIsNone(preview())
 
     def test_draft_only_delta_is_private_and_invalidates_open_edit(self):
         import board

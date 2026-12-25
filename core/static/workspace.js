@@ -303,6 +303,36 @@
   function progress(row){
     return row.total ? row.done+' of '+row.total+' complete' : '';
   }
+  // The sync receipt is ticket-wide, not a claim that every sibling job changed.
+  // Fetch the bounded history only while reading Updates, not on every poll.
+  const changes=new Map();
+  let changesAt='', changesRequest=0;
+  function loadChanges(){
+    const at=state.legacy && state.lastChange?.at;
+    if(!at){changesAt='';changes.clear();return;}
+    if(at===changesAt)return;
+    changesAt=at;
+    const request=++changesRequest;
+    changes.clear();
+    api('activity').then(data=>{
+      if(request!==changesRequest||changesAt!==at)return;
+      for(const entry of data.recent||[]){
+        if(!entry.removed && entry.lines?.length)changes.set(entry.ref,entry);
+      }
+      if(filter==='Updates')render();
+    }).catch(()=>{if(request===changesRequest&&changesAt===at)changesAt='';});
+  }
+  function updateInfo(item,ref){
+    if(!item || item.done || !fresh(item))return null;
+    const receipt=filter==='Updates' && changes.get(ref);
+    const at=receipt && Date.parse(receipt.at)/1000;
+    // A receipt is the last recorded sweep, not necessarily the latest local edit.
+    if(at && (!item.stamp || at>=item.stamp))return {label:'Latest ticket changes',at,lines:receipt.lines};
+    if(item.delta?.length)return {label:'What changed',at:item.stamp,lines:item.delta};
+    const label=ref && !receipt && state.changeLabels?.[ref];
+    if(label)return {label:'Latest ticket change',lines:[label]};
+    return {label:'Current summary',at:item.stamp,lines:item.summary && item.summary!==item.title?[item.summary]:[]};
+  }
   function jobRow(j,t,item){
     const id=String(j.id), waits=j.state==='waiting'?j.waits_on:null;
     const day=j.action_date;
@@ -311,7 +341,7 @@
       j.action_today?'Today':j.state==='hold'?j.hold?.until:'';
     return {key:'job-'+id,job:id,task:j,item,ref:t.ref,title:j.title||t.title_en||t.ref,
       meta:[jobNumber(id),t.ref,waits?.who?'Waiting on '+waits.who:jobStates[j.state]||j.state],
-      sub:[state.changeLabels?.[t.ref]||"",timing,j.after?'After #'+j.after:'',item?.draft_count?'Draft ready':'',progress(j)],
+      sub:[timing,j.after?'After #'+j.after:'',item?.draft_count?(j.state==='hold'?'Draft on hold':'Draft ready'):'',progress(j)],
       search:[t.title_en,t.title_ja,t.status,j.urgency,item?.summary]};
   }
   function recordRow(item){
@@ -325,15 +355,21 @@
   const statusOf=row=>row.task?.state || (row.item ? row.item.done?'dropped':row.item.status||'todo':'');
   function card(row){
     const b=nodes.get(row.key)||button('',()=>choose(row.key,true).catch(reportDetail));
-    const meta=[row.item && !row.item.done && fresh(row.item)?'New':'',...row.meta].filter(Boolean).join(' · ');
-    const sub=row.sub.filter(Boolean).join(' · ');
+    const info=updateInfo(row.item,row.ref);
+    const meta=[info?'Unread':'',...row.meta].filter(Boolean).join(' · ');
+    const preview=info?.lines[0];
+    const sub=row.sub.filter(s=>s && s!==preview).join(' · ');
     b.dataset.state=statusOf(row);b.dataset.tone=row.tone||'';
-    const sig=JSON.stringify([row.title,meta,sub]);
+    const sig=JSON.stringify([row.title,meta,sub,preview,info?.label,info?.at]);
     if(b.dataset.sig!==sig){
       b.dataset.sig=sig;
       b.className='item'+(row.item && fresh(row.item)?' fresh':'');
       const copy=el('span','','rowCopy');
       copy.append(el('strong',row.title));
+      if(info){
+        const prefix=[info.at?stamp(info.at):'',info.label].filter(Boolean).join(' · ');
+        copy.append(el('span',preview?prefix+': '+preview:'Updated · '+(info.at?stamp(info.at):'See details'),'rowChange'));
+      }
       if(sub)copy.append(el('span',sub,'rowSub'));
       b.replaceChildren(el('small',meta,'rowMeta'),copy);
       nodes.set(row.key,b);
@@ -450,7 +486,7 @@
     const due=all.filter(r=>r.source==='desk'&&!r.done&&jobs.get(String(r.job))?.job.action_today).length;
     const options=mode==='meeting'?['Upcoming','All tickets','Archive']:mode==='milestone'?['All milestones']:
       ['Open',...(desk?.tickets?.length?['My Work']:[]),...(desk?.brief?.lines?.length?['Briefing']:[]),...(due||filter==='Due today'?['Due today']:[]),'To do','Waiting','On hold','Closed','Updates',
-       ...(all.some(r=>!r.done&&r.draft_count)?['Drafts']:[]),'Archived'];
+       ...(desk?.board||all.some(r=>!r.done&&r.draft_count)?['Drafts']:[]),'Archived'];
     if(!options.includes(filter))filter=options[0];
     const bar=$('tabs'), unread=all.filter(r=>!r.done&&fresh(r)).length;
     if(bar.dataset.keys!==options.join()){
@@ -487,6 +523,7 @@
     return unread;
   }
   function workRows(all){
+    if(filter==='Updates')loadChanges();
     if(filter==='My Work'){
       // Show one row per ticket. Its colour follows the most urgent open job,
       // but actions still require choosing a specific job in the overview.
@@ -595,7 +632,7 @@
     if(mode==='work'&&filter==='Due today'){
       rows.sort((a,b)=>(a.task.action_date||state.today).localeCompare(b.task.action_date||state.today));
     }
-    shown=q?rows.filter(r=>[r.title,...r.meta,...r.sub,...r.search].join(' ').normalize('NFKC').toLowerCase().includes(q)):rows;
+    shown=q?rows.filter(r=>[r.title,...r.meta,...r.sub,...r.search,...(updateInfo(r.item,r.ref)?.lines||[])].join(' ').normalize('NFKC').toLowerCase().includes(q)):rows;
     if(/^#?[0-9]+$/.test(q)){
       const exact=shown.findIndex(r=>r.job===q.replace('#',''));
       if(exact>0)shown.unshift(...shown.splice(exact,1));
@@ -624,6 +661,10 @@
     $('empty').hidden=!!shown.length;
     $('emptyTitle').textContent=q?'No matches':mode==='milestone'?'No milestones yet':filter==='Due today'?'You’re caught up for today':filter==='Updates'?'You’ve seen every update':filter==='Closed'?'No closed jobs':'Nothing here yet';
     $('emptyBody').textContent=mode==='work'&&!all.length?'Choose New task or add a connection.':'Try a different view or search.';
+    if(!q && !sourceFilter && filter==='Drafts'){
+      $('emptyTitle').textContent='No pending drafts';
+      $('emptyBody').textContent='Refresh prepares replies when you owe a message. You can also open a to-do and choose Request a draft. Nothing is posted automatically.';
+    }
     if(meetingList&&!q){
       const loading=book?.revision!==desk.revision;
       $('emptyTitle').textContent=bookError||(loading?'Opening meetings…':filter==='Archive'?'No past meetings yet':'No upcoming meetings prepared');
@@ -673,12 +714,24 @@
     const oldBoard=state?.deliveryRevision;
     const sourceIdentity=s=>[s.id,s.generation,s.label,s.feature,s.error].join('|');
     const oldSources=state?.sources.map(sourceIdentity).join();
-    if(data.reset)records.clear();
+    if(data.reset){records.clear();changes.clear();changesAt='';}
     seq=data.seq;
     state=data.reset?{...data}:{...state,...data};
     for(const id of data.removed) records.delete(id);
-    for(const item of data.items) records.set(item.id,item);
-    for(const id of data.seen) if(records.has(id))records.get(id).seen=records.get(id).seq;
+    for(const item of data.items){
+      const old=records.get(item.id);
+      if(old && old.source===item.source && fresh(item)){
+        const delta=[];
+        if(old.status!==item.status)delta.push('Status: '+(jobStates[old.status]||old.status||'Unset')+' → '+(jobStates[item.status]||item.status||'Unset'));
+        if(old.title!==item.title)delta.push('Title: '+old.title+' → '+item.title);
+        if(old.summary!==item.summary)delta.push(item.summary?'Summary: '+item.summary:'Summary cleared');
+        if(old.draft_count!==item.draft_count)delta.push('Pending drafts: '+old.draft_count+' → '+item.draft_count);
+        if(old.date!==item.date)delta.push('Date: '+(old.date||'Unset')+' → '+(item.date||'Unset'));
+        if(delta.length)item.delta=delta;
+      }
+      records.set(item.id,item);
+    }
+    for(const id of data.seen) if(records.has(id)){const row=records.get(id);row.seen=row.seq;delete row.delta;}
     if(selected){
       const row=records.get(selected.id);
       if(!row || row.revision!==selected.revision || row.edit!==selected.edit ||
@@ -686,7 +739,8 @@
         activeRequest++;
         invalidatePacket();
         if(!row || row.source!==selected.source){
-          $('drafts').replaceChildren();$('jobBrief').hidden=$('drafts').hidden=$('workActions').hidden=$('assistant').hidden=true;
+          $('drafts').replaceChildren();$('ticketFields').hidden=$('ticketTools').hidden=$('changeSummary').hidden=true;
+          $('drafts').hidden=$('workActions').hidden=$('assistant').hidden=true;
           ticketView.clear();
           $('headline').textContent='Source unavailable';
           $('evidence').textContent='This record is no longer available. Copy any unsaved text before leaving.';
@@ -759,7 +813,7 @@
           state.deskTheme=data.deskTheme;theme();
         }
         const {now,legacyCheck,legacyWarning,calendarBehind,waitingNotes,calendarPlan}=data;
-        const changedLabels=JSON.stringify(state.changeLabels)!==JSON.stringify(data.changeLabels);
+        const changedLabels=state.lastChange?.at!==data.lastChange?.at || JSON.stringify(state.changeLabels)!==JSON.stringify(data.changeLabels);
         Object.assign(state,{changeLabels:data.changeLabels,syncHistory:data.syncHistory,lastChange:data.lastChange,scouting:data.scouting,today:data.today,deliveryBusy:data.deliveryBusy,deliveryCursor:data.deliveryCursor,now,legacyCheck,legacyWarning,calendarBehind,waitingNotes,calendarPlan});
         if(updateDesk||dayChanged||changedLabels){checkBrief();render();}
         updateCoverage();
@@ -870,7 +924,11 @@
       theme:$('theme').value,home:$('home').checked,alerts:$('alerts').checked,quiet:$('quiet').checked,share:$('share').checked};
   }
   function aiHint(){
-    $('aiHint').textContent=$('ai').value==='claude-code'?'Claude Code needs an approved API credential. Each request waits for your review.':$('ai').value==='off'?'Tasks and sync work without AI.':'Review and copy a single item into your assistant. Private notes are excluded.';
+    const target=$('ai').value;
+    const hint=target==='off'?'Briefs default to Copy only. Item questions and MCP sharing require an assistant.':
+      target==='claude-code'?'Briefs default to Claude Code. You can also ask it about an item after reviewing the evidence. An approved credential is required.':
+      'Preselects the app in Share brief and labels the copy button for individual items. You can change the destination each time.';
+    $('aiHint').textContent=hint+' Nothing is shared by selecting an app. This does not change the assistant behind Ask DANDORI.';
   }
   $('ai').onchange=aiHint;
   let linkEpoch=0,linkTimer;
@@ -1509,8 +1567,8 @@
     for(const o of $('handoffScope').options)o.disabled=o.value==='draft'?!draft:o.value==='job'?!row.job:o.value==='script'&&kind!=='main';
     $('handoffScope').value=initial;
     brief={ticket:ref,job:row.job,number:draft,profile:state.rev,deliveryRevision:boundRevision};
-    $('briefTitle').textContent=ref+' · Work on this ticket';
-    $('briefScope').textContent='Choose what to share. Private Today notes are excluded.';
+    $('briefTitle').textContent=ref+' · Share brief';
+    $('briefScope').textContent='Copy this context or open it in another app. Private Today notes are excluded. This won’t edit the ticket.';
     $('briefText').value='';
     $('briefDialog').showModal();
     await previewBrief();
@@ -1607,8 +1665,8 @@
     const info={ticket,deliveryRevision:revision};
     const endpoint='/api/asana-status';
     const data=await api('asana',{...info,preview:true},endpoint,false);
-    if(!data.target){flash(data.message);return;}
     if(activeTicket().ticket!==ticket||desk.revision!==revision)throw Error('Review the latest ticket.');
+    if(!data.target){$('statusReview').hidden=true;flash('No change needed. Refreshing the ticket.');await refresh();return;}
     if(!confirm('Update '+ticket+' in Asana?\n'+(data.current||'No status')+' → '+data.target))return;
     const updated=await api('asana',{...info,gid:data.gid,expectedStatus:data.target},endpoint,false);
     flash(updated.now?'Asana status updated to '+updated.now:updated.message);
@@ -1647,6 +1705,20 @@
   function drawTurn(turn){
     const card=el('article','');
     card.append(el('small',turn.instruction||'Previous question'),el('p',turn.answer_text||turn.summary));
+    if(turn.reply_preview?.text && editor?.job && selected?.status==='todo' &&
+       turn.preview_revision===editor.revision && editor.revision===state.deliveryRevision){
+      const reply=ticketView.plain(turn.reply_preview.text);
+      const actions=el('div','','line');
+      actions.append(button('Copy message',async()=>{
+        if(!editor || turn.preview_revision!==editor.revision || editor.revision!==state.deliveryRevision || selected?.status!=='todo')
+          throw Error('Review the current job before copying a reply.');
+        await navigator.clipboard.writeText(reply);
+        flash('Copied. Nothing was posted.');
+      }));
+      if(!ticketView.link(actions,turn.reply_preview.link,'Open destination'))
+        actions.append(el('small','Confirm the destination before pasting.'));
+      card.append(el('strong','Draft for review · '+stamp(Date.parse(turn.at)/1000)),el('pre',reply),actions);
+    }
     for(const step of turn.flow||[])card.append(el('p',[step.who,step.step,step.detail].filter(Boolean).join(' · ')));
     for(const file of turn.files||[]){
       if(!/^https:\/\//i.test(file.href)&&!/^\/doc\/[^\\]+$/.test(file.href))continue;
@@ -1669,31 +1741,44 @@
     if(editor!==session||request!==session.request)return;
     for(const turn of data.turns)drawTurn(turn);
     const last=data.turns.at(-1);
-    if(last?.undo_id&&!last.undone_at){session.undo=last.undo_id;$('undoRevision').hidden=false;}
+    if(!session.previewOnly && last?.undo_id&&!last.undone_at){session.undo=last.undo_id;$('undoRevision').hidden=false;}
     $('reviewHistory').scrollTop=$('reviewHistory').scrollHeight;
   }
   $('reviewKind').onchange=()=>readTurns().catch(e=>flash(e.message));
-  async function openRevision(slot,draft=null){
+  async function openRevision(slot,draft=null,prompt=''){
     if(!slot.revision||slot.revision!==desk?.revision||revisionBox.open)throw Error('Review the current ticket.');
     const original={ja:draft?.ruby||draft?.ja||'',en:draft?.en||''};
-    editor={...slot,original,draft,busy:false};
-    $('revisionTitle').textContent=draft?'Edit draft':'Ask or revise';
+    editor={...slot,original,draft,busy:false,previewOnly:!!prompt};
+    $('reviewHelp').textContent=prompt?'This request can read evidence and suggest a reply. It cannot edit the board or send a message.':
+      'Your delivery assistant can read evidence and edit this board. Review changes before posting.';
+    $('revisionTitle').textContent=draft?'Edit draft':'Ask DANDORI';
     $('revisionSubject').textContent=[slot.ticket,slot.job?'Job #'+slot.job:'',slot.number?'Draft '+slot.number:''].filter(Boolean).join(' · ');
     $('manualEditor').hidden=!draft;$('reviewEditor').hidden=!!draft;
     $('revisionNotice').textContent='';$('undoRevision').hidden=true;
     for(const k of ['ja','en']){
       $(k+'Text').value=original[k];$(k+'Label').hidden=!original[k];
     }
-    const choices=slot.number?[['draft','This draft']]:[
+    const choices=prompt?[['job','Reply preview']]:slot.number?[['draft','This draft']]:[
       ...(slot.job?[['job','Job and checklist']]:[]),['ticket','Ticket walkthrough'],['script','Meeting script']];
     $('reviewKind').replaceChildren(...choices.map(([key,title])=>{
       const option=el('option',title);option.value=key;return option;
     }));
     $('reviewKind').value=choices[0][0];
     revisionBox.showModal();
-    if(!draft){$('reviewPrompt').focus();await readTurns();}
+    if(!draft){$('reviewPrompt').value=prompt;editState();$('reviewPrompt').focus();await readTurns();}
   }
   on('reviseTicket',()=>openRevision(activeTicket()));
+  on('jumpDraft',async()=>{
+    const slot=activeTicket();
+    if(selected?.drafts?.length){
+      await switchTab('overview');
+      if(cursor!=='job-'+slot.job || $('drafts').hidden)return;
+      const entry=$('drafts').querySelector('details[open]')||$('drafts').querySelector('details');
+      if(entry){entry.open=true;entry.querySelector('summary').focus();entry.scrollIntoView({block:'nearest'});}
+    }else{
+      await openRevision(slot,null,'Check the latest evidence and any holds. If I owe a reply, give me just the paste-ready message in the recipient’s language. Otherwise explain why I should wait. Do not post anything.');
+    }
+  });
   async function applyRevision(input){
     const session=editor;
     if(!session||session.busy)return;
@@ -1752,7 +1837,7 @@
       if(session!==editor||$('reviewPrompt').value.trim()!==instruction||$('reviewImage').files[0]!==file)return;
       images.push({data});
     }
-    await applyRevision({instruction,images,tier:$('reviewTier').value});
+    await applyRevision({instruction,images,tier:$('reviewTier').value,previewOnly:session.previewOnly});
   });
   on('forgetReview',async()=>{
     if(!confirm('Clear this conversation from DANDORI? Saved board changes will remain.'))return;
@@ -1768,35 +1853,49 @@
       entry.open=location.hash.startsWith('#job-'+selected.job+'-draft-')?
         location.hash.endsWith('-draft-'+d.number):i===0;
       entry.append(el('summary','Draft '+d.number+(d.target?' · '+d.target:'')));
-      for(const [lang,body] of [['ja',d.ruby||d.ja],['en',d.en]]){
+      const held=selected.status==='hold';
+      if(held)entry.append(el('strong','On hold · Review only. Wait until the hold clears.'));
+      const destination=el('div','','draftDestination');
+      const link=ticketView.link(destination,d.link,'Open destination');
+      if(link){
+        const host=new URL(link.href).hostname;
+        link.textContent=(host==='app.asana.com'?'Open in Asana':/(^|\.)slack\.com$/.test(host)?'Open in Slack':'Open '+host)+' ↗';
+      }else destination.append(el('small','No destination link saved. Check the recipient before pasting.'));
+      entry.append(destination);
+      const versions=[['ja',d.ruby||d.ja],['en',d.en]].filter(([,body])=>body);
+      if(String(d.language||'').trim().toLowerCase()==='en')versions.reverse();
+      for(const [lang,body] of versions){
         if(!body)continue;
         const text=el('pre','');text.lang=lang;
         if(lang==='ja')text.append(ticketView.japanese(body));else text.textContent=body;
         const line=el('div','','line');
-        line.append(el('small',lang==='ja'?'日本語':'English'),button('Copy',async()=>{
+        const translation=lang!==versions[0][0];
+        const label=(lang==='ja'?'日本語':'English')+(translation?' translation':'');
+        line.append(el('small',label),button(translation?'Copy translation':'Copy message',async()=>{
           await navigator.clipboard.writeText(lang==='ja'?ticketView.plain(body):body);
-          flash('Copied to clipboard.');
+          flash(held?'Copied for review. This job is on hold.':'Copied. Nothing was posted.');
         }));
         entry.append(line,text);
       }
-      const job=selected.job, stamp=desk?.revision;
-      const actions=el('div','','line');
-      if(stamp){
-        const sent=button('Mark as posted',()=>move(job,'posted',{draft:d.number,deliveryRevision:boundRevision}));
-        sent.title='Record a message you already posted. Nothing is sent.';
-        actions.append(sent);
-        actions.append(button('Review with AI',()=>prepareBrief(d.number)));
-      }
-      if(stamp){
-        const slot={job,number:d.number,revision:stamp};
-        if(d.ja||d.ruby||d.en)actions.append(button('Edit draft',()=>openRevision(slot,d)));
-        actions.append(button('Ask or revise',()=>openRevision(slot)));
-        actions.append(button('Posted and close',()=>{
+      const job=selected.job;
+      if(desk?.revision){
+        const actions=el('div','','line');
+        const slot=()=>({...activeTicket(),number:d.number});
+        if(d.ja||d.ruby||d.en)actions.append(button('Edit draft',()=>openRevision(slot(),d)));
+        actions.append(button('Ask DANDORI to revise',()=>openRevision(slot())));
+        actions.append(button('Share draft brief…',()=>prepareBrief(d.number)));
+        const tools=el('details','');
+        tools.append(el('summary','Edit or share draft'),actions);
+        entry.append(tools);
+        if(held)return entry;
+        const posted=el('div','','line');
+        posted.append(button('Mark as posted',()=>move(job,'posted',{draft:d.number})));
+        posted.append(button('Posted and close',()=>{
           if(confirm('Record this draft as already posted and close the job? Nothing will be sent.'))
             return move(job,'posted',{draft:d.number,close:true});
         }));
+        entry.append(el('small','After you paste and send it yourself, record it here:'),posted);
       }
-      entry.append(actions);
       return entry;
     }));
   }
@@ -1823,6 +1922,48 @@
       reviews:'Which review comments still need action, and how can I verify the changes?'
     })[feature(item)]||{ce:'What is blocking this and how can I verify the fix?',cdl:'What changed, who needs to act and what can I tell the client?',custom:'What should I do next and why?'}[state.prefs.role];
   }
+  function showChanges(info,ticket){
+    const box=$('changeSummary');
+    box.hidden=!info;
+    if(!info)return;
+    const summaryOnly=info.label==='Current summary';
+    const event=summaryOnly && ticket?.events?.[0];
+    const title=summaryOnly?'Updated'+(info.at?' · '+stamp(info.at):''):
+      info.label+(info.at?' · '+stamp(info.at):'');
+    box.replaceChildren(el('strong',title));
+    if(event?.what){
+      box.append(el('small',['Latest activity',event.on,event.at,event.who,event.where].filter(Boolean).join(' · ')),
+        el('p',event.what));
+      ticketView.link(box,event.source_url,'View source');
+    }else if(summaryOnly && info.lines.length){
+      box.append(el('p',info.lines[0]));
+    }else if(!summaryOnly){
+      for(const line of info.lines)box.append(el('p',line));
+    }
+    if(summaryOnly)box.append(el('small','No recorded comparison. Showing the latest information.'));
+    if(ticket && pane!=='timeline')box.append(button('See timeline',()=>switchTab('timeline')));
+  }
+  function ticketHeader(ticket,job){
+    const tags=$('ticketTags'), link=$('ticketLink'), review=$('statusReview');
+    tags.replaceChildren();link.replaceChildren();
+    const tag=(label,value,state='')=>{
+      if(!value)return;
+      const chip=el('span',label+value);
+      chip.dataset.state=state;
+      tags.append(chip);
+    };
+    if(job)tag('',jobStates[job.state]||job.state,job.state);
+    const hasLink=ticketView.link(link,ticket.asana_url,'Open in Asana');
+    if(hasLink || ticket.status || ticket.completed)
+      tag('Asana: ',ticket.completed?'Completed':ticket.status||'No status',ticket.completed?'done':'');
+    tag('Priority: ',ticket.priority);
+    if(ticket.section!==ticket.status)tag('Section: ',ticket.section);
+    tag('Assignee: ',ticket.assignee);
+    if(ticket.due_on)tag('Due: ',targetDate(ticket.due_on));
+    review.hidden=!ticket.status_target || !desk.board;
+    review.textContent=review.hidden?'':'Change Asana status to '+ticket.status_target+'…';
+    $('ticketFields').hidden=!tags.children.length && !hasLink && review.hidden;
+  }
   async function choose(key,explicit,compare=false){
     const row=shown.find(r=>r.key===key);
     if(!row)return;
@@ -1837,7 +1978,8 @@
     }
     if(explicit)reveal();
     const item=row.item;
-    const version=[key,item?.revision,item?.edit,item?.done,state.rev,source(item?.source)?.error,
+    const info=updateInfo(item,row.ref);
+    const version=[key,item?.revision,item?.edit,item?.done,JSON.stringify(info),state.rev,source(item?.source)?.error,
       (row.ref||row.milestone||!item)?desk?.revision:''].join('|');
     const next=version+'|'+pane+(row.slot?'|'+row.archive:'')+(row.day?'|'+weekPage.request:'');
     if(next===loaded && !compare && !(retrying&&(detailDue||explicit)))return;
@@ -1847,7 +1989,8 @@
     const recordChanged=existing&&(selected.edit!==item.edit||selected.revision!==item.revision);
     if(recordChanged && retain && !compare){
       $('outdated').hidden=false;
-      $('jobBrief').hidden=$('workActions').hidden=$('drafts').hidden=$('transfer').hidden=true;
+      $('ticketFields').hidden=$('ticketTools').hidden=$('changeSummary').hidden=true;
+      $('workActions').hidden=$('drafts').hidden=$('transfer').hidden=true;
       ticketView.clear();++activeRequest;return;
     }
     const request=++selectionRequest;
@@ -1888,8 +2031,8 @@
     $('origin').textContent=row.meta.filter(Boolean).join(' · ');
     $('hint').hidden=true;$('detail').hidden=false;
     $('privateNote').hidden=!item;
-    $('jobBrief').hidden=$('ticketTools').hidden=!row.ref || !desk?.board;
-    $('jobBrief').textContent='Work on this ticket';
+    $('ticketFields').hidden=$('ticketTools').hidden=true;
+    showChanges(info);
     $('workActions').hidden=!row.job || !desk?.board || pane!=='overview';
     if(row.job){
       $('mineJob').hidden=row.task.state==='todo';
@@ -1903,7 +2046,16 @@
     if(row.ref || !item){
       const verified=await ticketView.show({item:selected||{job:row.job},ref:row.ref,mode:pane,
         slot:row.slot,archive:row.archive,milestone:row.milestone,room:row.room,brief:row.brief,day:row.day,
-        calendarReady:weekPage?.calendar&&!state.calendarBehind,revision:desk.revision});
+        calendarReady:weekPage?.calendar&&!state.calendarBehind,revision:desk.revision,
+        onTicket:(ticket,job)=>{
+          if(request!==selectionRequest || ticket.ref!==row.ref)return;
+          ticketHeader(ticket,job);
+          showChanges(info,ticket);
+          $('ticketTools').hidden=!desk.board;
+          const n=selected?.drafts?.length||0;
+          $('jumpDraft').hidden=!job || (!n && job.state!=='todo');
+          $('jumpDraft').textContent=n?(job.state==='hold'?'Review held draft':n===1?'View draft':'View drafts · '+n):'Request a draft…';
+        }});
       if(request===selectionRequest && verified===false){reportDetail(null);return;}
     }else ticketView.clear();
     if(request===selectionRequest){
@@ -2003,13 +2155,9 @@
   const tab=crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
   let lastEdit=false, editRevision=0, editRetry;
   async function sendEdit(version, editing){
-    try{
-      const response=await fetch('/api/updates',{method:'POST',headers:{'Content-Type':'application/json','X-Desk-Key':key},
-        body:JSON.stringify({action:'editor',tab,dirty:editing,version}),keepalive:true});
-      if(!response.ok)throw Error('Editor state unavailable');
-    }catch{
-      if(version===editRevision)editRetry=setTimeout(()=>sendEdit(version,editing),1500);
-    }
+    const response=await fetch('/api/updates',{method:'POST',headers:{'Content-Type':'application/json','X-Desk-Key':key},
+      body:JSON.stringify({action:'editor',tab,dirty:editing,version}),keepalive:true}).catch(()=>null);
+    if(!response?.ok && version===editRevision)editRetry=setTimeout(()=>sendEdit(version,editing),1500);
   }
   function editState(forceClear=false) {
     const editing=!forceClear && !!($('title').value.trim() || unsaved() || revisionDirty());

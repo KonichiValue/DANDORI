@@ -397,6 +397,17 @@ def _delivery(s, body):
         result = s.ticket_view(sig, ref, today, room, offset)
     if room == "week":
         _calendar_week(s, result, sig)
+    if ref and (ticket := result.get("ticket")):
+        # Use the same ownership and progression rules as the guarded Asana
+        # preview. The preview still rechecks the live board before any write.
+        import asana_status
+        fields = ticket.pop("asana", {})
+        ticket.update(section=fields.get("section"), assignee=fields.get("assignee"),
+                      due_on=fields.get("due_on"))
+        ticket["status_target"] = asana_status.desired_owned_status({
+            "asana": dict(fields, completed=ticket["completed"], status=ticket["status"]),
+            "internal_ticket": {"build": {"stage": ticket.pop("build_stage", "")}},
+        })
     if sig != s._board_signature() or settings.today().isoformat() != today:
         raise Conflict("Board changed. Checking again automatically.")
     return dict(result, revision=revision, board=stamp)
