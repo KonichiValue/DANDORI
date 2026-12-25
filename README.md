@@ -4,13 +4,13 @@
 
 **A desktop workspace for the work between meetings.** Open Today to see what needs your attention, who owes you a reply and what to say on the next call. You can start with a single local task. Connect a delivery board when you need ticket history, prepared replies, bilingual scripts and milestones.
 
-**Stable download · 2.0.1 · Build 10**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.0.1/DANDORI-2.0.1-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.0.1)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
+**Stable download · 2.0.4 · Build 14**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.0.4/DANDORI-2.0.4-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.0.4)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-**In the source tree · 2.0.4 · Build 14**
+**New in 2.0.4 · Build 14**
 
-See what changed on a ticket, follow the work blocking it and open the script for one meeting. The stable Mac download above is an earlier build. Merging source changes leaves installed copies on their existing version until a signed release is available.
+See what changed on a ticket, follow the work blocking it and open the script for one meeting. Edit drafts, check sync coverage and review Asana updates directly in Today. Standalone Mac users can choose **Settings → App updates → Check for updates**.
 
 *The screenshots follow a fictional library book drive. Start with job #48, confirm the collection with the driver and take the update into the morning meeting.*
 
@@ -22,7 +22,7 @@ See what changed on a ticket, follow the work blocking it and open the script fo
 
 ### New Mac installation
 
-1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.0.1-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
+1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.0.4-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
 2. Double-click the ZIP in Finder. Drag **DANDORI.app** into Applications, then launch it from there. Keep the installed copy in one place so that your Dock shortcut continues to work.
 3. Confirm that you see **Make DANDORI yours** or your existing workspace. Open the gear and scroll to **App updates** to check the installed version.
 
