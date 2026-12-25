@@ -291,7 +291,8 @@ def refuses_foreign_host_and_enforces_http_hardening(desk) -> list[str]:
             state_dir.mkdir(parents=True)
             (state_dir / "serve.json").write_text('{"key": "SECRET"}\n', encoding="utf-8")
             (client_dir / "config.json").write_text('{"secret": true}\n', encoding="utf-8")
-            (docs_dir / "safe.txt").write_text("hello doc\n", encoding="utf-8")
+            # The HTTP contract compares bytes. Avoid platform newline conversion.
+            (docs_dir / "safe.txt").write_bytes(b"hello doc\n")
             (docs_dir / "safe.html").write_text("<h1>doc</h1>\n", encoding="utf-8")
             outside = td_path / "outside.txt"
             outside.write_text("secret outside\n", encoding="utf-8")
