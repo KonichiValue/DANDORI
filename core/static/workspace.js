@@ -199,7 +199,7 @@
   let detailTimer, detailFailures=0, detailDue=false;
   const compact=matchMedia('(max-width: 760px)');
   const ticketView=window.DandoriTicket({root:$('ticket'),drafts:$('drafts'),api,flash,selectJob,selectTicket,move,onHandoff:(ref,rev,kind)=>prepareBrief(0,ref,rev,kind)});
-  const workTabs=['Open','Briefing','Due today','To do','Waiting','On hold','Closed','Updates','Drafts','Archived'];
+  const workTabs=['Open','My Work','Briefing','Due today','To do','Waiting','On hold','Closed','Updates','Drafts','Archived'];
   let tabOrders={},savingOrder=false;
   function arrange(bar,group,entries){
     if(!bar || !bar.appendChild)return;
@@ -449,13 +449,15 @@
   function filters(all){
     const due=all.filter(r=>r.source==='desk'&&!r.done&&jobs.get(String(r.job))?.job.action_today).length;
     const options=mode==='meeting'?['Upcoming','All tickets','Archive']:mode==='milestone'?['All milestones']:
-      ['Open',...(desk?.brief?.lines?.length?['Briefing']:[]),...(due||filter==='Due today'?['Due today']:[]),'To do','Waiting','On hold','Closed','Updates',
+      ['Open',...(desk?.tickets?.length?['My Work']:[]),...(desk?.brief?.lines?.length?['Briefing']:[]),...(due||filter==='Due today'?['Due today']:[]),'To do','Waiting','On hold','Closed','Updates',
        ...(all.some(r=>!r.done&&r.draft_count)?['Drafts']:[]),'Archived'];
     if(!options.includes(filter))filter=options[0];
     const bar=$('tabs'), unread=all.filter(r=>!r.done&&fresh(r)).length;
     if(bar.dataset.keys!==options.join()){
       bar.dataset.keys=options.join();
       bar.replaceChildren(...options.map(t=>button(t,()=>{
+        if(t===filter||!canLeave())return;
+        resetDetail();
         filter=t;bookError='';$('board').classList.remove('has-detail');render(true);
       })));
       if(mode==='meeting'||mode==='work')
@@ -473,7 +475,7 @@
     });
     const types=[...new Set([...all.map(feature),...state.sources.map(s=>s.feature)])];
     const kind=$('kind');
-    kind.hidden=mode!=='work'||types.length<2||filter==='Briefing'||filter==='Due today';
+    kind.hidden=mode!=='work'||types.length<2||filter==='My Work'||filter==='Briefing'||filter==='Due today';
     if(!types.includes(sourceFilter)||kind.hidden)sourceFilter='';
     if(kind.dataset.types!==types.join()){
       kind.dataset.types=types.join();
@@ -485,6 +487,25 @@
     return unread;
   }
   function workRows(all){
+    if(filter==='My Work'){
+      // Show one row per ticket. Its colour follows the most urgent open job,
+      // but actions still require choosing a specific job in the overview.
+      const rank=j=>j.action_today?0:j.state==='todo'?1:j.state==='waiting'?2:3;
+      const rows=[];
+      for(const t of desk.tickets){
+        let primary;
+        for(const job of t.jobs)
+          if(!closed(job)&&(!primary||rank(job)<rank(primary)))primary=job;
+        if(t.completed&&!primary)continue;
+        const change=state.changeLabels?.[t.ref];
+        rows.push({key:'work-ticket-'+t.ref,ref:t.ref,title:t.title_en||t.title_ja||t.ref,task:primary,
+          meta:[t.ref,primary?jobStates[primary.state]:'Tracking',t.status],
+          sub:[change,primary?.action_today?'Due today':'',primary?.title,progress(t)],
+          search:[t.title_ja,t.priority,...t.jobs.map(j=>jobNumber(j.id)+' '+j.title)],
+          rank:primary?.action_today?0:change?1:primary?rank(primary)+1:5,order:t.order??Infinity});
+      }
+      return rows.sort((a,b)=>a.rank-b.rank||a.order-b.order);
+    }
     if(filter==='Briefing')return desk.brief.lines.map((l,i)=>({
       key:'brief-'+i,brief:i,title:l.what,
       meta:[({room:'Meeting',moved:'Changed',do:'To do',watch:'Watch',big:'News'})[l.kind]||'Today',l.at,l.ref],

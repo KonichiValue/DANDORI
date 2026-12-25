@@ -146,7 +146,16 @@ async function run() {
   await click('English');
   await click('Copy script');
   assert.equal(copies.pop(),'I checked.');
+  await click('Focus');
+  assert.equal(all('section')[0].parent.dataset.focused,'true');
+  assert.equal(all('progress').find(p=>p.className==='run-progress').max,2);
   await click('Next →');
+  assert.equal(all('section')[0].attributes['aria-current'],'false');
+  assert.match(all('section')[1].textContent,/Review changes before speaking/);
+  assert.doesNotMatch(all('section')[1].textContent,/Copy script/);
+  assert.equal(all('progress').find(p=>p.className==='run-progress').value,2);
+  await click('Focus');
+  assert.equal(all('section')[0].parent.dataset.focused,'false');
   assert.equal(all('section')[1].attributes['aria-current'],'true');
   await click('Work on this ticket');
   assert.deepEqual(events.pop(),['T1',version,'main']);

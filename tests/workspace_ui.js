@@ -503,6 +503,19 @@ async function meetingQueue(){
     await settle();
     assert.equal(get('count').textContent,'1 meeting');
     assert.equal(get('headline').textContent,'Past meeting');
+    tickets[0].jobs=[{id:1,state:'waiting',title:'Review'},{id:2,state:'todo',title:'Call',action_today:true}];
+    tickets[1].completed=true;
+    tickets[1].jobs=[{id:3,state:'hold',title:'Later'}];
+    tickets.push({ref:'D',jobs:[],completed:true});
+    get('workMode').onclick();
+    await settle();
+    get('tabs').children.find(b=>b.textContent==='My Work').onclick();
+    await settle();
+    assert.equal(get('count').textContent,'3 results');
+    assert.equal(get('items').children[0].dataset.state,'todo');
+    assert.equal(get('items').children[1].dataset.state,'hold');
+    assert.match(get('items').children[2].children[0].textContent,/C.*Tracking/);
+    tickets.pop();
   }
   console.log('Meeting queue passed · only current scripts for one confirmed slot are ready');
 }

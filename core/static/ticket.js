@@ -163,7 +163,7 @@
   }
 
   window.DandoriTicket = function({root,api,flash,selectJob,selectTicket,move,drafts,onHandoff}) {
-    const positions=new Map();
+    const positions=new Map(), focused=new Set();
     let currentIndex, indexRequest, detailRequest, sequence=0, identity='', signature='';
     let language='both', readings=true;
     const changed = 'This ticket changed. Check the latest version.';
@@ -675,12 +675,17 @@
       const bar=el('div','tk-controls runbar');
       const nav=el('div','run-nav'),count=el('span','run-count');
       count.setAttribute('aria-live','polite');
-      const sections=[];
+      const sections=[],progress=el('progress','run-progress');
+      progress.max=list.length;
+      progress.setAttribute('aria-label','Speaking order');
       let current=Math.max(0,list.findIndex(l=>l.ref===positions.get(meeting.id)));
       const go=(index,scroll=true)=>{
         current=Math.max(0,Math.min(index,list.length-1));
         positions.set(meeting.id,list[current].ref);
         sections.forEach((section,i)=>section.setAttribute('aria-current',String(i===current)));
+        progress.value=current+1;
+        parent.dataset.focused=String(focused.has(meeting.id));
+        focus.setAttribute('aria-pressed',parent.dataset.focused);
         count.textContent=(current+1)+' / '+list.length;
         previous.disabled=!current;
         next.disabled=current===list.length-1;
@@ -689,7 +694,20 @@
       const previous=button('←',()=>go(current-1)),next=button('Next →',()=>go(current+1));
       previous.setAttribute('aria-label','Previous ticket');
       next.setAttribute('aria-label','Next ticket');
-      nav.append(previous,count,next);
+      const focus=button('Focus',()=>{
+        if(focused.has(meeting.id))focused.delete(meeting.id);
+        else focused.add(meeting.id);
+        go(current);
+      });
+      focus.title='Show just the current ticket';
+      nav.onkeydown=event=>{
+        if(event.altKey||event.metaKey||event.ctrlKey||event.shiftKey)return;
+        if(event.key!=='ArrowLeft'&&event.key!=='ArrowRight')return;
+        event.preventDefault();
+        go(current+(event.key==='ArrowLeft'?-1:1));
+        if(event.target.disabled)focus.focus();
+      };
+      nav.append(focus,previous,count,next);
       parent.append(bar);
       for(const [i,entry] of list.entries()){
         const sectionEl=el('section','run-ticket'),heading=el('div','run-heading');
@@ -752,7 +770,7 @@
         parent.dataset.readings=String(readings);
         bar.append(toggle);
       }
-      bar.append(nav);
+      bar.append(nav,progress);
       go(current,false);
     }
     function parkDrafts() {

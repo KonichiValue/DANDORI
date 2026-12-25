@@ -84,7 +84,9 @@ In the example, job #48 has three steps. Check off the box count, read the drive
 
 **Mark done** closes the job on the delivery board. **Private notes → Archive** hides the item in Today and leaves the delivery job open. If a newer edit arrives while you’re writing, keep your draft, choose **See latest** and compare before saving. Use **Undo** when offered.
 
-Use **Settings → Connections → Open full delivery desk** for the original **My Work**, **What I Say**, detailed draft revision and delivery-specific controls. This is also where to check the wider context before sending a reply.
+Choose **Today → My Work** for one card per active ticket on the connected board. Due actions come first, followed by recently changed tickets. **Tracking** keeps tickets with no open action in view. A completed ticket stays visible while you have unfinished work on it. Open a card for the full checklist, timeline, milestones or **Work on this ticket**.
+
+For detailed draft revision and delivery-specific controls, go to **Settings → Connections → Open full delivery desk**. It shares the same board.
 
 ## Meeting scripts
 
@@ -102,7 +104,9 @@ Drag a tab or focus it and press **Option + ←** or **Option + →** on Mac. Th
 
 ### During the call
 
-Use **Next →** or select a numbered ticket to move the highlight. Choose **日本語**, **English** or **Both** when translations are available. **Furigana** toggles the readings above kanji. **Copy script** copies just that ticket’s spoken lines. In the example, the first sentence confirms that the library can take all 120 books. The next explains who will confirm the pickup time. **Questions & answers** stays folded until someone asks.
+Choose **Focus** to see one ticket at a time in larger type. The bar shows your position in the speaking order. Use **Next →** or the arrow keys while a navigation button has focus. Turn **Focus** off to see the full agenda and jump to a numbered ticket.
+
+Choose **日本語**, **English** or **Both** when translations are available. **Furigana** toggles the readings above kanji. **Copy script** copies just that ticket’s spoken lines. In the example, the first sentence confirms that the library can take all 120 books. The next explains who will confirm the pickup time. **Questions & answers** stays folded until someone asks.
 
 ![All tickets includes the Books script, the changed Posters ticket and two tickets that still need scripts.](.github/guide/agenda.png)
 

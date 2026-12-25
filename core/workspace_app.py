@@ -415,7 +415,7 @@ def _delivery(s, body):
 
 _TAB_SETS = {"modes": {"work", "meeting", "week", "milestone"},
              "meetings": {"Upcoming", "All tickets", "Archive"},
-             "today": {"Open", "Briefing", "Due today", "To do", "Waiting", "On hold",
+             "today": {"Open", "My Work", "Briefing", "Due today", "To do", "Waiting", "On hold",
                        "Closed", "Updates", "Drafts", "Archived"},
              "details": {"overview", "meeting", "timeline", "milestones"}}
 
@@ -431,6 +431,10 @@ def _tab_order(s, update=None):
             try:
                 raw = json.loads(path.read_bytes())
                 if isinstance(raw, dict):
+                    today = raw.get("today")
+                    if (isinstance(today, list) and len(today) == len(_TAB_SETS["today"]) - 1
+                            and set(today) == _TAB_SETS["today"] - {"My Work"}):
+                        today.insert(today.index("Open") + 1, "My Work")
                     orders = {k: v for k, v in raw.items() if k in _TAB_SETS and isinstance(v, list)
                               and len(v) == len(_TAB_SETS[k]) and set(v) == _TAB_SETS[k]}
             except (TypeError, ValueError):

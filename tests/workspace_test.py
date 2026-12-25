@@ -239,6 +239,12 @@ class Workspace(unittest.TestCase):
         doc["sessions"].append(dict(date=day, at="10:30", title="Concurrent"))
         self.assertEqual(next(iter(meeting_book.project(doc, day).values()))["warning"], "Confirm meeting")
 
+    def test_upgrade_preserves_custom_today_order(self):
+        old = ["Updates", "Open", "Archived", "Briefing", "Closed", "Waiting", "To do",
+               "On hold", "Due today", "Drafts"]
+        (self.s.path.parent / "tab-order.json").write_text(json.dumps({"today": old}))
+        self.assertEqual(app._tab_order(self.s)["today"], old[:2] + ["My Work"] + old[2:])
+
     def test_saved_tabs_reject_unknown_or_repeated_keys(self):
         order = ["Archive", "Upcoming", "All tickets"]
         req = dict(action="tabOrder", group="meetings", order=order)

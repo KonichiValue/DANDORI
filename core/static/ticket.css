@@ -85,5 +85,15 @@
   font-variant-numeric:tabular-nums}
 #ticket .run-actions{margin-top:12px;justify-content:space-between;flex-wrap:wrap}
 #ticket .run-actions button{font-size:13px}
+#ticket .run-progress{flex:1 0 100%;width:100%;height:5px;accent-color:var(--accent)}
+@media screen{
+  #ticket [data-focused=true] .run-ticket[aria-current=false]{display:none}
+  #ticket [data-focused=true] .run-ticket .tk-lines{font-size:clamp(18px,1.6vw,23px);line-height:1.65}
+  #ticket [data-focused=true] .run-ticket h3{font-size:clamp(20px,1.7vw,25px)}
+}
+@media screen and (prefers-reduced-motion:no-preference){
+  #ticket [data-focused=true] .run-ticket[aria-current=true]{animation:speaker-in .16s ease-out}
+  @keyframes speaker-in{from{opacity:.65;transform:translateY(4px)}}
+}
 @media(max-width:760px){#ticket .runbar{top:0}}
 @media print{#ticket .runbar,#ticket .run-actions{display:none}#ticket .run-ticket{break-inside:avoid}}
