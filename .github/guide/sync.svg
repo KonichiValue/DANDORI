@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="402" viewBox="0 0 1080 402" role="img" aria-labelledby="title desc">
+  <title id="title">Reading a sync update in DANDORI</title>
+  <desc id="desc">The board changed at 09:10. A scan at 09:12 checked two linked tasks. The last full review was on Friday. Open the Books timeline to read the driver’s confirmation.</desc>
+  <rect width="1080" height="402" rx="24" fill="#f9f5eb"/>
+  <g font-family="system-ui, -apple-system, sans-serif" fill="#173e33">
+    <text x="34" y="50" font-size="26" font-weight="700">Reading a sync update</text>
+    <text x="1044" y="48" text-anchor="end" font-size="17" fill="#536660">Example · Monday 5 October</text>
+    <rect x="30" y="78" width="456" height="294" rx="18" fill="white" stroke="#dcd8c8"/>
+    <rect x="504" y="78" width="546" height="294" rx="18" fill="white" stroke="#dcd8c8"/>
+    <g font-size="21" font-weight="660">
+      <text x="54" y="120">Sync status</text>
+      <text x="532" y="120">What changed?</text>
+    </g>
+    <g stroke="#e1e3db"><path d="M54 142H462 M532 142H1020 M54 208H462 M54 275H462"/></g>
+    <g font-size="18" font-weight="600">
+      <text x="54" y="172">Delta scan</text>
+      <text x="54" y="237">Board review</text>
+      <text x="54" y="305">Full review</text>
+      <text x="460" y="172" text-anchor="end">09:12</text>
+      <text x="460" y="237" text-anchor="end">09:10</text>
+      <text x="460" y="305" text-anchor="end">Fri 2 Oct · 08:30</text>
+    </g>
+    <g font-size="16.5" fill="#536660">
+      <text x="54" y="195">Checked the sources and 2 linked tasks</text>
+      <text x="54" y="260">Updated 1 ticket on the board</text>
+      <text x="54" y="331">Reviewed all open work for stale information</text>
+    </g>
+    <rect x="532" y="162" width="100" height="30" rx="15" fill="#e8f1ed"/>
+    <text x="582" y="183" text-anchor="middle" font-weight="650" font-size="16">Books</text>
+    <text x="650" y="184" font-size="17" fill="#536660">09:10 · Autumn book drive</text>
+    <text x="532" y="228" font-size="20" font-weight="600">The driver confirmed pickup between</text>
+    <text x="532" y="255" font-size="20" font-weight="600">11 and 11:30 am.</text>
+    <text x="532" y="294" font-size="18" fill="#536660">Send the collection details to the library.</text>
+    <text x="532" y="342" font-size="18" font-weight="650" fill="#9c213b">Open Timeline to verify the message →</text>
+  </g>
+</svg>

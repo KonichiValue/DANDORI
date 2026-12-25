@@ -1270,7 +1270,7 @@ class Handler(BaseHTTPRequestHandler):
                 state.update(sweep)
                 if state.get("state") not in ("running", "done", "failed"):
                     state["state"] = "running"
-            seen = scout.load_seen()
+            seen = scout.load_seen(status_only=True)
             sync_lbl, sync_tone = sync_status_info(seen=seen)
             if state.get("state") == "idle" and (
                 state.get("message") or "Last refreshed"
@@ -1308,7 +1308,7 @@ class Handler(BaseHTTPRequestHandler):
             note_status = serve_agent.note_status(state["notes_pending"])
             if note_status:
                 state.update(sync_label=note_status, sync_tone="warn")
-            state["change"] = notify.last_change()
+            state["change"] = notify.activity_summary()
             state["live_parts"] = True
             if cursor is not None and self.keyed():
                 state["desk_cursor"] = cursor

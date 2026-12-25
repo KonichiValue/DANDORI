@@ -8,9 +8,13 @@
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-*This guide previews version 2.0.2 (build 11) on this branch. The stable download above still uses the earlier meeting list. Screenshots show a fictional library book drive. Follow job #48 from the first draft to the morning meeting and the delivery milestone.*
+**In the source tree · 2.0.3 · Build 12**
 
-[Install](#install) · [First launch](#first-launch) · [Today](#today) · [Meeting scripts](#meeting-scripts) · [Week](#week) · [Milestones](#milestones) · [Connections](#connections) · [AI and privacy](#ai-and-privacy) · [Updates and backups](#updates-and-backups) · [Troubleshooting](#troubleshooting)
+See what changed on a ticket, follow the work blocking it and open the script for one meeting. The stable Mac download above is an earlier build. Merging source changes leaves installed copies on their existing version until a signed release is available.
+
+*The screenshots follow a fictional library book drive. Start with job #48, confirm the collection with the driver and take the update into the morning meeting.*
+
+[Install](#install) · [First launch](#first-launch) · [Today](#today) · [Meeting scripts](#meeting-scripts) · [Week](#week) · [Milestones](#milestones) · [Connections](#connections) · [Sync history](#how-freshness-works) · [AI and privacy](#ai-and-privacy) · [Updates and backups](#updates-and-backups) · [Troubleshooting](#troubleshooting)
 
 ## Install
 
@@ -144,6 +148,10 @@ A Calendar connection and a meeting-notes connection can have different permissi
 4. Open the sync status in the header and choose **Check for changes**. Confirm the new check time. If a service still reports missing access, check the account and permissions before starting another request.
 
 ### How freshness works
+
+![Sync status shows the last scan and full review, two linked tasks and the change in the pickup arrangements.](.github/guide/sync.svg)
+
+In this example, the driver has confirmed the pickup window. Open **What changed?** to read the update, then select **Books · Timeline** to check the source. A ticket can change even when the job is still waiting. Use **Check for changes** to look for new activity before the next call.
 
 **Settings → Sync and privacy** lets you check connected sources every 2, 5, 15 or 30 minutes, or manually. The delivery desk also has its own schedule. Its default is a check every 15 minutes on weekdays from 08:00 to 20:00 in the configured time zone. The device needs to be awake and the service running.
 

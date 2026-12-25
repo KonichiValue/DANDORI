@@ -77,6 +77,17 @@ class Evidence(unittest.TestCase):
         self.assertIn("Status Open → Waiting", lines)
         self.assertNotIn("secret", str(lines))
 
+    def test_status_poll_keeps_evidence_out_of_public_banner(self):
+        record = dict(ref="Book", lines=["Private note"], removed=False, at="2026-01-01T10:00")
+        with patch.object(notify._activity, "load", return_value=dict(text="1 ticket updated", recent=[record])):
+            self.assertNotIn("Private", str(notify.activity_summary()))
+            self.assertEqual(notify.activity_summary("2026-01-01")["labels"]["Book"], "Private note")
+            self.assertFalse(notify.activity_summary("2026-01-02")["labels"])
+        with patch.object(scout.io_util.CachedJson, "load", return_value={"unlinked_dm": {"private": {}}}):
+            status = scout.load_seen(status_only=True)
+            self.assertEqual(status["unlinked_dm"], 1)
+            self.assertNotIn("private", str(status))
+
     def test_editor_acknowledgements_out_of_order(self):
         tab = "sample-test-tab"
         release_updates.editor(tab, True, 3)

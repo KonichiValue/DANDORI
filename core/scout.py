@@ -86,11 +86,20 @@ def model() -> str:
     return settings.env("SCOUT_MODEL") or settings.model_id("haiku")
 
 
-def load_seen() -> dict:
+def load_seen(*, status_only=False) -> dict:
     global _seen_cache
     if _seen_cache is None or _seen_cache.path != SEEN:
         _seen_cache = io_util.CachedJson(SEEN)
-    data = _seen_cache.load({}, copy_value=True)
+    data = _seen_cache.load({}, copy_value=not status_only)
+    if status_only and isinstance(data, dict):
+        # UI polling only needs timestamps and counts. Never copy the ID maps,
+        # links or pending message bodies into a status response.
+        summary = {k: data.get(k) for k in ("checked_at", "board_checked_at", "verified_clean_at",
+                   "last_full_refresh_at", "last_full_attempt_at", "link_gaps", "linked_tasks", "pending_since")}
+        for k in ("pending_asana_mod", "pending_slack_keys", "pending_canvas_hash",
+                  "pending_email_ids", "unlinked_dm"):
+            summary[k] = len(data.get(k) or ())
+        return summary
     return data if isinstance(data, dict) else {}
 
 
@@ -415,6 +424,8 @@ def _dm_anchors(board, now):
             continue
         for row in (ticket.get("events") or []) + (ticket.get("threads") or []):
             url = str(row.get("source_url") or row.get("url") or "")
+            if "/archives/D" not in url:
+                continue
             match = re.fullmatch(r"(https://(?:[\w-]+\.)*slack\.com/archives/(D[A-Z0-9]{8,})/p)(\d{10})(\d{6})(?:[?#].*)?", url)
             if not match or not 0 <= now.timestamp() - int(match[3]) <= 7 * 86400:
                 continue
@@ -454,11 +465,13 @@ def _contextual_messages(messages, anchors):
 
 
 def _unlinked(board, seen, messages):
-    known = _board_known_slack_keys(board)
     review = dict(seen.get("unlinked_dm") or {})
     for m in messages:
         if m.get("candidates"):
             review[m["key"]] = {"url": m["url"], "refs": [v["ticket"] for v in m["candidates"]]}
+    if not review:
+        return {}
+    known = _board_known_slack_keys(board)
     cutoff = settings.now().timestamp() - 7 * 86400
     return {k: v for k, v in review.items() if k not in known
             and re.fullmatch(r"D[A-Z0-9]+:\d+\.\d+", k) and float(k.split(":")[1]) >= cutoff}
@@ -1604,8 +1617,6 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
             prio_lead_id = str(prio_cfg.get("slack_user_id") or "")
             prio_lead_name = str(prio_cfg.get("who") or "").strip().lower()
             owner_first = (str(settings.owner_name() or "").strip().split() or [""])[0].lower()
-            client_short = str(settings.client_short() or "").strip().lower()
-            workstream_kw = str(settings.section("owner").get("workstream") or "").strip().lower()
 
             for h in hits:
                 if h["key"] in swept_slack or h["key"] in new_pending_slack:

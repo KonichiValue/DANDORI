@@ -252,6 +252,18 @@ def last_change() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def activity_summary(day=""):
+    """Return a small banner, plus today's ticket labels only for the local workspace."""
+    data = _activity.load({}, copy_value=False)
+    if not isinstance(data, dict) or not data:
+        return {}
+    summary = {key: data.get(key) for key in ("at", "text")}
+    if day:
+        summary["labels"] = {r["ref"]: r["lines"][0] for r in data.get("recent", [])
+                             if r["ref"] and not r["removed"] and r["at"][:10] == day}
+    return summary
+
+
 def _describe(old, new):
     def short(value, size=72):
         if isinstance(value, dict):
@@ -279,7 +291,15 @@ def _describe(old, new):
     for key in ("summary", "waiting"):
         if new[key] != old[key]:
             lines.append(short(new[key], 240) if new[key] else key.capitalize() + " cleared")
-    fresh = [e for e in new["events"] if e not in old["events"] and isinstance(e, dict)]
+    previous = old["events"]
+    events = new["events"]
+    # The common case is an append. Avoid searching the entire history for
+    # every event on long-lived tickets.
+    if events[:len(previous)] == previous:
+        fresh = [e for e in events[len(previous):] if isinstance(e, dict)]
+    else:
+        known = {json.dumps(e, sort_keys=True) for e in previous}
+        fresh = [e for e in events if isinstance(e, dict) and json.dumps(e, sort_keys=True) not in known]
     for e in sorted(fresh, key=lambda e: (e.get("on", ""), e.get("at", "")), reverse=True)[:3]:
         lines.append(" · ".join(short(e[k], 170) for k in ("at", "who", "what") if e.get(k)))
     for job in sorted(old["items"].keys() | new["items"].keys()):
@@ -295,7 +315,8 @@ def _describe(old, new):
 def record_changes(before: tuple[dict, set], after: dict) -> None:
     tickets, notes = change_snapshot(after)
     old, known = before
-    count = sum(old.get(k) != tickets.get(k) for k in old.keys() | tickets.keys())
+    changed = [k for k in old.keys() | tickets.keys() if old.get(k) != tickets.get(k)]
+    count = len(changed)
     added = len(notes - known)
     parts = []
     if added:
@@ -307,11 +328,10 @@ def record_changes(before: tuple[dict, set], after: dict) -> None:
     change = {"at": settings.now().isoformat(timespec="seconds"), "text": " · ".join(parts)}
     # Private, bounded, one entry per ticket. Never include drafts in a banner.
     recent = []
-    for key in sorted(old.keys() | tickets.keys(), key=str):
+    for key in sorted(changed, key=str)[:40]:
         first, last = old.get(key), tickets.get(key)
-        if first != last:
-            recent.append(dict(ref=(last or first)["ref"], at=change["at"],
-                               lines=_describe(first, last), removed=not last))
+        recent.append(dict(ref=(last or first)["ref"], at=change["at"],
+                           lines=_describe(first, last), removed=not last))
     refs = {r["ref"] for r in recent}
     recent.extend(r for r in last_change().get("recent", []) if r["ref"] not in refs)
     change["recent"] = recent[:40]
