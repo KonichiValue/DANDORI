@@ -670,7 +670,8 @@ def tick_from_page(body: dict) -> tuple[int, dict]:
         }.get(verb) or posted_said(n, item=after_item)
         reply: dict = {"said": said}
         if compact or (verb == "step" and before.get("state", "todo") == after_item.get("state", "todo")):
-            _queue_rebuild()
+            if not compact:
+                _queue_rebuild()
             reply.update(previous=previous, **drawn())
         else:
             reply.update(_move_reply(after_data, ticket, offset, previous))
@@ -1482,33 +1483,12 @@ class Handler(BaseHTTPRequestHandler):
             self.json_out(200, setup_page.get_profile())
             return
         if path in ("/", "/index.html", "/desk"):
-            if path != "/desk" and workspace_app.home():
-                self.send_response(302)
-                self.send_header("Location", "/workspace")
-                self.send_header("Content-Length", "0")
-                self._send_security_headers()
-                self.end_headers()
-                return
-            if not BOARD.exists() or not setup_page.setup.CONFIG.exists():
-                self.send_response(302)
-                self.send_header("Location", "/setup")
-                self.send_header("Content-Length", "0")
-                self._send_security_headers()
-                self.end_headers()
-                return
-            try:
-                served, served_gzip = rebuild_response()
-            except Exception as exc:  # noqa: BLE001
-                print(f"GET / render failed: {exc}", file=sys.stderr, flush=True)
-                self.send(500, b"render failed", "text/plain")
-                return
-            with job_lock:
-                if job["state"] == "done":
-                    job.update(
-                        state="idle",
-                        message=last_refreshed() or f"Last refreshed {job['at']}",
-                    )
-            self.send_precompressed(200, served, served_gzip, "text/html; charset=utf-8")
+            # A redirect without a fragment preserves links to individual jobs.
+            self.send_response(302)
+            self.send_header("Location", "/workspace")
+            self.send_header("Content-Length", "0")
+            self._send_security_headers()
+            self.end_headers()
             return
         self.send(404, b"not here", "text/plain")
 
@@ -1789,6 +1769,10 @@ class Handler(BaseHTTPRequestHandler):
             if err_code:
                 self.json_out(err_code, err_payload)
                 return
+            if body.get("workspace") and not (body.get("history") or body.get("clear_history") or body.get("undo")):
+                if body.get("deliveryRevision") != workspace_app.delivery_revision():
+                    self.json_out(409, {"error": "This ticket changed. Reopen it before editing."})
+                    return
             code, reply = quick_edit.run(body)
             if (
                 code == 200
@@ -1832,7 +1816,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_out(400, {"error": "say which ticket"})
                 return
             try:
-                got = asana_status.set_status(ref)
+                if body.get("preview") or "expectedStatus" in body:
+                    if body.get("deliveryRevision") != workspace_app.delivery_revision():
+                        self.json_out(409, {"error": "Review the latest ticket before updating Asana."})
+                        return
+                    ticket = asana_status.find(board.load(BOARD, track_base=False), ref)
+                    target = asana_status.desired_owned_status(ticket) if ticket else ""
+                    if not target:
+                        self.json_out(200, {"message": "No status change is available for this assigned ticket."})
+                        return
+                    if body.get("preview"):
+                        self.json_out(200, {"target": target, "current": ticket["asana"].get("status"),
+                                            "gid": str(ticket.get("id") or "")})
+                        return
+                    if body.get("expectedStatus") != target or body.get("gid") != str(ticket.get("id") or ""):
+                        self.json_out(409, {"error": "The proposed status changed. Review it again."})
+                        return
+                    got = asana_status.set_status(ref, expected=(body["gid"], target))
+                else:
+                    got = asana_status.set_status(ref)
             except Exception as exc:  # noqa: BLE001
                 print(f"/api/asana-status failed: {exc}", file=sys.stderr, flush=True)
                 got = {"error": "could not update Asana status"}

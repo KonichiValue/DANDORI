@@ -80,17 +80,6 @@ def legacy():
     return settings.CONFIG.is_file() and (settings.STATE_DIR / "board.json").is_file()
 
 
-def home():
-    # Native v2 always opens Today. Source installs retain an explicit
-    # preference for the old long-form desk, still available at /desk.
-    if getattr(sys, "_dandori_store", None) or not settings.CONFIG.is_file():
-        return True
-    if (settings.STATE_DIR / "workspace.sqlite3").is_file():
-        rev, prefs = store().current_preferences()
-        return not rev or bool(prefs["home"])
-    return True
-
-
 def catalog():
     entries = {}
     for key, value in sorted(os.environ.items()):

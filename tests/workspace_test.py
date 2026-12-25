@@ -66,14 +66,43 @@ class Workspace(unittest.TestCase):
         self.s.configure(dict(DEFAULTS, interval=0), 1, 330)
         self.assertEqual(self.s.schedule(999, 3), ([], None))
 
-    def test_native_and_source_home_preference(self):
-        settings.CONFIG.write_text("{}")
-        self.assertTrue(app.home())
+    def test_local_draft_guards_and_undo(self):
+        import quick_edit as edit
+        import board
+        target = settings.STATE_DIR / "board.json"
+        target.parent.mkdir(exist_ok=True)
+        def write(message, sent=False):
+            d = dict(body_en=message, body_ruby="{本|ほん}", sent=sent)
+            job = dict(id=12, state="todo", draft=d)
+            target.write_text(json.dumps(dict(next_id=13,tickets=[dict(id="17",ref="Books", items=[job])])), encoding="utf-8")
+        def read():
+            return board.by_id(board.load(), 12)[1]["draft"]["body_en"]
+        body = dict(manual=True, kind="draft", ref="item:12", draft=1, text=dict(en="New"),
+                    deliveryRevision="guard")
+        with patch.multiple(board, BOARD=target, LOCKFILE=target.with_suffix(".lock")), \
+                patch.object(app, "delivery_revision", return_value="guard"), \
+                patch.object(edit.keep, "keep"), patch.object(edit, "_validate_candidate", return_value=[]), \
+                patch.object(board, "_validate_before_save"), patch.object(edit, "_ask_json", side_effect=AssertionError):
+            write("Original")
+            self.assertEqual(edit.run(dict(body, deliveryRevision="old"))[0], 409)
+            self.assertEqual(edit.run(dict(body, text={"link":"replace"}))[0], 400)
+            code, saved = edit.run(body)
+            self.assertEqual(code, 200, saved)
+            self.assertEqual(read(), "New")
+            self.assertEqual(edit.run(dict(undo=saved["undo_id"]))[0], 200)
+            self.assertEqual(read(), "Original")
+            code, saved = edit.run(body)
+            stale = board.load()
+            write("Posted", True)
+            self.assertEqual(edit.run(dict(undo=saved["undo_id"]))[0], 409)
+            self.assertEqual(edit.run(body)[0], 409)
+            with self.assertRaises(ValueError):
+                board.save(stale, require_current=True)
+            self.assertEqual(read(), "Posted")
+
+    def test_legacy_launch_preference_keeps_user_data(self):
         self.s.configure(dict(DEFAULTS, home=False), 1, 1)
-        self.assertEqual(app.home(), bool(getattr(sys, "_dandori_store", None)))
-        with Store(self.home/"state").open(write=True) as db:
-            db.execute("DELETE FROM prefs")
-        self.assertTrue(app.home())
+        self.assertFalse(self.s.current_preferences()[1]["home"])
 
     def test_delivery_week_calendar_and_revision(self):
         import calendar_sync

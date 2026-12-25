@@ -66,6 +66,9 @@
 <article id="detail" hidden tabindex="-1" aria-labelledby="headline">
 <div class="line"><small id="origin"></small><button class="plain" id="backToList">Back to list</button></div>
 <h2 id="headline"></h2><p id="when"></p><a id="link" target="_blank" rel="noopener noreferrer" hidden>View original ↗</a>
+<div class="line" id="ticketTools" hidden>
+<button id="reviseTicket">Ask or revise</button><button id="statusReview">Review Asana status</button>
+</div>
 <button id="jobBrief" class="plain" hidden>Work on this ticket</button>
 <div id="detailTabs" role="group" aria-label="Ticket details" hidden></div>
 <pre id="evidence"></pre>
@@ -94,6 +97,25 @@
 </article>
 <p id="hint">Choose a task to see its details.</p>
 </div></section>
+<dialog id="revisionDialog" aria-labelledby="revisionTitle">
+<div class="line"><h2 id="revisionTitle">Edit draft</h2><button id="closeRevision">Close</button></div>
+<p id="revisionSubject"></p>
+<section id="manualEditor">
+<label id="jaLabel">日本語 · Keep {漢字|かんじ} for readings<textarea id="jaText" rows="6" maxlength="20000"></textarea></label>
+<label id="enLabel">English<textarea id="enText" rows="6" maxlength="20000"></textarea></label>
+<div class="line"><small>Saved to this board only. Nothing is posted.</small><button class="primary" id="saveRevision">Save draft</button></div>
+</section>
+<section id="reviewEditor">
+<div class="pair"><label>Work on<select id="reviewKind"></select></label>
+<label>Model<select id="reviewTier"><option value="sonnet">Sonnet</option><option value="opus">Opus</option></select></label></div>
+<div id="reviewHistory" aria-live="polite"></div>
+<label>Question or revision<textarea id="reviewPrompt" maxlength="4000" rows="3" placeholder="Check the latest reply or shorten this draft…"></textarea></label>
+<label>Optional screenshot<input id="reviewImage" type="file" accept="image/jpeg,image/png,image/webp"></label>
+<p class="muted">Your configured delivery assistant receives the ticket, relevant board context, prior conversation and evidence. It can check sources and edit this board. Review changes before posting.</p>
+<div class="line"><button id="forgetReview">Clear conversation</button><button class="primary" id="submitReview">Ask or revise</button></div>
+</section>
+<div class="line"><p id="revisionNotice" role="status"></p><button id="undoRevision" hidden>Undo edit</button></div>
+</dialog>
 <dialog id="briefDialog" aria-labelledby="briefTitle">
 <div class="line"><h2 id="briefTitle">Review handoff</h2><button id="closeBrief">Close</button></div>
 <p id="briefScope"></p>
@@ -133,7 +155,7 @@
 <details id="more"><summary>Sync and privacy</summary>
 <div><label>Check connected sources<select id="interval"><option value="2">Every 2 minutes</option><option value="5">Every 5 minutes</option><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="0">Manually</option></select></label>
 </div>
-<label class="check"><input type="checkbox" id="home">Open Today on launch</label>
+<input type="hidden" id="home">
 <label class="check"><input type="checkbox" id="alerts">Notify me about new activity on Mac</label>
 <label class="check"><input type="checkbox" id="quiet">Mute notifications outside 08:00–20:00</label>
 <label class="check"><input type="checkbox" id="share">Allow connected assistants to read Today through MCP</label>
@@ -148,7 +170,9 @@
 <div class="line"><h3>Delivery connections</h3><button id="checkLinks">Test connections</button></div>
 <p id="checkStatus" role="status"></p><a id="authLink" hidden target="_blank" rel="noopener noreferrer">Continue sign-in ↗</a>
 <div id="checks"></div></section>
-<a href="/setup" id="advanced">Set up the Asana and Slack delivery desk</a>
+<button id="targets" hidden>View sync coverage</button>
+<div id="targetList" hidden></div>
+<a href="/setup" id="advanced">Configure delivery sources</a>
 <hr><div class="line"><h3 id="updatesTitle" tabindex="-1">App updates</h3><small id="version"></small></div>
 <p id="updateStatus" role="status"></p>
 <label id="autoBox" hidden class="check"><input type="checkbox" id="autoUpdates">Check automatically</label>

@@ -21,7 +21,7 @@ function el(){
 }
 for(const match of html.matchAll(/ id="([^"]+)"/g))elements.set(match[1],el());
 const get=id=>{assert.ok(elements.has(id),id);return elements.get(id);};
-const meta=(key,id)=>selector=>({getAttribute:()=>selector.includes('desk-key')?key:id});
+const meta=(key,id)=>selector=>selector==='main'?el():({getAttribute:()=>selector.includes('desk-key')?key:id});
 let session='original',fail=false,serverKey='first',response;
 const context={
   document:{getElementById:get,querySelector:meta('first','original'),querySelectorAll:()=>[],
@@ -561,7 +561,55 @@ async function handoffPreview(){
   console.log('Ticket handoff passed · copy-only default, desktop preferences and reviewed text');
 }
 
+async function reviewInPlace(){
+  const jobs=[{id:'12',state:'todo',title:'Review',draft_count:1}];
+  const tickets=[{ref:'Books',title_en:'Library',jobs}];
+  const requests=[];
+  let approved=false;
+  const {listeners}=syntheticTab(async(url,request)=>{
+    const a=JSON.parse(request.body);
+    requests.push(a);
+    if(a.action==='editor')return reply({});
+    if(a.action==='asana')return reply(a.preview?{current:'Ready',target:'Review',gid:'17'}:{now:'Review'});
+    if(a.action==='revise')return reply(a.history?{turns:[]}:a.undo?{undone:true}:{action:'edit',undo_id:'example'});
+    const job={...item,source:'desk',job:'12',status:'todo',draft_count:1};
+    if(a.action==='detail')return reply({...job,note:'',drafts:[{number:1,en:'First draft'}]});
+    return reply({...snapshot(),items:[job],legacy:true,deliveryRevision:'guard'});
+  },{confirm:()=>approved,location:{hash:'#job-12-draft-1'},window:{innerWidth:900,DandoriTicket:()=>({
+    clear(){},meetingSlot:()=>({}),show:async()=>true,index:async revision=>({revision,board:'stamp',tickets})
+  })}});
+  await settle();
+  assert.equal(get('ticketTools').hidden,false);
+  get('statusReview').onclick();await settle();
+  assert.equal(requests.filter(a=>a.action==='asana').length,1);
+  assert.equal(requests.find(a=>a.action==='asana').preview,true);
+  approved=true;
+  get('statusReview').onclick();await settle();
+  assert.equal(requests.filter(a=>a.expectedStatus==='Review'&&a.gid==='17').length,1);
+  const actions=get('drafts').children[0].children.at(-1);
+  actions.children.find(x=>x.textContent==='Edit draft').onclick();await settle();
+  assert.equal(get('enText').value,'First draft');
+  get('enText').value='Local change';
+  listeners.input({target:get('enText')});
+  assert.equal(requests.filter(a=>a.action==='editor').at(-1).dirty,true);
+  get('saveRevision').onclick();await settle();
+  const write=requests.find(a=>a.manual);
+  assert.equal(write.ref,'item:12');
+  assert.deepEqual(write.text,{en:'Local change'});
+  assert.equal(write.deliveryRevision,'guard');
+  assert.equal(requests.filter(a=>a.action==='editor').at(-1).dirty,false);
+  get('undoRevision').onclick();await settle();
+  assert.equal(get('enText').value,'First draft');
+  assert.ok(requests.some(a=>a.undo==='example'));
+  get('revisionDialog').close();get('revisionDialog').onclose();
+  get('reviseTicket').onclick();await settle();
+  assert.ok(requests.some(a=>a.history&&a.kind==='job'&&a.ref==='item:12'));
+  assert.ok(!/['"]\/desk\b/.test(script+html));
+  console.log('Unified editor passed · old job links, save, undo, approval and editor protection');
+}
+
 async function openCards(){
+  await reviewInPlace();
   await handoffPreview();
   const states=['todo','waiting','hold'];
   const items=states.map((status,i)=>({...item,id:i+1,status}));

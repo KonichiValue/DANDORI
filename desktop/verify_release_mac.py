@@ -67,6 +67,11 @@ class Promotion(unittest.TestCase):
         with patch("builtins.print"):
             mac.ship(self.work, self.team, self.work, self.versions)
 
+    def test_public_only_never_touches_a_mirror(self):
+        with patch("builtins.print"):
+            mac.ship(self.work, self.team, self.work, self.versions[:1], public_only=True)
+        self.assertEqual(list(self.rows), [mac.CHANNELS[0][0]])
+
     def test_resume_waits_without_resubmitting(self):
         (self.work / "submission-started").touch()
         app = self.work / mac.APP

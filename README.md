@@ -8,7 +8,7 @@
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-**In the source tree · 2.0.3 · Build 13**
+**In the source tree · 2.0.4 · Build 14**
 
 See what changed on a ticket, follow the work blocking it and open the script for one meeting. The stable Mac download above is an earlier build. Merging source changes leaves installed copies on their existing version until a signed release is available.
 
@@ -30,7 +30,7 @@ The signed app includes its runtime. Local tasks work without a separate Python 
 
 ### Already running a delivery desk?
 
-If a registered Mac service owns your desk, the native window attaches to it. **Settings → Connections → Open full delivery desk** opens the existing delivery interface on the same board. You can move between the two views without copying your tickets.
+A registered Mac service continues to own the board. The native window opens Today and uses that service’s database and scheduler. Existing job bookmarks open the same job in Today.
 
 - Save edits and make a backup before upgrading. Leave the registered checkout, client directory and service in place.
 - Opening a new window leaves the managed engine at its current version. To upgrade both, follow [Switch a managed Mac to the signed release](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release) with the matching source and signed app.
@@ -86,7 +86,12 @@ In the example, job #48 has three steps. Check off the box count, read the drive
 
 Choose **Today → My Work** for one card per active ticket on the connected board. Due actions come first, followed by recently changed tickets. **Tracking** keeps tickets with no open action in view. A completed ticket stays visible while you have unfinished work on it. Open a card for the full checklist, timeline, milestones or **Work on this ticket**.
 
-For detailed draft revision and delivery-specific controls, go to **Settings → Connections → Open full delivery desk**. It shares the same board.
+### Edit and review without leaving Today
+
+- **Edit draft** saves the original languages locally. Keep readings such as `{本|ほん}` when changing Japanese text. **Undo edit** restores the prior wording while the item is unchanged. A conflicting edit leaves your text available to copy.
+- **Ask or revise** opens the delivery assistant for a job, ticket walkthrough, meeting script or draft. Choose a model, add an optional screenshot and review the scope before submitting. The assistant can change board content. A saved conversation stays attached to its subject. Use **Clear conversation** to forget it.
+- **Review Asana status** previews an eligible change on an assigned ticket. Confirm the exact change to update Asana or cancel to leave it alone. **Posted and close** records a message you already sent.
+- **Settings → Connections → View sync coverage** lists the sources and scan schedule. **Edit delivery setup** opens the configuration form.
 
 ## Meeting scripts
 
@@ -222,7 +227,7 @@ Close open dialogs first. Single-key shortcuts work outside text fields. Deliver
 | macOS blocks the app | Stop and record the warning and version. Confirm that the ZIP came from the release page and ask your administrator to check it. Keep macOS security settings enabled. |
 | A blank workspace instead of your usual tickets | Confirm which app and workspace you opened. Check that the existing service is available before setting up another desk. Avoid starting a second scheduler. |
 | Only Today is visible | Local tasks work before delivery setup. Check **Settings → Connections** and confirm that the intended delivery board is configured. |
-| An item is missing | Clear the search and source filter. Check **Open**, **Closed** and **Archived**. Use **Settings → Connections → Open full delivery desk** to look up the job number. |
+| An item is missing | Clear the search and source filter. Check **Open**, **Closed** and **Archived**. Search Today by job number or choose **My Work** to include tickets without an open checklist. |
 | Several cards have the same colour | Read their status lines. If all are Waiting, all will be blue. Use **Open** to see mixed states when present. |
 | A script is missing from Upcoming | Open **All tickets** and check the slot, cancellation flag and latest ticket activity. |
 | A source says changes are pending | Check the last verified time, finish any browser approval and retry **Check for changes**. An expired grant may require reconnecting the source. |
@@ -231,7 +236,7 @@ Close open dialogs first. Single-key shortcuts work outside text fields. Deliver
 
 ## For contributors
 
-The native desktop uses Tauri 2. Rust handles the local HTTP service, Today storage, sync scheduling, connection checks, board projections and credential access. Python still handles Full desk rendering, client hooks, some application commands, agent orchestration and transfer encryption.
+The native desktop uses Tauri 2. Rust handles the local HTTP service, Today storage, sync scheduling, connection checks, board projections and credential access. Python still handles offline report rendering, client hooks, some application commands, agent orchestration and transfer encryption.
 
 Start with the [architecture guide](GUIDE.md) and [native build instructions](desktop/README.md). Use a clean checkout and a disposable workspace. With Node and the project’s Python dependencies installed, these checks exercise the UI, connector consent and managed installation logic.
 

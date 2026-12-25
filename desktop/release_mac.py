@@ -231,10 +231,11 @@ def publish(repo, commit, assets, expected, version):
     print(f"Verified https://github.com/{repo}/releases/tag/{tag}", flush=True)
 
 
-def ship(work, team, signer, refs):
+def ship(work, team, signer, refs, *, public_only=False):
     app = export(work, team)
-    require(len(CHANNELS) == len(refs), "A verified commit is required for each repository.")
-    targets = [(repository(channel), ref) for channel, ref in zip(CHANNELS, refs)]
+    channels = CHANNELS[:1] if public_only else CHANNELS
+    require(len(channels) == len(refs), "A verified commit is required for each repository.")
+    targets = [(repository(channel), ref) for channel, ref in zip(channels, refs)]
     for repo, ref in targets:
         source_commit(repo, ref)
     with tempfile.TemporaryDirectory(dir=work) as tmp:
@@ -261,6 +262,9 @@ def main():
     cmd = actions.add_parser("publish")
     cmd.add_argument("--sparkle-bin", type=Path, required=True)
     cmd.add_argument("--commits", nargs=2, metavar=("PUBLIC", "INTERNAL"), required=True)
+    public = actions.add_parser("publish-public")
+    public.add_argument("--sparkle-bin", type=Path, required=True)
+    public.add_argument("--commit", required=True)
     args = parser.parse_args()
     os.umask(0o077)
     os.environ.setdefault("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer")
@@ -277,6 +281,8 @@ def main():
         upload(work, args.team)
     elif args.action == "verify":
         release.verify_signed.verify(export(work, args.team), args.team)
+    elif args.action == "publish-public":
+        ship(work, args.team, args.sparkle_bin, [args.commit], public_only=True)
     elif args.action == "publish":
         ship(work, args.team, args.sparkle_bin, args.commits)
 

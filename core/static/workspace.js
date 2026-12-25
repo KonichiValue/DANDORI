@@ -28,7 +28,7 @@
   let attempt = 0, failures = 0, activeRequest = 0;
   function flash(text) {
     const box = $('message');
-    const top = ['briefDialog','connection','preferences'].find(id => $(id).open);
+    const top = ['revisionDialog','briefDialog','connection','preferences'].find(id => $(id).open);
     (top ? $(top) : document.querySelector('main')).append(box);
     box.textContent = text;
     box.hidden = false;
@@ -41,7 +41,7 @@
   async function api(action, input={}, url='/api/workspace', retry=true, abort=new AbortController()) {
     const boardRead=['state','delivery','detail','meetings'].includes(action);
     const read=boardRead || action==='activity' || action==='status' || action==='catalog';
-    const limit = setTimeout(() => abort.abort(), read ? 12000 : action==='watch' ? 26000 : 110000);
+    const limit = setTimeout(() => abort.abort(), read ? 12000 : action==='watch' ? 26000 : ['revise','asana'].includes(action) ? 300000 : 110000);
     try {
       const response = await fetch(url,{method:'POST', headers:{'Content-Type':'application/json','X-Desk-Key':key},
         body:JSON.stringify({...input,action}),signal:abort.signal}).catch(() => {
@@ -166,7 +166,7 @@
     const summary=state.legacyCheck || (n?health:hints[state.prefs.role]||'Local tasks');
     if($('focus').textContent!==summary)$('focus').textContent=summary;
     const panel=$('coverage');
-    if(state.legacy) buttons.push(['Delivery board · '+(state.legacyCheck || 'See desk for sync status'),'desk',state.legacyWarning]);
+    if(state.legacy) buttons.push(['Delivery board · '+(state.legacyCheck || 'Check connections'),'desk',state.legacyWarning]);
     if(plan && state.legacy){
       const parts=[plan.failed?'Calendar check failed':state.calendarBehind?'Calendar behind':'Calendar'];
       if(plan.waiting)parts.push('Awaiting notes for '+plan.waiting+(plan.waiting===1?' meeting':' meetings'));
@@ -181,7 +181,7 @@
       const keep=new Set();
       buttons.forEach(([text,id,warn],index)=>{
         const source=id==='desk'?'desk-'+index:id;
-        const row=rows.get(source)||button(text,()=>id==='desk'?location.assign('/desk'):settings());
+        const row=rows.get(source)||button(text,()=>id==='desk'?$('connections').click():settings());
         keep.add(source);
         row.dataset.source=source;
         row.className=warn?'warn':'';
@@ -709,6 +709,8 @@
     checkBrief();
     if(oldBoard!==state.deliveryRevision||data.reset||data.removed.length||data.items.length||data.seen.length||oldPrefs!==state.rev||oldSources!==state.sources.map(sourceIdentity).join()) render();
     if($('preferences').open) accounts();
+    const deepLink=/^#job-(\d+)(?:-draft-(\d+))?$/.exec(location.hash);
+    if(!attempt && desk && deepLink)selectJob(deepLink[1]);
     if(!attempt && desk && ['#meeting','#milestones','#week'].includes(location.hash))setMode(location.hash==='#milestones'?'milestone':location.hash.slice(1));
     if(!attempt++ && ((!state.rev&&!state.legacy&&!state.items.length) || ['#settings','#updates'].includes(location.hash))) settings();
   }
@@ -967,8 +969,9 @@
     $('explain').hidden=!onboarding;
     $('more').open=!onboarding; $('home').disabled=!state.legacy||state.storage==='rust';
     $('save').textContent=onboarding?'Start using Today':'Save settings';
-    $('advanced').textContent=state.legacy?'Open full delivery desk ↗':'Set up the Asana and Slack delivery desk';
-    $('advanced').href=state.legacy?'/desk':'/setup';
+    $('targets').hidden=!state.legacy;
+    $('targetList').hidden=true;
+    $('advanced').textContent=state.legacy?'Edit delivery setup':'Set up Asana and Slack';
     accounts();
     if(!$('preferences').open)$('preferences').showModal();
     $('orderHelp').hidden=!desk;
@@ -1117,7 +1120,7 @@
         automatic:f&4,waiting:f&8,attached:f&16,found:f&32});
     });
     addEventListener('dandori-update-ready',async()=>{
-      if(stoppingForUpdate||!state?.desktop||busy||unsaved()||$('title').value.trim()||dirty)return;
+      if(stoppingForUpdate||!state?.desktop||busy||revisionDirty()||unsaved()||$('title').value.trim()||dirty)return;
       stoppingForUpdate=true;
       try{
         await api('quit',{},'/api/desktop/quit',false);
@@ -1576,12 +1579,194 @@
       }
     }
   });
+  on('targets',async()=>{
+    const list=$('targetList');
+    if(!list.hidden){list.hidden=true;return;}
+    const response=await fetch('/api/targets',{headers:{'X-Desk-Key':key},cache:'no-store'})
+      .catch(()=>{throw Error('Sync coverage is unavailable.');});
+    if(!response.ok)throw Error('Could not read sync coverage.');
+    const data=await response.json();
+    list.replaceChildren(el('p',data.auto_sweep_mins?'Scan every '+data.auto_sweep_mins+' min':'Automatic scans off'));
+    for(const source of data.sources||[]){
+      const section=el('details',''),items=el('ul','');
+      section.append(el('summary',[source.name,source.status,source.cadence].filter(Boolean).join(' · ')),
+        el('p',source.summary||''));
+      for(const name of source.items||[])items.append(el('li',name));
+      section.append(items);list.append(section);
+    }
+    list.hidden=false;
+  });
+  function activeTicket(){
+    const row=shown.find(r=>r.key===cursor);
+    if(!row?.ref||!boundRevision||boundRevision!==desk?.revision||row.job!==showingJob)
+      throw Error('Reopen the current ticket first.');
+    return {ticket:row.ref,job:row.job,revision:boundRevision};
+  }
+  on('statusReview',async()=>{
+    const {ticket,revision}=activeTicket();
+    const info={ticket,deliveryRevision:revision};
+    const endpoint='/api/asana-status';
+    const data=await api('asana',{...info,preview:true},endpoint,false);
+    if(!data.target){flash(data.message);return;}
+    if(activeTicket().ticket!==ticket||desk.revision!==revision)throw Error('Review the latest ticket.');
+    if(!confirm('Update '+ticket+' in Asana?\n'+(data.current||'No status')+' → '+data.target))return;
+    const updated=await api('asana',{...info,gid:data.gid,expectedStatus:data.target},endpoint,false);
+    flash(updated.now?'Asana status updated to '+updated.now:updated.message);
+    await refresh();
+  });
+  let editor=null;
+  const revisionBox=$('revisionDialog');
+  function revisionDirty(){
+    if(!editor)return false;
+    if(editor.busy)return true;
+    if(!editor.draft)return !!($('reviewPrompt').value.trim()||$('reviewImage').value);
+    return ['ja','en'].some(k=>$(k+'Text').value!==editor.original[k]);
+  }
+  function leaveEditor(){
+    if(editor?.busy)return;
+    if(revisionDirty()&&!confirm('Discard your unsaved text?'))return;
+    revisionBox.close();
+  }
+  on('closeRevision',leaveEditor);
+  revisionBox.oncancel=e=>{e.preventDefault();leaveEditor();};
+  revisionBox.onclose=()=>{
+    editor=null;
+    for(const field of ['jaText','enText','reviewPrompt','reviewImage'])$(field).value='';
+    $('reviewHistory').replaceChildren();
+    editState();
+  };
+  function reviewSlot(session){
+    const kind=session.number?'draft':$('reviewKind').value;
+    const job=kind==='job'||kind==='draft';
+    return {kind,ref:job?'item:'+session.job:'ticket:'+session.ticket,draft:session.number||1};
+  }
+  function revisionRequest(session,input){
+    return api('revise',{workspace:true,...reviewSlot(session),deliveryRevision:session.revision,...input},
+      '/api/quick-edit',false);
+  }
+  function drawTurn(turn){
+    const card=el('article','');
+    card.append(el('small',turn.instruction||'Previous question'),el('p',turn.answer_text||turn.summary));
+    for(const step of turn.flow||[])card.append(el('p',[step.who,step.step,step.detail].filter(Boolean).join(' · ')));
+    for(const file of turn.files||[]){
+      if(!/^https:\/\//i.test(file.href)&&!/^\/doc\/[^\\]+$/.test(file.href))continue;
+      const a=el('a',file.caption||file.label||'View evidence');
+      a.href=file.href;a.target='_blank';a.rel='noopener noreferrer';card.append(a);
+    }
+    if(turn.suggested_prompt)card.append(button('Use suggested revision',()=>{
+      if(!$('reviewPrompt').value||confirm('Replace the current instruction?')){
+        $('reviewPrompt').value=turn.suggested_prompt;$('reviewPrompt').focus();editState();
+      }
+    }));
+    $('reviewHistory').append(card);
+  }
+  async function readTurns(){
+    const session=editor;
+    const request=session.request=Symbol();
+    $('reviewHistory').replaceChildren();
+    $('undoRevision').hidden=true;session.undo=null;
+    const data=await revisionRequest(session,{history:true});
+    if(editor!==session||request!==session.request)return;
+    for(const turn of data.turns)drawTurn(turn);
+    const last=data.turns.at(-1);
+    if(last?.undo_id&&!last.undone_at){session.undo=last.undo_id;$('undoRevision').hidden=false;}
+    $('reviewHistory').scrollTop=$('reviewHistory').scrollHeight;
+  }
+  $('reviewKind').onchange=()=>readTurns().catch(e=>flash(e.message));
+  async function openRevision(slot,draft=null){
+    if(!slot.revision||slot.revision!==desk?.revision||revisionBox.open)throw Error('Review the current ticket.');
+    const original={ja:draft?.ruby||draft?.ja||'',en:draft?.en||''};
+    editor={...slot,original,draft,busy:false};
+    $('revisionTitle').textContent=draft?'Edit draft':'Ask or revise';
+    $('revisionSubject').textContent=[slot.ticket,slot.job?'Job #'+slot.job:'',slot.number?'Draft '+slot.number:''].filter(Boolean).join(' · ');
+    $('manualEditor').hidden=!draft;$('reviewEditor').hidden=!!draft;
+    $('revisionNotice').textContent='';$('undoRevision').hidden=true;
+    for(const k of ['ja','en']){
+      $(k+'Text').value=original[k];$(k+'Label').hidden=!original[k];
+    }
+    const choices=slot.number?[['draft','This draft']]:[
+      ...(slot.job?[['job','Job and checklist']]:[]),['ticket','Ticket walkthrough'],['script','Meeting script']];
+    $('reviewKind').replaceChildren(...choices.map(([key,title])=>{
+      const option=el('option',title);option.value=key;return option;
+    }));
+    $('reviewKind').value=choices[0][0];
+    revisionBox.showModal();
+    if(!draft){$('reviewPrompt').focus();await readTurns();}
+  }
+  on('reviseTicket',()=>openRevision(activeTicket()));
+  async function applyRevision(input){
+    const session=editor;
+    if(!session||session.busy)return;
+    session.busy=true;session.request=null;editState();
+    const controls=['reviewKind','reviewPrompt','reviewTier','reviewImage','enText','jaText','closeRevision','forgetReview','submitReview','saveRevision','undoRevision'];
+    for(const name of controls)$(name).disabled=true;
+    $('revisionNotice').textContent=input.instruction?'Checking the ticket…':'Saving…';
+    try{
+      const result=await revisionRequest(session,input);
+      if(result.turn)drawTurn(result.turn);
+      if(input.instruction){$('reviewPrompt').value='';$('reviewImage').value='';}
+      if(result.undo_id||input.undo){
+        session.undo=result.undo_id;
+        $('undoRevision').hidden=!session.undo;
+        if(session.draft){
+          if(input.undo){
+            for(const k of ['ja','en'])$(k+'Text').value=session.before[k];
+          }else session.before=session.original;
+          session.original={ja:$('jaText').value,en:$('enText').value};
+        }
+      }
+      $('revisionNotice').textContent=result.action==='answer'?'':result.summary||'Saved.';
+      $('reviewHistory').scrollTop=$('reviewHistory').scrollHeight;
+      if(result.undo_id||result.undone||result.reload){
+        await refresh();
+        if(desk?.revision===state.deliveryRevision)session.revision=desk.revision;
+      }
+    }catch(e){$('revisionNotice').textContent=e.message;}
+    finally{
+      session.busy=false;editState();
+      for(const name of controls)$(name).disabled=false;
+    }
+  }
+  on('saveRevision',()=>{
+    if(!revisionDirty())return;
+    const text={};
+    for(const k of ['ja','en'])if(editor.original[k])text[k]=$(k+'Text').value;
+    return applyRevision({manual:true,text});
+  });
+  on('undoRevision',()=>{
+    if(editor.undo&&(!revisionDirty()||confirm('Discard current text and undo the last edit?')))
+      return applyRevision({undo:editor.undo});
+  });
+  on('submitReview',async()=>{
+    const instruction=$('reviewPrompt').value.trim();
+    if(!instruction)throw Error('Enter a question or a revision.');
+    const session=editor, images=[];
+    const file=$('reviewImage').files?.[0];
+    if(file){
+      if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>4500000)
+        throw Error('Choose a PNG, JPEG or WebP screenshot under 4.5 MB.');
+      const data=await new Promise((resolve,reject)=>{
+        const reader=new FileReader();reader.onload=()=>resolve(reader.result);
+        reader.onerror=()=>reject(Error('Could not load the screenshot.'));reader.readAsDataURL(file);
+      });
+      if(session!==editor||$('reviewPrompt').value.trim()!==instruction||$('reviewImage').files[0]!==file)return;
+      images.push({data});
+    }
+    await applyRevision({instruction,images,tier:$('reviewTier').value});
+  });
+  on('forgetReview',async()=>{
+    if(!confirm('Clear this conversation from DANDORI? Saved board changes will remain.'))return;
+    const session=editor;
+    await revisionRequest(session,{clear_history:true});
+    if(session===editor)await readTurns();
+  });
   function showDrafts(drafts=[]){
     const section=$('drafts');
     section.hidden=!drafts.length || pane!=='overview';
     section.replaceChildren(...drafts.map((d,i)=>{
       const entry=el('details','');
-      entry.open=i===0;
+      entry.open=location.hash.startsWith('#job-'+selected.job+'-draft-')?
+        location.hash.endsWith('-draft-'+d.number):i===0;
       entry.append(el('summary','Draft '+d.number+(d.target?' · '+d.target:'')));
       for(const [lang,body] of [['ja',d.ruby||d.ja],['en',d.en]]){
         if(!body)continue;
@@ -1602,9 +1787,16 @@
         actions.append(sent);
         actions.append(button('Review with AI',()=>prepareBrief(d.number)));
       }
-      const original=el('a','More options ↗');
-      original.href='/desk#job-'+job+'-draft-'+d.number;
-      actions.append(original);entry.append(actions);
+      if(stamp){
+        const slot={job,number:d.number,revision:stamp};
+        if(d.ja||d.ruby||d.en)actions.append(button('Edit draft',()=>openRevision(slot,d)));
+        actions.append(button('Ask or revise',()=>openRevision(slot)));
+        actions.append(button('Posted and close',()=>{
+          if(confirm('Record this draft as already posted and close the job? Nothing will be sent.'))
+            return move(job,'posted',{draft:d.number,close:true});
+        }));
+      }
+      entry.append(actions);
       return entry;
     }));
   }
@@ -1696,7 +1888,7 @@
     $('origin').textContent=row.meta.filter(Boolean).join(' · ');
     $('hint').hidden=true;$('detail').hidden=false;
     $('privateNote').hidden=!item;
-    $('jobBrief').hidden=!row.ref || !desk?.board;
+    $('jobBrief').hidden=$('ticketTools').hidden=!row.ref || !desk?.board;
     $('jobBrief').textContent='Work on this ticket';
     $('workActions').hidden=!row.job || !desk?.board || pane!=='overview';
     if(row.job){
@@ -1820,7 +2012,7 @@
     }
   }
   function editState(forceClear=false) {
-    const editing=!forceClear && !!($('title').value.trim() || unsaved());
+    const editing=!forceClear && !!($('title').value.trim() || unsaved() || revisionDirty());
     if(editing===lastEdit)return;
     lastEdit=editing;
     clearTimeout(editRetry);

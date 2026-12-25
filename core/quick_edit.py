@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import os
 import re
@@ -704,6 +705,14 @@ def _record_undo(snap: dict) -> str:
     return token
 
 
+def _fingerprint(data, snap):
+    if "item_id" in snap:
+        _, current = B.by_id(data, snap["item_id"])
+    else:
+        current = next((t for t in data["tickets"] if str(t.get("ref")) == snap["ticket_ref"]), None)
+    return hashlib.sha256(json.dumps([str(B.BOARD), current], sort_keys=True).encode()).digest()
+
+
 def undo(token: str) -> tuple[int, dict]:
     with _undo_lock:
         snap = _undos.pop(str(token or ""), None)
@@ -711,6 +720,8 @@ def undo(token: str) -> tuple[int, dict]:
         return 404, {"error": "nothing to undo (already undone or server restarted)"}
 
     b = B.load()
+    if snap.get("after") != _fingerprint(b, snap):
+        return 409, {"error": "This item changed after the edit. Undo would overwrite newer work."}
     kind = snap["kind"]
     if kind == "draft":
         _, item = B.by_id(b, snap["item_id"])
@@ -721,13 +732,12 @@ def undo(token: str) -> tuple[int, dict]:
         if not (1 <= dn <= len(ds)):
             return 404, {"error": "draft not found"}
         target_d = ds[dn - 1]
-        for k in ("body_ruby", "body_en", "body"):
+        for k in ("body_ruby", "body_en", "body", "body_ja", "language"):
             if k in snap["before"] and snap["before"][k] is not None:
                 target_d[k] = snap["before"][k]
             elif k in snap["before"]:
                 target_d.pop(k, None)
-        B.save(b)
-        T.rebuild()
+        B.save(b, require_current=True)
         return 200, {
             "undone": True,
             "summary": f"Restored previous Draft {dn}",
@@ -739,8 +749,7 @@ def undo(token: str) -> tuple[int, dict]:
         if not t or not isinstance(t.get("prep"), dict):
             return 404, {"error": "ticket prep not found"}
         t["prep"]["script"] = snap["before_script"]
-        B.save(b)
-        T.rebuild()
+        B.save(b, require_current=True)
         return 200, {
             "undone": True,
             "summary": "Restored previous speaking script",
@@ -755,8 +764,7 @@ def undo(token: str) -> tuple[int, dict]:
             t["prep"].pop("explainer", None)
         else:
             t["prep"]["explainer"] = snap["before_explainer"]
-        B.save(b)
-        T.rebuild()
+        B.save(b, require_current=True)
         return 200, {"undone": True, "summary": "Restored previous walkthrough", "reload": True}
 
     if kind == "job":
@@ -768,8 +776,7 @@ def undo(token: str) -> tuple[int, dict]:
                 item.pop(k, None)
             else:
                 item[k] = v
-        B.save(b)
-        T.rebuild()
+        B.save(b, require_current=True)
         return 200, {"undone": True, "summary": f"Restored Job {snap['item_id']}", "reload": True}
 
     return 400, {"error": "unknown undo kind"}
@@ -838,6 +845,7 @@ def _format_answer_response(parsed: dict, ticket: dict) -> dict:
         "summary": plain_summary.strip() or "Answered.",
         "headline": headline,
         "answer_html": answer_html,
+        "answer_text": answer_md,
         "flow": flow_out,
         "files": visuals,
         "suggested_prompt": suggested,
@@ -940,7 +948,7 @@ def _record(body: dict, code: int, reply: dict, tier: str) -> dict:
         "summary": str(reply.get("summary") or reply.get("error") or "").strip()[:2000],
     }
     if action == "answer":
-        for k in ("answer_html", "flow", "files", "suggested_prompt"):
+        for k in ("answer_html", "answer_text", "flow", "files", "suggested_prompt"):
             if reply.get(k):
                 turn[k] = reply[k]
     if action == "edit" and reply.get("undo_id"):
@@ -962,6 +970,39 @@ def _mark_undone(token: str) -> None:
                 return
 
 
+def _manual_draft(body):
+    """Edit only existing language fields on the selected open draft. No provider calls."""
+    import workspace_app
+    data = B.load()
+    if not body.get("deliveryRevision") or body["deliveryRevision"] != workspace_app.delivery_revision():
+        return 409, {"error": "This draft changed. Copy your edits before reopening."}
+    ref = str(body.get("ref", ""))
+    number = body.get("draft")
+    job = ref.partition(":")[2]
+    _, item = B.by_id(data, job)
+    drafts = B.drafts(item or {})
+    if (not ref.startswith("item:") or type(number) is not int or not 1 <= number <= len(drafts)
+            or item.get("state", "todo") not in ("todo", "hold") or not B.unsent(drafts[number - 1])):
+        return 409, {"error": "This draft is no longer editable."}
+    d = drafts[number - 1]
+    fields = {"en": "body_en" if d.get("body_en") else "body",
+              "ja": "body_ruby" if d.get("body_ruby") else "body_ja"}
+    values = body.get("text")
+    if not isinstance(values, dict) or not values or any(
+            k not in fields or not d.get(fields[k]) or not isinstance(v, str)
+            or not v.strip() or len(v) > 20000 for k, v in values.items()):
+        return 400, {"error": "Keep each original language and use 1–20,000 characters."}
+    baseline = set(_validate_candidate(data))
+    before = {fields[k]: d[fields[k]] for k in values}
+    for k, value in values.items():
+        d[fields[k]] = value
+    errors = [s for s in _validate_candidate(data) if s not in baseline]
+    if errors:
+        return 422, {"error": str(errors[0])}
+    token = _commit_edit(data, dict(kind="draft", item_id=job, draft_num=number, before=before))
+    return 200, {"action": "edit", "summary": "Draft saved locally.", "undo_id": token}
+
+
 def run(body: dict) -> tuple[int, dict]:
     """Answer or edit, then keep the exchange so the tray can show it again.
 
@@ -970,13 +1011,21 @@ def run(body: dict) -> tuple[int, dict]:
     an edit or an undo; the conversation so far is read from the store, so a
     follow-up after a reload still knows what was said.
     """
+    if body.get("manual"):
+        try:
+            return _manual_draft(body)
+        except ValueError as exc:
+            return 409, {"error": str(exc)[:250]}
     if body.get("history"):
         return 200, {"turns": history(body.get("kind"), body.get("ref"), body.get("draft"))}
     if body.get("clear_history"):
         return 200, {"cleared": clear_history(body.get("kind"), body.get("ref"), body.get("draft"))}
     if body.get("undo"):
         token = str(body["undo"])
-        code, reply = undo(token)
+        try:
+            code, reply = undo(token)
+        except ValueError as exc:
+            return 409, {"error": str(exc)[:250]}
         if code == 200:
             _mark_undone(token)
         return code, reply
@@ -1058,8 +1107,8 @@ def _validate_and_retry(
 
 def _commit_edit(b_fresh: dict, undo_snap: dict) -> str:
     keep.keep("quick-edit")
-    B.save(b_fresh)
-    T.rebuild()
+    B.save(b_fresh, require_current=True)
+    undo_snap["after"] = _fingerprint(b_fresh, undo_snap)
     return _record_undo(undo_snap)
 
 
@@ -1073,6 +1122,8 @@ def _edit_draft(b: dict, req: dict) -> tuple[int, dict]:
     if not (1 <= draft_num <= len(ds)):
         return 404, {"error": f"Draft {draft_num} does not exist on Job {item_id}"}
     d = ds[draft_num - 1]
+    if not B.unsent(d) or item.get("state", "todo") not in ("todo", "hold"):
+        return 409, {"error": "That draft is no longer open."}
     is_ja = B.is_ja(d)
 
     ctx = {
@@ -1107,6 +1158,8 @@ def _edit_draft(b: dict, req: dict) -> tuple[int, dict]:
         return early
 
     b_fresh = B.load()
+    if b_fresh != b:
+        return 409, {"error": "The board changed during the revision. Check the latest ticket."}
     _, f_item = B.by_id(b_fresh, item_id)
     if not f_item:
         return 404, {"error": "job disappeared"}
@@ -1118,6 +1171,7 @@ def _edit_draft(b: dict, req: dict) -> tuple[int, dict]:
         "body_ruby": f_d.get("body_ruby"),
         "body_en": f_d.get("body_en"),
         "body": f_d.get("body"),
+        "language": f_d.get("language"),
     }
 
     if is_ja:
@@ -1204,6 +1258,8 @@ def _edit_script(b: dict, req: dict) -> tuple[int, dict]:
         return 502, {"error": "Model returned no speaking lines."}
 
     b_fresh = B.load()
+    if b_fresh != b:
+        return 409, {"error": "The board changed during the revision. Check the latest ticket."}
     f_t = next((x for x in b_fresh.get("tickets", []) if str(x.get("ref")) == t_ref), None)
     if not f_t or not isinstance(f_t.get("prep"), dict):
         return 404, {"error": "ticket prep disappeared"}
@@ -1266,6 +1322,8 @@ def _edit_ticket(b: dict, req: dict) -> tuple[int, dict]:
         return early
 
     b_fresh = B.load()
+    if b_fresh != b:
+        return 409, {"error": "The board changed during the revision. Check the latest ticket."}
     f_t = next((x for x in b_fresh.get("tickets", []) if str(x.get("ref")) == t_ref), None)
     if not f_t:
         return 404, {"error": "ticket disappeared"}
@@ -1334,6 +1392,8 @@ def _edit_job(b: dict, req: dict) -> tuple[int, dict]:
         return early
 
     b_fresh = B.load()
+    if b_fresh != b:
+        return 409, {"error": "The board changed during the revision. Check the latest ticket."}
     _, f_item = B.by_id(b_fresh, item_id)
     if not f_item:
         return 404, {"error": "job disappeared"}
@@ -1414,6 +1474,10 @@ def _run(body: dict) -> tuple[int, dict]:
     )
 
     b = B.load(track_base=False)
+    if body.get("workspace"):
+        import workspace_app
+        if not body.get("deliveryRevision") or body["deliveryRevision"] != workspace_app.delivery_revision():
+            return 409, {"error": "Reopen this ticket to review newer work."}
     baseline_problems = set(_validate_candidate(b))
 
     try:

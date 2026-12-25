@@ -59,7 +59,7 @@ async function inspect(id) {
                 if (body)
                     section.append(text('p', body));
             if (!draft.japanese && !draft.english)
-                section.append(text('p', 'Open the full desk for the original format.'));
+                section.append(text('p', 'This draft has no text preview.'));
             detail.append(section);
         }
     }
