@@ -234,14 +234,22 @@
 
   if (window.crypto && window.crypto.randomUUID) {
     var updateTab = window.crypto.randomUUID(), holdingUpdate = false;
+    var draftVersion = 0, draftRetry;
+    function sendDraft(version, pending) {
+      fetch("/api/updates", {method:"POST", headers:authHeaders({"Content-Type":"application/json"}),
+        body:JSON.stringify({action:"editor",tab:updateTab,dirty:pending,version:version}),keepalive:true})
+        .then(function (r) { if (!r.ok) throw Error("Editor state unavailable"); })
+        .catch(function () {
+          if (version === draftVersion) draftRetry = setTimeout(function () { sendDraft(version, pending); }, 1500);
+        });
+    }
     function reportDraft(clear) {
       var pending = !clear && ([].slice.call(document.querySelectorAll(".ask textarea,.qe-in"))
         .some(function (input) { return input.value.trim(); }) || !!document.querySelector(".ask-imgs:not([hidden])"));
       if (pending === holdingUpdate) return;
       holdingUpdate = pending;
-      fetch("/api/updates", {method:"POST", headers:authHeaders({"Content-Type":"application/json"}),
-        body:JSON.stringify({action:"editor",tab:updateTab,dirty:pending}),keepalive:true})
-        .catch(function(){holdingUpdate = !pending;});
+      clearTimeout(draftRetry);
+      sendDraft(++draftVersion, pending);
     }
     document.addEventListener("input", function () {reportDraft(false);});
     window.addEventListener("pagehide", function () {reportDraft(true);});

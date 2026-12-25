@@ -359,6 +359,10 @@ def open_desk(home: Path, *, native=False) -> int:
             return 1
         marker.unlink(missing_ok=True)
         stack.callback(marker.unlink, missing_ok=True)
+        if native:
+            import workspace_app
+            # Drain storage before releasing the standalone updater barrier.
+            stack.callback(workspace_app.shutdown)
         return serve.main(desktop_ready=ready)
 
 
