@@ -86,11 +86,20 @@ def model() -> str:
     return settings.env("SCOUT_MODEL") or settings.model_id("haiku")
 
 
-def load_seen() -> dict:
+def load_seen(*, status_only=False) -> dict:
     global _seen_cache
     if _seen_cache is None or _seen_cache.path != SEEN:
         _seen_cache = io_util.CachedJson(SEEN)
-    data = _seen_cache.load({}, copy_value=True)
+    data = _seen_cache.load({}, copy_value=not status_only)
+    if status_only and isinstance(data, dict):
+        # UI polling only needs timestamps and counts. Never copy the ID maps,
+        # links or pending message bodies into a status response.
+        summary = {k: data.get(k) for k in ("checked_at", "board_checked_at", "verified_clean_at",
+                   "last_full_refresh_at", "last_full_attempt_at", "link_gaps", "linked_tasks", "pending_since")}
+        for k in ("pending_asana_mod", "pending_slack_keys", "pending_canvas_hash",
+                  "pending_email_ids", "unlinked_dm"):
+            summary[k] = len(data.get(k) or ())
+        return summary
     return data if isinstance(data, dict) else {}
 
 
@@ -265,6 +274,8 @@ def _sync_seen_with_board(b: dict, seen: dict) -> dict:
 
     current, previous = _parse_iso(b_checked), _parse_iso(prev_b)
     if current and (not previous or current > previous):
+        if "pending_links" in seen:
+            seen["swept_links"] = seen.pop("pending_links")
         swept_mod.update(seen.get("pending_asana_mod") or {})
         swept_slack.update(seen.get("pending_slack_keys") or [])
         swept_canvas.update(seen.get("pending_canvas_hash") or {})
@@ -314,6 +325,165 @@ def retained_gids(b: dict) -> list[str]:
     ]
 
 
+RELATIONS = ("dependencies", "dependents")
+LINK_FIELDS = "dependencies.gid,dependents.gid"
+MAX_RELATED = 150
+
+
+def _related_query(gid):
+    return {"tag": "related:" + gid, "tool": "mcp__asana__get_task",
+            "args": {"task_id": gid, "include_comments": False, "include_subtasks": False,
+                     "opt_fields": "name,completed,modified_at,projects.gid," + LINK_FIELDS}}
+
+
+def _linked_work(reads, excluded, fetch):
+    """Walk each direction separately. Never fan out to unrelated co-dependents."""
+    rows, roots, attempted = {}, set(), set()
+    gaps = set()
+
+    def ingest(batch):
+        for q, raw in batch:
+            tag = q["tag"]
+            if tag != "census" and not tag.startswith(("related:", "retained:", "internal:")):
+                continue
+            if "dependencies.gid" not in q["args"].get("opt_fields", ""):
+                continue
+            obj = _unwrap_json(raw)
+            data = obj.get("data", obj)
+            for r in data if isinstance(data, list) else [data]:
+                if not isinstance(r, dict) or not str(r.get("gid", "")).isdigit():
+                    gaps.add("invalid")
+                    continue
+                gid = str(r["gid"])
+                if tag == "census" or tag.startswith("retained:"):
+                    roots.add(gid)
+                rows[gid] = r
+
+    ingest(reads)
+    while True:
+        edges, missing = {}, set()
+        for root in sorted(roots):
+            for direction in RELATIONS:
+                visited, queue = set(), [root]
+                while queue:
+                    gid = queue.pop()
+                    if gid in visited:
+                        continue
+                    visited.add(gid)
+                    r = rows.get(gid)
+                    if r is None:
+                        missing.add(gid)
+                        continue
+                    if _task_proj_gids(r) & excluded:
+                        continue
+                    if type(r.get("completed")) is not bool or not r.get("modified_at"):
+                        gaps.add(gid)
+                        continue
+                    if gid != root:
+                        edges[f"{root}:{direction}:{gid}"] = {
+                            "modified_at": r["modified_at"], "completed": r["completed"]}
+                    if r["completed"] and gid != root:
+                        continue
+                    links = r.get(direction)
+                    if not isinstance(links, list):
+                        gaps.add(gid)
+                        continue
+                    for link in links:
+                        child = str(link.get("gid", "")) if isinstance(link, dict) else ""
+                        if child.isdigit():
+                            queue.append(child)
+                        else:
+                            gaps.add(gid)
+        todo = sorted(missing - attempted)[:max(0, MAX_RELATED - len(attempted))]
+        if not todo:
+            return edges, len(missing | gaps)
+        attempted.update(todo)
+        ingest(fetch([_related_query(gid) for gid in todo]))
+
+
+def _related_changes(current, old, board):
+    refs = {str(t.get("id")): t.get("ref") for t in board.get("tickets", [])}
+    changes = []
+    for key in sorted(current.keys() | old.keys()):
+        if current.get(key) == old.get(key):
+            continue
+        root, direction, gid = key.split(":")
+        changes.append(dict(root=root, ticket=refs.get(root), direction=direction, gid=gid,
+                            change="removed" if key not in current else "added" if key not in old else "changed",
+                            **current.get(key, {})))
+    return changes
+
+
+def _dm_anchors(board, now):
+    """Only follow DMs already cited on active work, for a week after the citation."""
+    channels = {}
+    for ticket in board.get("tickets", []):
+        ref = ticket.get("ref")
+        if not ref or ((ticket.get("asana") or {}).get("completed")
+                       and not any(B.is_open(i) for i in ticket.get("items", []))):
+            continue
+        for row in (ticket.get("events") or []) + (ticket.get("threads") or []):
+            url = str(row.get("source_url") or row.get("url") or "")
+            if "/archives/D" not in url:
+                continue
+            match = re.fullmatch(r"(https://(?:[\w-]+\.)*slack\.com/archives/(D[A-Z0-9]{8,})/p)(\d{10})(\d{6})(?:[?#].*)?", url)
+            if not match or not 0 <= now.timestamp() - int(match[3]) <= 7 * 86400:
+                continue
+            anchors = channels.setdefault(match[2], {})
+            if ref not in anchors or match[3] > anchors[ref]["second"]:
+                anchors[ref] = dict(url=url, prefix=match[1], second=match[3], ticket=ref,
+                                    gid=str(ticket.get("id", "")),
+                                    internal=(ticket.get("internal_ticket") or {}).get("url", ""))
+    return channels
+
+
+_WORK_UPDATE = re.compile(
+    r"\b(?:tickets?|asana|merg(?:e[ds]?|ing)|releas(?:e[ds]?|ing)|deploy\w*|block\w*|unblock\w*|"
+    r"fix(?:ed|es|ing)?|prod(?:uction)?|test(?:ed|s|ing)?|roll(?:back|ed back)|revert(?:s|ed|ing)?|"
+    r"shipp(?:ed|ing)|approv(?:e[ds]?|al|ing)|PRs?|[A-Z]+-\d+|version monitor)\b"
+    r"|チケット|リリース|マージ|修正|テスト|反映済|デプロイ", re.I)
+
+
+def _contextual_messages(messages, anchors):
+    """Keep work references and short follow-ups together without assigning by proximity."""
+    unique = {m["key"]: m for m in messages}
+    relevant = {}
+    for m in unique.values():
+        ch = m["channel_id"]
+        if ch not in anchors or not m.get("ts"):
+            continue
+        candidates = [v for v in anchors[ch].values() if float(v["second"]) <= float(m["ts"])]
+        if not candidates:
+            continue
+        m["candidates"] = candidates
+        m["url"] = m.get("url") or candidates[0]["prefix"] + m["ts"].replace(".", "")
+        body = m["text"]
+        if (_WORK_UPDATE.search(body)
+                or any(v["ticket"] in body or (v["gid"] and v["gid"] in body) for v in candidates)):
+            relevant.setdefault(ch, []).append(float(m["ts"]))
+        elif (any(0 <= float(m["ts"]) - float(v["second"]) <= 900 for v in candidates)
+              and re.search(r"(?im)^(?:> |Text: )?(?:yes|no|ok|sure|agreed|confirmed|はい|了解)[.!。\s]*$", body)):
+            relevant.setdefault(ch, []).append(float(m["ts"]))
+    return sorted((m for m in unique.values()
+                   if not m["source"].startswith("linked_dm") or
+                   (m.get("candidates") and any(abs(float(m["ts"]) - ts) <= 900
+                                               for ts in relevant.get(m["channel_id"], [])))),
+                  key=lambda m: m.get("ts", ""))
+
+
+def _unlinked(board, seen, messages):
+    review = dict(seen.get("unlinked_dm") or {})
+    for m in messages:
+        if m.get("candidates"):
+            review[m["key"]] = {"url": m["url"], "refs": [v["ticket"] for v in m["candidates"]]}
+    if not review:
+        return {}
+    known = _board_known_slack_keys(board)
+    cutoff = settings.now().timestamp() - 7 * 86400
+    return {k: v for k, v in review.items() if k not in known
+            and re.fullmatch(r"D[A-Z0-9]+:\d+\.\d+", k) and float(k.split(":")[1]) >= cutoff}
+
+
 def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
     """Construct the exact list of read-only MCP calls for Stage 1."""
     checked = str(b.get("checked_at") or "")
@@ -341,7 +511,7 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
         "completed": False,
         "opt_fields": (
             "name,completed,due_on,modified_at,assignee.name,projects.gid,"
-            "memberships.section.name,custom_fields.name,custom_fields.display_value"
+            "memberships.section.name,custom_fields.name,custom_fields.display_value," + LINK_FIELDS
         ),
         "limit": 100,
     }
@@ -427,9 +597,16 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
                     "args": {
                         "task_id": gid,
                         "include_comments": False,
-                        "opt_fields": "name,modified_at,completed,custom_fields.name,custom_fields.display_value",
+                        "opt_fields": "name,modified_at,completed,custom_fields.name,custom_fields.display_value,projects.gid," + LINK_FIELDS,
                     },
                 })
+
+    # On subsequent checks, include known neighbours in the first parallel batch.
+    requested = {str(q["args"].get("task_id")) for q in queries}
+    prior = seen.get("pending_links", seen.get("swept_links", {}))
+    neighbours = {k.rsplit(":", 1)[-1] for k in prior}
+    queries.extend(_related_query(gid) for gid in sorted(neighbours - requested)[:MAX_RELATED]
+                   if gid.isdigit())
 
     # 5. Slack: owner sends, mentions, prioritization lead DM, live threads, old channels, canvases.
     me_slack = str(settings.section("owner").get("slack_user_id") or "").strip()
@@ -476,6 +653,17 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
                     "response_format": "detailed",
                 },
             })
+
+    dm_links = _dm_anchors(b, settings.now())
+    for channel, anchors in dm_links.items():
+        if channel == lead_dm:
+            continue
+        start = min(float(v["second"]) for v in anchors.values())
+        if base_dt:
+            start = max(start, base_dt.timestamp() - 240)
+        queries.append({"tag": "linked_dm:" + channel, "tool": "mcp__slack__slack_read_channel",
+                        "args": {"channel_id": channel, "oldest": f"{start:.6f}",
+                                 "limit": 100, "response_format": "detailed"}})
 
     cut = (base_dt.date() if base_dt else settings.now().date()) - timedelta(days=SLACK_LIVE_DAYS)
     lasts: dict[tuple[str, str], str] = {}
@@ -659,6 +847,7 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
         notion_room_meta[ntag] = nr
 
     meta = {
+        "dm_links": dm_links,
         "gate_base": gate_base,
         "gate_since": gate_since,
         "stories_since": _utc_since(checked, overlap_secs=180),
@@ -961,17 +1150,18 @@ def _parse_channel_messages(messages_text: str, channel_id: str) -> list[dict]:
         return []
     out: list[dict] = []
     if "--- Message " in text or "Message TS:" in text:
-        for blk in re.split(r"\n*(?=--- Message \d+)", text):
+        for blk in re.split(r"(?m)^(?=--- Message \d+|=== Message from )", text):
             ts_m = re.search(r"Message TS:\s*(\d+\.\d+)", blk)
             fr_m = re.search(r"From:\s*(.+)", blk)
             tm_m = re.search(r"Time:\s*(.+)", blk)
+            header = re.match(r"=== Message from (.+?) at (.+?) ===", blk)
             if ts_m:
                 ts = ts_m.group(1)
                 out.append({
                     "key": f"{channel_id}:{ts}",
                     "channel_id": channel_id,
-                    "from": fr_m.group(1).strip() if fr_m else "",
-                    "time": tm_m.group(1).strip() if tm_m else "",
+                    "from": header[1] if header else fr_m.group(1).strip() if fr_m else "",
+                    "time": header[2] if header else tm_m.group(1).strip() if tm_m else "",
                     "ts": ts,
                     "text": blk.strip()[:1200],
                 })
@@ -1024,6 +1214,9 @@ def _complete_slack(tool: str, raw: str, obj: dict | list | None) -> bool:
         return (bool(rows) and all(row == (str(n), str(len(rows))) for n, row in enumerate(rows, 1))
                 and len(_parse_slack_search_blocks(body)) == len(rows))
     if tool.endswith("__slack_read_channel"):
+        headers = re.findall(r"(?m)^(?:--- Message \d+|=== Message from )", body)
+        if headers:
+            return len(headers) == len(_parse_channel_messages(body, "channel"))
         return bool(re.match(r"(?i)^(?:channel:|no (?:channel )?messages\b|--- message )", body)
                     or re.search(r"Message TS:\s*\d+\.\d+", body))
     if tool.endswith("__slack_read_thread"):
@@ -1064,7 +1257,7 @@ def _complete_read(query: dict, text: str) -> bool:
         return _complete_slack(query["tool"], raw, obj)
     if query["tag"].startswith("notion_notes:"):
         return isinstance(obj, dict) and isinstance(obj.get("results"), list)
-    if query["tag"].startswith("internal:"):
+    if query["tag"].startswith(("internal:", "related:")):
         row = obj.get("data", obj) if isinstance(obj, dict) else None
         return (isinstance(row, dict) and str(row.get("gid")) == query["tag"].rsplit(":", 1)[1]
                 and bool(row.get("modified_at")))
@@ -1431,8 +1624,6 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
             prio_lead_id = str(prio_cfg.get("slack_user_id") or "")
             prio_lead_name = str(prio_cfg.get("who") or "").strip().lower()
             owner_first = (str(settings.owner_name() or "").strip().split() or [""])[0].lower()
-            client_short = str(settings.client_short() or "").strip().lower()
-            workstream_kw = str(settings.section("owner").get("workstream") or "").strip().lower()
 
             for h in hits:
                 if h["key"] in swept_slack or h["key"] in new_pending_slack:
@@ -1483,7 +1674,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                 new_pending_slack.add(h["key"])
                 slack_messages.append({"source": tag, **h})
 
-        elif tag == "slack_lead_dm":
+        elif tag == "slack_lead_dm" or tag.startswith("linked_dm:"):
             msg_text = str((obj.get("messages") or "") if isinstance(obj, dict) else raw_text)
             ch_id = str(q_meta["args"].get("channel_id") or "")
             for m_item in _parse_channel_messages(msg_text, ch_id):
@@ -1495,8 +1686,11 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                             continue
                     except ValueError:
                         pass
-                new_pending_slack.add(m_item["key"])
-                slack_messages.append({"source": "lead_dm", **m_item})
+                if m_item["key"] in new_pending_slack:
+                    continue
+                if tag == "slack_lead_dm":
+                    new_pending_slack.add(m_item["key"])
+                slack_messages.append({"source": "lead_dm" if tag == "slack_lead_dm" else tag, **m_item})
 
         elif tag.startswith("canvas:"):
             cid = tag.split(":", 1)[1]
@@ -1609,6 +1803,8 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
         for r in x.get("tickets") or []:
             touched_refs.add(str(r))
 
+    slack_messages = _contextual_messages(slack_messages, meta.get("dm_links", {}))
+    new_pending_slack.update(m["key"] for m in slack_messages)
     huddle_stale = huddle_stale_today(b, now)
 
     changed = bool(
@@ -1915,11 +2111,49 @@ def check(
             paired, stats = result
 
         complete = [(q, text) for q, text in paired if _complete_read(q, text)]
+        def fetch_missing(batch):
+            remaining = int(timeout - (time.monotonic() - began))
+            if remaining <= 0:
+                return []
+            if direct_reads:
+                try:
+                    result = direct.dispatch(servers, batch, remaining)
+                except direct.ConnectorError:
+                    return []
+                stats["calls"] += len(result)
+            else:
+                extra = _claude_reads(kind, batch, remaining, on_proc)
+                if isinstance(extra, dict):
+                    return []
+                result, usage = extra
+                stats["calls"] += usage["calls"]
+                for k, v in usage["usage"].items():
+                    stats["usage"][k] = stats["usage"].get(k, 0) + v
+            return [(q, raw) for q, raw in result if q in batch and _complete_read(q, raw)]
+
         if direct_reads and len(complete) != len(queries):
             return {"error": "Direct read incomplete. Keeping the last verified checkpoint."}
         covered = {q["tag"] for q, _ in complete}
-        retries = [q for q in queries if q["tag"] not in covered]
+        retries = [q for q in queries if q["tag"] not in covered and not q["tag"].startswith("related:")]
+        links, gaps = _linked_work(complete, meta["excl_gids"], fetch_missing)
+        if any(q["tag"] == "census" or q["tag"].startswith("retained:") for q in retries):
+            gaps += 1
+        prior = seen.get("swept_links", {})
+        # Never turn a partial graph into a removal or hide healthy branches.
+        if gaps:
+            links = {**prior, **links}
+        changes = _related_changes(links, prior, b)
+        seen["link_gaps"] = gaps
+        seen["linked_tasks"] = len({key.split(":")[-1] for key in links})
+        if changes:
+            seen["pending_links"] = links
+        elif not gaps:
+            seen.pop("pending_links", None)
         analysis = analyze_results(b, seen, meta, complete)
+        if changes:
+            analysis.update(changed=True, related_changes=changes)
+        seen["unlinked_dm"] = _unlinked(b, seen, analysis.get("slack_messages", []))
+        analysis["link_gaps"] = gaps
         analysis["started_at"] = started_iso
         retry_only = not analysis["changed"] and bool(retries)
         if retries:
@@ -1944,7 +2178,8 @@ def check(
 
         if not analysis["changed"]:
             seen.pop("pending_since", None)
-            seen["verified_clean_at"] = started_iso
+            if not gaps:
+                seen["verified_clean_at"] = started_iso
             save_seen(seen)
             if always_write_delta:
                 io_util.ensure_private_dir(DELTA.parent)
@@ -1955,9 +2190,9 @@ def check(
                 )
             else:
                 DELTA.unlink(missing_ok=True)
-            if not always_write_delta and not direct_reads and inputs == _inputs():
+            if not gaps and not always_write_delta and not direct_reads and inputs == _inputs():
                 _recent = (inputs, began, analysis)
-            _log_run("quiet", took, stats)
+            _log_run("partial dependency coverage" if gaps else "quiet", took, stats)
             return {
                 "changed": False,
                 "delta_path": str(DELTA) if always_write_delta else "",
@@ -1984,6 +2219,8 @@ def check(
         )
 
         reasons: list[str] = []
+        if changes:
+            reasons.append(f"{len(changes)} dependency change(s)")
         if analysis.get("posted"):
             reasons.append(f"{len(analysis['posted'])} posted draft(s)")
         if retries:
@@ -2056,7 +2293,7 @@ def record_full_refresh(when_iso: str = "") -> None:
 
 
 def record_full_attempt(when_iso: str = "") -> None:
-    """Record an automatic Full Refresh start so transient errors retry no faster than 30m."""
+    """Record a Full Refresh start so transient errors retry no faster than 30m."""
     seen = load_seen()
     seen["last_full_attempt_at"] = when_iso or settings.now().isoformat(timespec="seconds")
     save_seen(seen)

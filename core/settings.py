@@ -51,7 +51,7 @@ STATIC = CORE / "static"
 SETUP_DIR = CORE / "setup"
 SCRIPTS = CORE / "scripts"
 
-VERSION = "2.0.0"
+VERSION = "2.0.3"
 VERSION_NAME = "Daruma"
 WORKSPACE_UI = True
 
@@ -202,7 +202,7 @@ def activate_client(slug: str, *, initial: bool = False) -> Path:
         ("keep", {"BOARD": STATE_DIR / "board.json", "HISTORY": STATE_DIR / "history"}),
         ("calendar_sync", {"STORE": STATE_DIR / "calendar.json", "SEEN": STATE_DIR / "calendar-seen.json", "LOCK": STATE_DIR / "calendar.lock"}),
         ("scout", {"SEEN": STATE_DIR / "scout-seen.json", "DELTA": TMP_DIR / "delta.json", "LOCK": STATE_DIR / "scout.lock", "LOG": LOGS_DIR / "scout.log"}),
-        ("notify", {"SEEN_FILE": STATE_DIR / "notify-seen.json", "REFRESH_LOCK": STATE_DIR / "refresh.lock"}),
+        ("notify", {"_activity": io_util.CachedJson(STATE_DIR / "sync-activity.json"), "SEEN_FILE": STATE_DIR / "notify-seen.json", "REFRESH_LOCK": STATE_DIR / "refresh.lock"}),
         ("render", {"PREFS": STATE_DIR / "prefs.json"}),
         ("make_doc", {"DOCS": DOCS_DIR}),
         ("compact", {"LOG": LOGS_DIR / "compact.log"}),

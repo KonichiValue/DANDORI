@@ -872,7 +872,9 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
 
     _out("DELTA FINDINGS  (pre-fetched by scout.py)")
     _out("  Do not repeat completed reads. Retry every incomplete read under TO FETCH.")
-    if not delta.get("changed"):
+    if delta.get("link_gaps"):
+        _out("  Partial dependency coverage. Do not claim all linked work has been checked.")
+    elif not delta.get("changed"):
         _out(f"  Zero external changes detected at {delta.get('checked_at', '?')}. No Asana/Slack reads needed; focus on board hygiene, audit items, and stale prose.")
     else:
         _out("  Fetch the sources under TO FETCH, including any follow-ups they require.")
@@ -962,6 +964,21 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
             story_gids.append(gid)
             _out(f"    - {ref or gid} (gid={gid}, modified_at={row.get('modified_at')}): {row.get('name', '')[:80]}")
 
+    if delta.get("related_changes"):
+        _out("  * LINKED TASKS. Check the impact on each named root. A missing path does not prove release.")
+        for r in delta["related_changes"]:
+            ref = r.get("ticket") or r["root"]
+            if r.get("ticket"):
+                expand.add(ref)
+            relation = "upstream of" if r["direction"] == "dependencies" else "downstream of"
+            state = "complete" if r.get("completed") else "open"
+            if r["change"] == "removed":
+                state = "no longer on the active path"
+            else:
+                story_gids.append(r["gid"])
+                full_task_gids.append(r["gid"])
+            _out(f"    - {r['gid']} {relation} {ref} ({r['root']}), {r['change']}, {state}")
+
     if delta.get("moved_builds"):
         _out(f"  * CE / INTERNAL BUILDS MODIFIED ({len(delta['moved_builds'])}):")
         for row in delta["moved_builds"]:
@@ -997,8 +1014,20 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
         or delta.get("notion_meeting_notes")
         or delta.get("email_messages")
     )
-    if has_fetch:
+    # "The ticket above" often follows an acknowledgement without a link.
+    # Recover the preceding context once per channel, not once per reply.
+    lookbacks = {}
+    for msg in delta.get("slack_messages", []):
+        if not re.search(r"(?i)\b(?:above|earlier|that ticket|the ticket|previous)\b|上記|先ほど", msg["text"]):
+            continue
+        for candidate in msg.get("candidates", []):
+            lookbacks[msg["channel_id"], candidate["second"]] = candidate["ticket"]
+    if has_fetch or lookbacks:
         _out("  TO FETCH IN ONE PARALLEL TURN:")
+        for (channel, stamp), ref in lookbacks.items():
+            _out(f"    - slack_read_channel channel_id={channel} oldest={int(stamp)-300} "
+                 f"latest={int(stamp)+1} to verify the earlier task link for possible match {ref}. "
+                 "Use only ticket-related evidence. Do not infer ownership by channel.")
         for q in retries:
             _out(f"    - RETRY {q['tag']}: {q['tool']} {json.dumps(q['args'], ensure_ascii=False)}")
         for r in context:
@@ -1092,6 +1121,11 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
     if delta.get("slack_messages"):
         _out(f"  * NEW SLACK MESSAGES / SENDS / MENTIONS ({len(delta['slack_messages'])}; already fetched):")
         for m in delta["slack_messages"]:
+            for anchor in m.get("candidates", []):
+                expand.add(anchor["ticket"])
+                _out(f"    Possible context ONLY: {anchor['ticket']} ({anchor['gid']}) "
+                     f"{anchor['internal']} via {anchor['url']}. Check the actual prior link and "
+                     "nearby top-level messages before attributing a reply. Cite each exact permalink.")
             txt = str(m.get("text") or "")
             _expand_from_text(txt)
             _out(

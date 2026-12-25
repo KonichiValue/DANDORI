@@ -379,7 +379,9 @@ class NativeStore:
     def _expand(result):
         if "columns" in result:
             fields = result.pop("columns")
-            result["items"] = [dict(zip(fields, row, strict=True)) for row in result["items"]]
+            if any(len(row) != len(fields) for row in result["items"]):
+                raise ValueError("Unexpected snapshot row length")
+            result["items"] = [dict(zip(fields, row)) for row in result["items"]]
         return result
 
     def detail(self, item, *, with_drafts=False):

@@ -15,19 +15,19 @@
 </head>
 <body>
 <header><nav><a class="logo" href="/workspace"><img alt="" src="/icon-192.png" width="36" height="36">DANDORI</a>
-<div id="modes" role="group" aria-label="View">
+<div id="modes" role="group" aria-label="Views. Drag or use Option and arrow keys to reorder.">
 <button id="workMode" aria-pressed="true">Today</button>
 <button id="weekMode" aria-pressed="false" hidden>Week</button>
 <button id="meetingMode" aria-pressed="false" hidden>Meeting scripts</button>
 <button id="milestoneMode" aria-pressed="false" hidden>Milestones</button></div>
-<a href="/desk" id="legacy" hidden>Full desk</a>
+
 <button id="health" title="Sync status" aria-controls="syncStatus" aria-expanded="false">Local workspace</button>
 <button id="settings" type="button" aria-label="Settings" title="Settings (,)"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.3"/><path d="M13.4 9.6a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg></button></nav></header>
 <div class="statusbar" id="syncStatus" hidden><div id="coverage"></div><section class="pulse" id="pulse" aria-label="Workspace overview">
 <button id="openJobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12M2 6l1.5 1.5L6 4M2 12l1.5 1.5L6 10M2 18l1.5 1.5L6 16"/></svg><span>Open items</span><b id="openCount">0</b></button>
 <button id="seeChanges"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3 -8 4 16 3 -8h5"/></svg><span>New updates</span><b id="newCount">0</b></button>
 <button id="meetings"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v5M16 3v5M3 11h18M8 16h4"/></svg><span id="meetingTitle">Meeting notes</span><b id="notesCount">0</b></button>
-</section><span id="lastChange" role="status" hidden></span><button id="checkBoard" hidden>Check for changes</button><button id="connections">Manage connections</button></div>
+</section><span id="lastChange" role="status" hidden></span><div id="syncHistory" hidden></div><button id="activity" hidden>What changed?</button><div id="recentWork" hidden></div><button id="reconcile" hidden title="Check sources and review the whole delivery board">Full review</button><button id="checkBoard" hidden>Check for changes</button><button id="connections">Manage connections</button></div>
 <main>
 <div id="problem" hidden role="alert"></div>
 <section id="board" hidden>
@@ -66,10 +66,10 @@
 <article id="detail" hidden tabindex="-1" aria-labelledby="headline">
 <div class="line"><small id="origin"></small><button class="plain" id="backToList">Back to list</button></div>
 <h2 id="headline"></h2><p id="when"></p><a id="link" target="_blank" rel="noopener noreferrer" hidden>View original ↗</a>
+<button id="jobBrief" class="plain" hidden>Work on this ticket</button>
 <div id="detailTabs" role="group" aria-label="Ticket details" hidden></div>
 <pre id="evidence"></pre>
 <div id="ticket" hidden></div>
-<button id="jobBrief" class="plain" hidden>Prepare ticket brief</button>
 <section id="drafts" hidden aria-label="Delivery drafts"></section>
 <div id="outdated" hidden class="notice">New evidence is available. Your text is safe here. <button id="compare">See latest</button></div>
 <details id="savedPacket" hidden><summary>Earlier handoff · evidence changed</summary>
@@ -97,7 +97,15 @@
 <dialog id="briefDialog" aria-labelledby="briefTitle">
 <div class="line"><h2 id="briefTitle">Review handoff</h2><button id="closeBrief">Close</button></div>
 <p id="briefScope"></p>
-<label>Review before sharing<textarea readonly id="briefText" rows="12"></textarea></label>
+<div class="pair"><label>Open with<select id="handoffTarget">
+<option value="copy-brief">Copy only</option><option value="grok-build">Grok Build / Cursor</option>
+<option value="claude-desktop">Claude Desktop</option><option value="codex">Codex</option>
+<option value="claude-code">Claude Code</option><option value="chatgpt">ChatGPT</option></select></label>
+<label>Context<select id="handoffScope"><option value="ticket">Whole ticket</option>
+<option value="job">Selected job</option><option value="script">Meeting script</option>
+<option value="draft">Selected draft</option></select></label></div>
+<label>Review and edit before sharing<textarea id="briefText" rows="12" maxlength="100000"></textarea></label>
+<a id="chatLink" href="https://chatgpt.com/" rel="noopener noreferrer" target="_blank" hidden>Open ChatGPT ↗</a>
 <p id="briefNote" role="status"></p>
 <div class="line"><button id="copyBrief">Copy brief</button><button class="primary" id="openBrief" hidden></button></div>
 </dialog>
@@ -109,6 +117,7 @@
 <button id="goSync" type="button">Sync and privacy</button>
 <button id="goUpdates" type="button">App updates</button>
 </nav>
+<p id="orderHelp" class="muted">Drag tabs to reorder them. You can also focus a tab and press Option + ← or →.</p>
 <p id="explain">Choose a starting point. You can change everything later.</p>
 <form id="profile">
 <div class="theme-choice"><label>Theme<select id="theme"><option value="desk" id="followDesk">Follow delivery desk</option><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option><option value="plain">Plain</option><option value="kraken">Kraken</option><option value="ukiyoe">Ukiyo-e</option><option value="ai">Ai 藍</option><option value="sakura">Sakura 桜</option><option value="christmas">Christmas</option><option value="koke">Koke 苔</option><option value="sumi">Sumi 墨</option><option value="yoru">Yoru 夜</option></select></label>

@@ -67,3 +67,33 @@
 }
 
 #ticket ruby,#drafts ruby{ruby-position:over;-webkit-ruby-position:before}
+
+/* Keep reading controls within reach as a script scrolls. */
+#ticket .runbar{position:sticky;top:-18px;z-index:2;background:var(--paper);padding:10px 0;
+  border-bottom:1px solid var(--line);margin:0 0 14px}
+#ticket .run-nav,#ticket .run-heading,#ticket .run-actions{display:flex;align-items:center;gap:10px}
+#ticket .run-nav{margin-left:auto}
+#ticket .run-count{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+#ticket .run-nav button:last-child:enabled,#ticket .run-ticket[aria-current=true] .run-number{
+  background:var(--primary);color:var(--on-primary);border-color:transparent}
+#ticket .run-ticket{padding:clamp(12px,1.5vw,22px);margin-bottom:14px;border:1px solid var(--line);
+  border-radius:14px;scroll-margin-top:100px}
+#ticket .run-ticket[aria-current=true]{border-color:var(--accent);box-shadow:inset 3px 0 var(--accent);
+  background:color-mix(in srgb,var(--tint) 36%,var(--paper))}
+#ticket .run-heading h3{font-size:18px;flex:1;margin:0}
+#ticket .run-number{flex:none;border-radius:50%;min-width:30px;height:30px;padding:0;font-size:14px;
+  font-variant-numeric:tabular-nums}
+#ticket .run-actions{margin-top:12px;justify-content:space-between;flex-wrap:wrap}
+#ticket .run-actions button{font-size:13px}
+#ticket .run-progress{flex:1 0 100%;width:100%;height:5px;accent-color:var(--accent)}
+@media screen{
+  #ticket [data-focused=true] .run-ticket[aria-current=false]{display:none}
+  #ticket [data-focused=true] .run-ticket .tk-lines{font-size:clamp(18px,1.6vw,23px);line-height:1.65}
+  #ticket [data-focused=true] .run-ticket h3{font-size:clamp(20px,1.7vw,25px)}
+}
+@media screen and (prefers-reduced-motion:no-preference){
+  #ticket [data-focused=true] .run-ticket[aria-current=true]{animation:speaker-in .16s ease-out}
+  @keyframes speaker-in{from{opacity:.65;transform:translateY(4px)}}
+}
+@media(max-width:760px){#ticket .runbar{top:0}}
+@media print{#ticket .runbar,#ticket .run-actions{display:none}#ticket .run-ticket{break-inside:avoid}}

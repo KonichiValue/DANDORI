@@ -24,10 +24,10 @@ def _signature(path):
 
 class DeskWatch:
     files = ("board.json", "calendar.json", "calendar-seen.json", "scout-seen.json",
-             "prefs.json", "asks.json")
+             "prefs.json", "sync-activity.json", "asks.json")
 
     def __init__(self, directory: Path, on_change):
-        self.paths = [directory / name for name in self.files]
+        self.directory = directory if callable(directory) else lambda: directory
         self.on_change = on_change
         self.condition = threading.Condition()
         self.slots = threading.BoundedSemaphore(3)
@@ -38,7 +38,8 @@ class DeskWatch:
         self.reader, self.writer = socket.socketpair()
 
     def _sample(self):
-        return tuple(_signature(path) for path in self.paths)
+        directory = self.directory()
+        return tuple(_signature(directory / name) for name in self.files)
 
     def _check(self):
         latest = self._sample()
@@ -55,7 +56,8 @@ class DeskWatch:
     def _native(self):
         # On macOS atomic renames signal the parent. Recheck periodically for
         # in-place external edits and coalesced events after laptop sleep.
-        fd = os.open(self.paths[0].parent, os.O_RDONLY)
+        directory = self.directory()
+        fd = os.open(directory, os.O_RDONLY)
         try:
             with closing(select.kqueue()) as queue:
                 changes = [
@@ -67,6 +69,8 @@ class DeskWatch:
                 queue.control(changes, 0, 0)
                 while not self.closed.is_set():
                     self._check()
+                    if directory != self.directory():
+                        raise OSError("Workspace moved")
                     events = queue.control(None, 2, 5)
                     if any(e.filter == select.KQ_FILTER_READ for e in events):
                         break

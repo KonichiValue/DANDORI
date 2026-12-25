@@ -307,6 +307,17 @@ def _outline(b: dict) -> list[str]:
     return lines
 
 
+def speaking_slot(snapshot):
+    script = snapshot.get("script") or {}
+    day, at = script.get("for_date"), script.get("at")
+    matches = [s for s in snapshot.get("sessions") or [] if isinstance(s, dict)
+               and day and s.get("date") == day and (not at or s.get("at") == at)]
+    if len(matches) != 1 or matches[0].get("skipped"):
+        return "Unconfirmed or cancelled. Verify the meeting before using this script."
+    room = matches[0]
+    return " · ".join(str(v) for v in (room.get("title") or room.get("label"), day, room.get("at")) if v)
+
+
 def build_context_bundle(
     ref: str,
     draft_num: int = 0,
@@ -344,8 +355,7 @@ def build_context_bundle(
 
     if speaking:
         lines.append(f"- Speaking date: {(b.get('script') or {}).get('for_date') or 'unconfirmed'}")
-        if b.get("sessions"):
-            lines.append("- Next session: " + json.dumps(b["sessions"][0], ensure_ascii=False))
+        lines.append("- Script meeting: " + speaking_slot(b))
 
     t_ref = str(ticket.get("ref") or ticket.get("id") or "?")
     lines += [

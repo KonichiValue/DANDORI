@@ -231,12 +231,14 @@ def change_snapshot(b: dict) -> tuple[dict, set]:
     tickets = {}
     for t in b.get("tickets") or []:
         a = t.get("asana") or {}
-        items = [(i.get("id"), i.get("state"), i.get("waits_on"), i.get("urgency"),
-                  i.get("due_by"), i.get("drafts") or i.get("draft"), i.get("progress_note"))
-                 for i in t.get("items") or []]
-        tickets[t.get("id") or t.get("ref")] = (
-            a.get("status"), a.get("section"), a.get("assignee"), a.get("completed"),
-            t.get("events"), items)
+        items = {str(i.get("id")): {k: i.get(k) for k in (
+            "state", "waits_on", "urgency", "due_by", "draft", "drafts", "steps", "progress_note",
+            "chase_on", "title", "done_steps")} for i in t.get("items") or []}
+        tickets[t.get("id") or t.get("ref")] = dict(
+            ref=t.get("ref"), title=t.get("title_en") or t.get("title_ja"),
+            fields={k: a.get(k) for k in ("status", "section", "assignee", "completed", "due_on")},
+            summary=t.get("where_it_stands"), waiting=(t.get("internal_ticket") or {}).get("waiting_on"),
+            events=t.get("events") or [], items=items)
     notes = [b.get("meeting_note"), b.get("migration_note"), *(b.get("other_notes") or [])]
     return tickets, {(n.get("date"), n.get("url") or n.get("title")) for n in notes
                      if n and n.get("found", True) and (n.get("url") or n.get("title"))}
@@ -250,10 +252,71 @@ def last_change() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def activity_summary(day=""):
+    """Return a small banner, plus today's ticket labels only for the local workspace."""
+    data = _activity.load({}, copy_value=False)
+    if not isinstance(data, dict) or not data:
+        return {}
+    summary = {key: data.get(key) for key in ("at", "text")}
+    if day:
+        summary["labels"] = {r["ref"]: r["lines"][0] for r in data.get("recent", [])
+                             if r["ref"] and not r["removed"] and r["at"][:10] == day}
+    return summary
+
+
+def _describe(old, new):
+    def short(value, size=72):
+        if isinstance(value, dict):
+            value = value.get("who") or value.get("name") or ""
+        if isinstance(value, bool):
+            return "complete" if value else "open"
+        v = " ".join(str(value or "none").split())
+        return v if len(v) <= size else v[:size-1] + "…"
+
+    if not new:
+        return ["Removed from board"]
+    if not old:
+        return ["Added to board · " + short(new["title"] or new["ref"])]
+    lines = []
+    def differences(before, after):
+        for k, v in after.items():
+            if v == before.get(k):
+                continue
+            if k in ("drafts", "draft", "steps", "done_steps", "progress_note", "title"):
+                yield k.replace("_", " ").capitalize() + (" revised" if v else " cleared")
+            else:
+                label = k.replace("_", " ").capitalize()
+                yield f"{label} {short(before.get(k))} → {short(v)}"
+    lines.extend(differences(old["fields"], new["fields"]))
+    for key in ("summary", "waiting"):
+        if new[key] != old[key]:
+            lines.append(short(new[key], 240) if new[key] else key.capitalize() + " cleared")
+    previous = old["events"]
+    events = new["events"]
+    # The common case is an append. Avoid searching the entire history for
+    # every event on long-lived tickets.
+    if events[:len(previous)] == previous:
+        fresh = [e for e in events[len(previous):] if isinstance(e, dict)]
+    else:
+        known = {json.dumps(e, sort_keys=True) for e in previous}
+        fresh = [e for e in events if isinstance(e, dict) and json.dumps(e, sort_keys=True) not in known]
+    for e in sorted(fresh, key=lambda e: (e.get("on", ""), e.get("at", "")), reverse=True)[:3]:
+        lines.append(" · ".join(short(e[k], 170) for k in ("at", "who", "what") if e.get(k)))
+    for job in sorted(old["items"].keys() | new["items"].keys()):
+        a, b = old["items"].get(job), new["items"].get(job)
+        if a != b:
+            detail = ", ".join(differences(a, b)) if a and b else ("Added" if b else "Removed")
+            lines.append(f"#{job} {detail}")
+    if new["title"] != old["title"]:
+        lines.append("Renamed to " + short(new["title"]))
+    return lines[:8] or ["Timeline corrected"]
+
+
 def record_changes(before: tuple[dict, set], after: dict) -> None:
     tickets, notes = change_snapshot(after)
     old, known = before
-    count = sum(old.get(k) != tickets.get(k) for k in old.keys() | tickets.keys())
+    changed = [k for k in old.keys() | tickets.keys() if old.get(k) != tickets.get(k)]
+    count = len(changed)
     added = len(notes - known)
     parts = []
     if added:
@@ -263,6 +326,15 @@ def record_changes(before: tuple[dict, set], after: dict) -> None:
     if not parts:
         return
     change = {"at": settings.now().isoformat(timespec="seconds"), "text": " · ".join(parts)}
+    # Private, bounded, one entry per ticket. Never include drafts in a banner.
+    recent = []
+    for key in sorted(changed, key=str)[:40]:
+        first, last = old.get(key), tickets.get(key)
+        recent.append(dict(ref=(last or first)["ref"], at=change["at"],
+                           lines=_describe(first, last), removed=not last))
+    refs = {r["ref"] for r in recent}
+    recent.extend(r for r in last_change().get("recent", []) if r["ref"] not in refs)
+    change["recent"] = recent[:40]
     io_util.atomic_write_text(_activity.path, json.dumps(change) + "\n", mode=0o600)
     _activity.invalidate()
     if settings.sync_alerts():

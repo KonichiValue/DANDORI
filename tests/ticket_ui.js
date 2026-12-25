@@ -65,9 +65,12 @@ const second={ref:'T2',title_en:'No open jobs',has_script:true,stale:true,jobs:[
 const milestone={id:'m1',status:'at-risk',name:'Release',target:'2026-12-31',
   phases:[{state:'done',what:'Stage'},{state:'blocked',what:'Launch',items:['13']}],
   tickets:[{ref:'T2',title:'No open jobs'}]};
+let cancelled=false;
 let version='v1', waitFor='', release, failed=false, failCheck=false;
 async function api(action,input={}) {
   calls.push([action,input]);
+  if(action==='meetings')return {revision:version,meeting:{id:input.id,kind:'main',
+    lines:[ticket,second].map(t=>({ref:t.ref,title_en:t.title_en,blocks:t.prep.script,stale:t.stale}))}};
   assert.equal(action,'delivery');
   if(input.room==='rollup')return {revision:version,room:{kind:'rollup',raised:[
     {ref:'T1',say:[{ja_ruby:'{確認|かくにん}しています。',en:'Checking.'}]}]}};
@@ -75,14 +78,15 @@ async function api(action,input={}) {
     blockers:[{blocker:'Internal issue',waiting_on:'Owner',next_step:'Verify'}],plate:['Team tasks']}};
   if(!input.ref) return {revision:version,script:{for_date:'2026-12-29',at:'09:00',
     before_start:[{ref:'T1',label:'Bring deck',what:'Find the latest estimates'}]},tickets:[ticket,second],
-    sessions:[{date:'2026-12-29',at:'09:00',title:'Delivery review',
+    sessions:[{date:'2026-12-29',at:'08:00',title:'Other meeting'},
+      {date:'2026-12-29',at:'09:00',title:'Delivery review',skipped:cancelled,
       agenda:[{owner:'Alex',topic:'Approvals',why:'Scope agreement'}],
       timetable:[{at:'10:30',what:'Demos',mine:true}],bring:['Agenda sheet']}],milestones:[milestone]};
   if(input.ref===waitFor) await new Promise(resolve=>release=resolve);
   if(failed) throw Error('Check source');
   return {revision:version,ticket:JSON.parse(JSON.stringify(input.ref==='T2'?second:ticket))};
 }
-const ui=window.DandoriTicket({api,root,drafts,flash:s=>logs.push(s),selectJob:id=>events.push(id),
+const ui=window.DandoriTicket({api,root,drafts,onHandoff:(ref,rev,kind)=>events.push([ref,rev,kind]),flash:s=>logs.push(s),selectJob:id=>events.push(id),
   selectTicket:(ref,mode)=>events.push([ref,mode]),move:(job,verb,fields)=>{
     events.push([job,verb,fields]);
     if(failCheck) throw Error('Stale step');
@@ -134,6 +138,30 @@ async function run() {
   await click('English');
   await click('Copy');
   assert.equal(copies.pop(),'I checked.');
+  const slot={mode:'meeting',slot:'review',revision:version};
+  assert.equal(await ui.show(slot),true);
+  assert.ok(root.textContent.indexOf('Balance')<root.textContent.indexOf('No open jobs'));
+  assert.doesNotMatch(root.textContent,/Internal CE detail|Private draft/);
+  assert.equal(all('button').filter(b=>b.textContent==='Copy script').length,1);
+  await click('English');
+  await click('Copy script');
+  assert.equal(copies.pop(),'I checked.');
+  await click('Focus');
+  assert.equal(all('section')[0].parent.dataset.focused,'true');
+  assert.equal(all('progress').find(p=>p.className==='run-progress').max,2);
+  await click('Next →');
+  assert.equal(all('section')[0].attributes['aria-current'],'false');
+  assert.match(all('section')[1].textContent,/Review changes before speaking/);
+  assert.doesNotMatch(all('section')[1].textContent,/Copy script/);
+  assert.equal(all('progress').find(p=>p.className==='run-progress').value,2);
+  await click('Focus');
+  assert.equal(all('section')[0].parent.dataset.focused,'false');
+  assert.equal(all('section')[1].attributes['aria-current'],'true');
+  await click('Work on this ticket');
+  assert.deepEqual(events.pop(),['T1',version,'main']);
+  await ui.show({...slot,archive:true});
+  assert.doesNotMatch(root.textContent,/Work on this ticket|Copy script|Review changes/);
+  await ui.show({...initial,mode:'meeting'});
   const original=root.children[0];
   original.querySelectorAll('details')[0].open=true;
   version='v2';
@@ -150,13 +178,28 @@ async function run() {
   assert.match(root.textContent,/out of date/);
   assert.ok(!all('button').some(b=>b.textContent==='Copy'));
   await ui.show({revision:version,mode:'meeting'});
-  assert.match(root.textContent,/Speaking order/);
+  assert.match(root.textContent,/Delivery review.*09:00.*Speaking order.*T1.*Scheduled meetings.*Other meeting/s);
+  const slots=first.sessions;
+  assert.equal(ui.meetingSlot(first.script,slots).room.title,'Delivery review');
+  assert.equal(ui.meetingSlot({for_date:first.script.for_date},slots).warning,'Confirm meeting');
+  assert.equal(ui.meetingSlot(first.script,[slots[1],slots[1]]).room,null);
+  assert.equal(ui.meetingSlot(first.script,[]).warning,'Confirm meeting');
   assert.match(root.textContent,/Bring deck/);
   assert.match(root.textContent,/Your slot/);
   assert.match(root.textContent,/Scope agreement/);
   assert.match(root.textContent,/Agenda sheet/);
   await click('T2 · No open jobs');
   assert.deepEqual(events.pop(),['T2','meeting']);
+  cancelled=true;
+  version='cancelled';
+  await ui.show({revision:version,mode:'meeting'});
+  assert.match(root.textContent,/Cancelled.*Notes to review/s);
+  assert.doesNotMatch(root.textContent,/Speaking order/);
+  await ui.show({...initial,revision:version,mode:'meeting'});
+  assert.match(root.textContent,/Cancelled/);
+  assert.ok(!all('button').some(b=>b.textContent==='Copy'));
+  cancelled=false;
+  version='rescheduled';
   await ui.show({revision:version,mode:'meeting',room:'huddle'});
   assert.match(root.textContent,/Waiting on Owner/);
   assert.match(root.textContent,/Team tasks/);

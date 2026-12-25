@@ -48,7 +48,7 @@ fn endpoint(line: &str, fixture: bool) -> Option<(u16, String)> {
     }
     Some((port, mode.into()))
 }
-fn start(path: &Path, fixture: bool) -> Option<(u16, Child, bool)> {
+fn start(path: &Path, fixture: bool) -> Option<(u16, Child, String)> {
     if !path.is_file() || path.is_symlink() {
         return None;
     }
@@ -84,7 +84,7 @@ fn start(path: &Path, fixture: bool) -> Option<(u16, Child, bool)> {
     });
     let ready = rx.recv_timeout(Duration::from_secs(20)).ok().flatten();
     if let Some((port, mode)) = ready {
-        return Some((port, child, matches!(mode.as_str(), "owner" | "fixture")));
+        return Some((port, child, mode));
     }
     // Never kill a worker that might be committing a sync.
     drop(child.stdin.take());
@@ -126,10 +126,26 @@ fn external(url: &Url, port: u16) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn owner_lock() -> Option<std::fs::File> {
+    // Same fixed location as packaging/desktop.py. Only an existing standalone
+    // worker uses this barrier. The discovery helper exits before the owner.
+    let home = PathBuf::from(env::var_os("HOME")?);
+    let path = home.join("Library/Application Support/DANDORI/desktop.lock");
+    if !home.is_absolute() || path.is_symlink() {
+        return None;
+    }
+    std::fs::File::open(path).ok()
+}
+
 pub fn run(path: &Path, fixture: bool) -> Result<(), &'static str> {
     let ready = start(path, fixture);
     #[cfg(target_os = "macos")]
-    let attached = ready.as_ref().is_some_and(|r| !r.2);
+    let barrier = ready.as_ref().filter(|r| r.2 == "existing").and_then(|_| owner_lock());
+    #[cfg(target_os = "macos")]
+    let attached = ready.as_ref().is_some_and(|r| {
+        r.2 == "managed" || (r.2 == "existing" && barrier.is_none())
+    });
     let port = ready.as_ref().map(|r| r.0);
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
@@ -212,13 +228,26 @@ pub fn run(path: &Path, fixture: bool) -> Result<(), &'static str> {
         })
         .build(context)
         .map_err(|_| "Cannot create the DANDORI window")?;
-    if let Some((_, mut child, owns_service)) = ready {
+    if let Some((_, mut child, mode)) = ready {
+        let owns_service = matches!(mode.as_str(), "owner" | "fixture");
         let handle = app.handle().clone();
         // An attached helper exits after discovery. A standalone worker keeps
         // syncing when the view closes. A fixture exits when its stdin closes.
         thread::spawn(move || {
             let _pipe = child.stdin.take();
-            if matches!(child.wait(), Ok(status) if status.success()) && owns_service {
+            if !matches!(child.wait(), Ok(status) if status.success()) {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(lock) = barrier {
+                // Block this background thread without polling. The lock is
+                // released only after the store and HTTP server have closed.
+                if lock.lock().is_ok() {
+                    updates::exited(handle);
+                }
+                return;
+            }
+            if owns_service {
                 #[cfg(target_os = "macos")]
                 updates::exited(handle);
                 #[cfg(not(target_os = "macos"))]
@@ -283,7 +312,8 @@ mod tests {
     }
     #[test]
     fn strict_readiness_protocol() {
-        assert_eq!(endpoint("DANDORI/1 managed 8787", false).unwrap().0, 8787);
+        assert_eq!(endpoint("DANDORI/1 managed 8787", false).unwrap().1, "managed");
+        assert_eq!(endpoint("DANDORI/1 existing 8787", false).unwrap().1, "existing");
         for text in [
             "DANDORI/1 managed 0",
             "DANDORI/1 owner 99999",

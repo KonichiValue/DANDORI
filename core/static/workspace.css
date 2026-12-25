@@ -341,5 +341,47 @@ dialog #message{position:sticky;left:auto;transform:none;bottom:0;margin-top:12p
 
 #lastChange{font-size:13px;color:var(--muted)}
 #checkBoard{font-size:13px}
-#syncStatus{max-height:34vh;overflow:auto}
+#syncStatus{max-height:55vh;overflow:auto}
+#syncHistory,#recentWork{flex:1 0 100%;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+#syncHistory{white-space:pre-line;color:var(--muted)}
+#recentWork a{display:block;color:var(--accent)}
+#recentWork section{border-top:1px solid var(--line);padding:8px 0}
+#recentWork section button{font-weight:650;color:var(--accent);padding-left:0}
 #syncStatus #pulse:has(#meetings[hidden]){display:none}
+
+/* Stable navigation across the desk, even when unread counts change. */
+#modes {padding:3px;border-radius:13px;background:color-mix(in srgb,var(--on-bar) 9%,transparent)}
+#modes button[aria-pressed=true],#modes button[aria-pressed=true]:hover {
+  background:var(--on-bar);color:var(--bar);box-shadow:0 2px 6px #0002;border-color:transparent}
+#tabs button[aria-pressed=true],#tabs button[aria-pressed=true]:hover {
+  background:var(--primary);color:var(--on-primary);border-color:transparent;box-shadow:var(--shadow)}
+#detailTabs button[aria-pressed=true]{background:var(--tint)}
+button[data-sort-group]{-webkit-user-select:none;user-select:none}
+#jobBrief,#jobBrief:hover {margin:2px 0 5px;background:var(--tint);color:var(--accent);
+  border:1px solid color-mix(in srgb,var(--accent) 32%,var(--line))}
+#jobBrief:hover {border-color:var(--accent)}
+#briefDialog textarea{font-size:14px;line-height:1.55;min-height:120px;height:34vh}
+#briefDialog label{display:block;margin-bottom:12px}
+#briefDialog .pair{gap:14px}
+#briefDialog select,#briefDialog textarea{margin-top:5px}
+#briefNote{margin-block:0 12px}
+@media screen and (min-width:761px){
+  #board[data-meetings=true] .columns{grid-template-columns:minmax(248px,29%) minmax(0,1fr)}
+}
+.item[data-tone=main]{--status:var(--accent)}
+.item[data-tone=review]{--status:var(--warn)}
+.item[data-tone=live]{--status:var(--todo)}
+.item[data-tone=huddle],.item[data-tone=session]{--status:var(--waiting)}
+.item[data-tone=rollup]{--status:var(--focus)}
+.item[data-tone=past],.item[data-tone=note]{--status:var(--muted)}
+#board[data-meetings=true] .item .rowMeta{font-variant-numeric:tabular-nums;font-size:13px}
+#board[data-meetings=true] .rowMeta::before{content:"";display:inline-block;width:8px;height:8px;
+  border-radius:50%;margin-right:7px;background:currentColor;vertical-align:1px}
+#message.completed::before{content:"✓";display:inline-grid;place-items:center;font-weight:800;
+  height:22px;width:22px;border-radius:50%;background:var(--tint);color:var(--accent);margin-right:10px}
+@media(prefers-reduced-motion:no-preference){
+  #message.completed::before{animation:tick-in .32s cubic-bezier(.2,1.6,.35,1)}
+  #modes button,#tabs button,#ticket .run-ticket{transition:background-color .16s,border-color .16s}
+  #jobBrief:active,#workActions button:active,#ticket .run-nav button:active{transform:scale(.97)}
+  @keyframes tick-in{from{opacity:0;transform:scale(.4) rotate(-30deg)}}
+}
