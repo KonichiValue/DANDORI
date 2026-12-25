@@ -317,7 +317,7 @@ class Claude(Kind):
             self.binary,
             "--print",
             "--permission-mode", "acceptEdits",
-            "--add-dir", str(ROOT),
+            "--add-dir", str(settings.agent_directory()),
         ]
         # No permission mode carries the MCP servers, which cost a day to learn:
         # every Asana call came back "you haven't granted it yet" under both

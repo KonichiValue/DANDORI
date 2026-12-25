@@ -31,6 +31,28 @@ class Portable(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
 
+    def test_packaged_instructions_follow_active_client(self):
+        import shlex
+        prompt = "./core/apply.py tmp/patch.json --dry"
+        self.assertEqual(settings.worker_prompt(prompt), prompt)
+        with patch.object(sys, "frozen", True, create=True), patch.object(settings, "CLIENT_DIR", self.path):
+            self.assertEqual(settings.agent_directory(), self.path)
+            self.assertEqual(shlex.split(settings.worker_prompt(prompt)),
+                             [sys.executable, "--worker", "apply", "tmp/patch.json", "--dry"])
+            for tool in ("digest", "tick", "scout", "check", "audit"):
+                self.assertIn("--worker " + tool, settings.worker_prompt("./core/" + tool + ".py"))
+            self.assertEqual(settings.worker_prompt("./core/unknown.py"), "./core/unknown.py")
+
+    def test_legacy_hold_survives_status_and_week_views(self):
+        import board
+        import delivery_view
+        held = {"id": 1, "hold": {"revisit": "2026-12-24"}}
+        self.assertEqual(board.job_state(held), "hold")
+        self.assertEqual(board.job_state(dict(held, state="done")), "done")
+        data = {"tickets": [{"items": [held, {"id": 2}, {"id": 3, "hold": {"until": "Approval"}}]}]}
+        days = delivery_view._week(data, "2026-12-23", 0)["days"]
+        self.assertEqual([(r["id"], r["on"]) for day in days for r in day["jobs"]], [("1", "2026-12-24")])
+
     def test_backup_retention_protects_the_current_copy(self):
         import keep
         board = self.path / "board.json"

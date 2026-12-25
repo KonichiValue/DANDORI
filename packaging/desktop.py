@@ -177,6 +177,10 @@ def managed_launch(user: Path, *, probe=False) -> int | None:
 
 def worker(argv: list[str]) -> int:
     """Dispatch a fixed list of bundled helpers. Never eval an arbitrary path."""
+    import apply
+    import audit
+    import check
+    import make_doc
     import calendar_sync
     import compact
     import digest
@@ -186,7 +190,9 @@ def worker(argv: list[str]) -> int:
     import scout
     import tick
 
-    actions = {"tick": tick.main, "notify": notify.main, "digest": digest.main,
+    actions = {"apply": apply.main, "audit": audit.main, "check": check.main,
+               "make_doc": lambda: make_doc.main(sys.argv[1:]),
+               "tick": tick.main, "notify": notify.main, "digest": digest.main,
                "calendar_sync": calendar_sync.main, "guard": guard.main,
                "compact": compact.main, "scout": scout.main, "mcp": mcp_server.main}
     if argv[0] == "--mcp":
@@ -218,6 +224,17 @@ def self_test(*, http: bool = False) -> int:
     assert 'data-view="setup"' in render_setup.render(cfg={}, states=[])
     board.save(board.load())
     assert board.load()["tickets"] == []
+    if getattr(sys, "frozen", False):
+        patch = settings.TMP_DIR / "patch.json"
+        patch.parent.mkdir(exist_ok=True, parents=True)
+        patch.write_text('{"board": {}}', encoding="utf-8")
+        original = sys.argv
+        try:
+            assert worker(["--worker", "apply", str(patch), "--dry"]) == 0
+            assert worker(["--worker", "check", "--quiet"]) == 0
+        finally:
+            sys.argv = original
+            patch.unlink(missing_ok=True)
     html = serve.rebuild()
     assert html and "DANDORI" in html
     assert (settings.PACKAGING / "icon-192.png").read_bytes().startswith(b"\x89PNG")

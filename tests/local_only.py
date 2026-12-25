@@ -20,7 +20,6 @@ Prints `FAIL: ...` lines for check.py and exits 1 on any.
 
 from __future__ import annotations
 
-import gzip
 import http.client
 import io
 import json
@@ -328,7 +327,7 @@ def refuses_foreign_host_and_enforces_http_hardening(desk) -> list[str]:
 
 @with_local_server
 def cached_render_and_in_process_tick_hold(desk) -> list[str]:
-    """Verify stamp-keyed HTML+gzip cache, board/prefs invalidation, /api/status,
+    """Verify stamp-keyed offline cache, board/prefs invalidation, /api/status,
     and in-process /api/tick + undo parity without spawning subprocesses."""
     bad: list[str] = []
     port = desk.port
@@ -435,16 +434,15 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
                     if st != 302 or hdrs.get("location") != "/workspace" or render_calls:
                         bad.append(f"{route} did not open Today without rendering the old board")
 
-                # Offline exports still support cached, compressed snapshots.
-                raw, gz_body = serve.rebuild_response()
-                if gzip.decompress(gz_body) != raw or serve.KEY.encode() not in raw or b"Cache Benchmark Ticket" not in raw:
-                    bad.append("offline snapshot lost ticket content or key")
+                raw = serve.rebuild()
+                if serve.KEY in raw or "Cache Benchmark Ticket" not in raw:
+                    bad.append("offline snapshot exposed a live key or lost ticket content")
                 html_file = out_dir / "desk.html"
                 if not (out_dir / "desk.md").exists():
                     bad.append("missing Markdown export")
                 first_mtime = html_file.stat().st_mtime_ns
                 time.sleep(0.01)
-                if serve.rebuild_response() != (raw, gz_body) or render_calls != 1 or html_file.stat().st_mtime_ns != first_mtime:
+                if serve.rebuild() != raw or render_calls != 1 or html_file.stat().st_mtime_ns != first_mtime:
                     bad.append("offline snapshot ignored the render cache")
 
                 before_parts = serve.board_changes({})["parts"]
@@ -468,7 +466,7 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
                 updated["tickets"][0]["title_en"] = "Updated Ticket Title"
                 time.sleep(0.01)
                 io_util.atomic_write_text(board_path, json.dumps(updated), mode=0o600)
-                if b"Updated Ticket Title" not in gzip.decompress(serve.rebuild_response()[1]):
+                if "Updated Ticket Title" not in serve.rebuild():
                     bad.append("board change did not invalidate export")
                 if render_calls != 2:
                     bad.append(f"board change expected 2 render calls, got {render_calls}")
@@ -495,7 +493,7 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
                 )
                 if pst != 200:
                     bad.append(f"POST /api/prefs returned {pst}")
-                serve.rebuild_response()
+                serve.rebuild()
                 if render_calls != 3:
                     bad.append(f"prefs change expected 3 render calls, got {render_calls}")
 

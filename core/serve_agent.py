@@ -591,9 +591,10 @@ def run_stream(
     began = time.monotonic()
     set_live(key, start=True)
     set_live(key, last="Starting the agent")
+    payload = settings.worker_prompt(payload)
     proc = subprocess.Popen(
         cmd + runner.stream,
-        cwd=ROOT,
+        cwd=settings.agent_directory(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         stdin=subprocess.PIPE,
@@ -1704,7 +1705,7 @@ def run_agent(kind: str, background: bool = False, handoff: tuple | None = None)
             checked_before = board_checked_at()
             before = notify.change_snapshot(board.load(_board_path(), track_base=False)) if _board_path().exists() else None
             # Clean unapplied patch files from any dead run only after acquiring the lock.
-            for tmp_dir in (settings.TMP_DIR, ROOT / "tmp"):
+            for tmp_dir in {settings.TMP_DIR, settings.agent_directory() / "tmp"}:
                 (tmp_dir / "patch.json").unlink(missing_ok=True)
 
             if not background:

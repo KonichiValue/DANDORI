@@ -559,18 +559,20 @@ async function meetingQueue(){
 
 async function handoffPreview(){
   for(const [pref,target] of [['off','copy-brief'],['cursor','grok-build'],['grok-build','grok-build'],
-                               ['claude-desktop','claude-desktop'],['codex','codex']]){
-    const calls=[];
+                               ['claude-desktop','claude-desktop'],['codex','codex'],['claude-code','claude-code'],['chatgpt','chatgpt']]){
+    const calls=[],copies=[];
+    let version="guard";
     const tickets=[{ref:'Books',title_en:'Library',jobs:[]}];
-    syntheticTab(async(url,request)=>{
+    const {listeners}=syntheticTab(async(url,request)=>{
       const a=JSON.parse(request.body);
       if(url==='/api/open-ai'){
         calls.push(a);
+        if(a.action==='check-brief')return reply({current:true});
         return reply(a.action==='prepare'?{portable:true,brief:'Sample'}:{opened:true,message:'Simulated'});
       }
       const record=snapshot();
-      return reply({...record,prefs:{...record.prefs,ai:pref},legacy:true,deliveryRevision:'guard'});
-    },{location:{hash:'#meeting'},window:{innerWidth:900,DandoriTicket:()=>({
+      return reply({...record,prefs:{...record.prefs,ai:pref},legacy:true,deliveryRevision:version});
+    },{navigator:{clipboard:{writeText:async text=>copies.push(text)}},location:{hash:'#meeting'},window:{innerWidth:900,DandoriTicket:()=>({
       clear(){},meetingSlot:()=>({}),link(){},
     show:async({onTicket})=>{onTicket(tickets[0],tickets[0].jobs[0]);return true;},
     index:async revision=>({revision,board:'stamp',tickets})
@@ -588,14 +590,33 @@ async function handoffPreview(){
     assert.equal(calls[0].target,'copy-brief');
     assert.equal(calls[0].ref,'ticket:Books');
     assert.equal(get('briefText').value,'Sample');
-    if(pref==='off'){assert.equal(get('openBrief').hidden,true);continue;}
+    if(pref==='off'||pref==='chatgpt'){
+      assert.equal(get('openBrief').hidden,true);
+      assert.equal(get('chatLink').hidden,pref==='off');
+      await get('copyBrief').onclick();
+      assert.deepEqual(copies,['Sample']);
+      assert.equal(calls[1].action,'check-brief');
+      assert.ok(!calls[1].reviewed);
+      version='updated';await listeners.online();await settle();
+      assert.equal(calls.at(-1).deliveryRevision,version);
+      get('briefText').value='Keep my edits';get('briefText').oninput();
+      version='third';await listeners.online();await settle();
+      assert.equal(get('copyBrief').disabled,true);
+      assert.equal(get('briefText').value,'Keep my edits');
+      get('refreshBrief').onclick();await settle();
+      assert.equal(get('priorBriefText').value,'Keep my edits');
+      assert.equal(calls.at(-1).deliveryRevision,version);
+      get('briefGoal').value='blockers';await get('briefGoal').onchange();
+      assert.match(calls.at(-1).question,/blockers/);
+      continue;
+    }
     get('briefText').value='Reviewed';
     get('briefText').oninput();
     get('openBrief').onclick();
     await settle();
     assert.equal(calls.length,2);
     assert.equal(calls[1].reviewed,'Reviewed');
-    assert.equal(calls[1].target,target==='grok-build'?'cursor':target);
+    assert.equal(calls[1].target,target);
   }
   console.log('Ticket handoff passed · copy-only default, desktop preferences and reviewed text');
 }
@@ -610,7 +631,7 @@ async function reviewInPlace(){
     requests.push(a);
     if(a.action==='editor')return reply({});
     if(a.action==='asana')return reply(a.preview?{current:'Ready',target:'Review',gid:'17'}:{now:'Review'});
-    if(a.action==='revise')return reply(a.history?{turns:[]}:a.undo?{undone:true}:{action:'edit',undo_id:'example'});
+    if(a.action==='revise')return reply(a.history?{turns:[],models:[{key:'auto',label:'Auto'},{key:'sonnet',label:'Next'}]}:a.undo?{undone:true}:{action:'edit',undo_id:'example'});
     const job={...item,source:'desk',job:'12',status:'todo',draft_count:1};
     if(a.action==='detail')return reply({...job,note:'',drafts:[{number:1,en:'First draft'}]});
     return reply({...snapshot(),items:[job],legacy:true,deliveryRevision:'guard'});
@@ -645,6 +666,11 @@ async function reviewInPlace(){
   get('revisionDialog').close();get('revisionDialog').onclose();
   get('reviseTicket').onclick();await settle();
   assert.ok(requests.some(a=>a.history&&a.kind==='job'&&a.ref==='item:12'));
+  assert.equal(get('reviewTier').children.length,2);
+  get('reviewSuggestions').children[1].onclick();await settle();
+  assert.match(get('reviewPrompt').value,/dependencies/);
+  get('submitReview').onclick();await settle();
+  assert.ok(requests.some(a=>a.instruction&&a.answerOnly&&a.tier==='auto'));
   assert.ok(!/['"]\/desk\b/.test(script+html));
   console.log('Unified editor passed · old job links, save, undo, approval and editor protection');
 }

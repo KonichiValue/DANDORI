@@ -159,7 +159,7 @@ def posted(
         if reply and not close:
             d["pending_reply"] = reply
         item.setdefault("history", []).append(
-            {"at": B.now(), "state": item.get("state", "todo"), "note": said}
+            {"at": B.now(), "state": B.job_state(item), "note": said}
         )
         return ""
     for sent in drafts:
@@ -207,7 +207,7 @@ def step(item: dict, k: int, untick: bool = False) -> str:
         item.pop("steps_done", None)
     if (
         not untick
-        and item.get("state", "todo") == "todo"
+        and B.job_state(item) == "todo"
         and not B.open_steps(item)
         and not any(B.unsent(d) for d in B.drafts(item))
     ):
@@ -217,7 +217,7 @@ def step(item: dict, k: int, untick: bool = False) -> str:
         B.set_state(item, "todo", said)
         return ""
     item.setdefault("history", []).append(
-        {"at": B.now(), "state": item.get("state", "todo"), "note": said}
+        {"at": B.now(), "state": B.job_state(item), "note": said}
     )
     return ""
 

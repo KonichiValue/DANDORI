@@ -51,7 +51,7 @@ STATIC = CORE / "static"
 SETUP_DIR = CORE / "setup"
 SCRIPTS = CORE / "scripts"
 
-VERSION = "2.0.5"
+VERSION = "2.0.6"
 VERSION_NAME = "Daruma"
 WORKSPACE_UI = True
 
@@ -382,6 +382,19 @@ def hook_command(name: str) -> str:
     if getattr(sys, "frozen", False):
         return shlex.join([sys.executable, "--worker", name])
     return shlex.join(["python3", str(CORE / (name + ".py"))])
+
+
+def agent_directory() -> Path:
+    """Use the current client folder when the application bundle is read-only."""
+    return CLIENT_DIR if getattr(sys, "frozen", False) else REPO
+
+
+def worker_prompt(text: str) -> str:
+    """Use the executable's fixed helper list in packaged agent instructions."""
+    if not getattr(sys, "frozen", False):
+        return text
+    return re.sub(r"(?<![\w/])(?:\./core/(apply|tick|digest|audit|scout|check)\.py|python3 core/(make_doc)\.py)\b",
+                  lambda match: hook_command(match[1] or match[2]), text)
 
 
 def format_day(day: date, pattern: str) -> str:

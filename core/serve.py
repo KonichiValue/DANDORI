@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Serve the desk page locally, so the page can do things a file:// page cannot.
 
-Two jobs. It renders the page fresh whenever anything changes (serving cached
-HTML + pre-compressed gzip bytes in <1ms when nothing moved), and it gives the
-Refresh, Prep, Tick, and Ask buttons a local loopback server.
+Today serves the workspace. Explicit rebuilds keep the offline HTML and
+Markdown exports current without caching a second, authenticated page.
 
 Local only. It binds to the loopback address and every call carries a key
 generated at startup, so nothing else on the machine can start an agent run.
@@ -237,13 +236,7 @@ _md_rendered_sig: tuple | None = None
 _pending_rebuild: threading.Timer | None = None
 _post_undo: dict[str, tuple] = {}
 _renderer_sig: tuple | None = None
-_html_cache: dict = {
-    "key": None,
-    "auth": None,
-    "raw": "",
-    "served": b"",
-    "gzip": b"",
-}
+_html_cache: dict = {"key": None, "raw": ""}
 _RENDER_MODS = (
     "render",
     "render_dialogs",
@@ -267,9 +260,9 @@ def _file_sig(path: Path) -> tuple[int, int, int] | None:
 
 
 def invalidate_render_cache() -> None:
-    """Drop the in-memory HTML + gzip cache so the next load re-renders."""
+    """Drop the in-memory offline export cache so the next load re-renders."""
     _html_cache["key"] = None
-    _html_cache["auth"] = None
+    _html_cache["raw"] = ""
     _html_cache.pop("live", None)
     _html_cache.pop("live_key", None)
     _html_cache.pop("cards", None)
@@ -355,31 +348,15 @@ def _draw_snapshot(key: tuple, *, fragments_only: bool, force: bool = False) -> 
     return glossed, html
 
 
-def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
-    """Render desk.html + desk.md on cache miss and cache raw + served + gzip bytes.
-
-    Caller must hold `render_lock`.
-    """
+def _rebuild_unlocked(force: bool = False) -> str:
+    """Render the offline exports on cache miss while holding render_lock."""
     global _md_rendered_sig
     renderer_sig = _reload_renderers_if_changed()
     html_path = settings.OUTPUT_DIR / "desk.html"
     md_path = settings.OUTPUT_DIR / "desk.md"
     cache_key = _render_cache_key(renderer_sig)
-    auth = (KEY, BOOT)
-
     if not force and _html_cache["key"] == cache_key and html_path.exists() and md_path.exists():
-        if _html_cache["auth"] != auth:
-            served = (
-                _html_cache["raw"]
-                .replace("__DESK_KEY__", KEY)
-                .replace("__DESK_BOOT__", BOOT)
-                .encode("utf-8")
-            )
-            packed = gzip.compress(served, 1) if len(served) > 1400 else b""
-            _html_cache["auth"] = auth
-            _html_cache["served"] = served
-            _html_cache["gzip"] = packed if packed and len(packed) < len(served) else b""
-        return _html_cache["raw"], _html_cache["served"], _html_cache["gzip"]
+        return _html_cache["raw"]
 
     io_util.ensure_private_dir(settings.OUTPUT_DIR)
     glossed, html_text = _draw_snapshot(cache_key, fragments_only=False, force=force)
@@ -396,35 +373,14 @@ def _rebuild_unlocked(force: bool = False) -> tuple[str, bytes, bytes]:
         io_util.atomic_write_text(md_path, md_text, mode=0o600)
         _md_rendered_sig = md_sig
 
-    served = (
-        html_text.replace("__DESK_KEY__", KEY)
-        .replace("__DESK_BOOT__", BOOT)
-        .encode("utf-8")
-    )
-    packed = gzip.compress(served, 1) if len(served) > 1400 else b""
-    served_gzip = packed if packed and len(packed) < len(served) else b""
-    _html_cache.update(
-        key=cache_key,
-        auth=auth,
-        raw=html_text,
-        served=served,
-        gzip=served_gzip,
-    )
-    return html_text, served, served_gzip
+    _html_cache.update(key=cache_key, raw=html_text)
+    return html_text
 
 
 def rebuild(force: bool = False) -> str:
-    """Render the desk in-process (or serve from memory cache) and return raw HTML."""
+    """Return the offline page without embedding the live desk key."""
     with render_lock, settings.render_session():
-        raw, _, _ = _rebuild_unlocked(force=force)
-        return raw
-
-
-def rebuild_response(force: bool = False) -> tuple[bytes, bytes]:
-    """Return `(served_html_bytes, precompressed_gzip_bytes)` under `render_lock`."""
-    with render_lock, settings.render_session():
-        _, served, served_gzip = _rebuild_unlocked(force=force)
-        return served, served_gzip
+        return _rebuild_unlocked(force=force)
 
 
 def board_changes(known: dict) -> dict:
@@ -1021,33 +977,6 @@ class Handler(BaseHTTPRequestHandler):
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
-
-    def send_precompressed(
-        self,
-        code: int,
-        body: bytes,
-        gzip_body: bytes,
-        ctype: str,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        """Serve pre-compressed gzip bytes directly from the render cache when accepted."""
-        if gzip_body and "gzip" in (self.headers.get("Accept-Encoding") or ""):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Length", str(len(gzip_body)))
-            self.send_header("Vary", "Accept-Encoding")
-            self._send_security_headers(extra_headers)
-            self.end_headers()
-            self.wfile.write(gzip_body)
-            return
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Vary", "Accept-Encoding")
-        self._send_security_headers(extra_headers)
-        self.end_headers()
-        self.wfile.write(body)
 
     def send(
         self,

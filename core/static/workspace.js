@@ -760,7 +760,7 @@
     if(oldBoard!==state.deliveryRevision){book=null;bookError='';}
     $('quit').hidden=!state.desktop;
     updateCoverage();
-    checkBrief();
+    syncBrief();
     if(oldBoard!==state.deliveryRevision||data.reset||data.removed.length||data.items.length||data.seen.length||oldPrefs!==state.rev||oldSources!==state.sources.map(sourceIdentity).join()) render();
     if($('preferences').open) accounts();
     const deepLink=/^#job-(\d+)(?:-draft-(\d+))?$/.exec(location.hash);
@@ -815,7 +815,7 @@
         const {now,legacyCheck,legacyWarning,calendarBehind,waitingNotes,calendarPlan}=data;
         const changedLabels=state.lastChange?.at!==data.lastChange?.at || JSON.stringify(state.changeLabels)!==JSON.stringify(data.changeLabels);
         Object.assign(state,{changeLabels:data.changeLabels,syncHistory:data.syncHistory,lastChange:data.lastChange,scouting:data.scouting,today:data.today,deliveryBusy:data.deliveryBusy,deliveryCursor:data.deliveryCursor,now,legacyCheck,legacyWarning,calendarBehind,waitingNotes,calendarPlan});
-        if(updateDesk||dayChanged||changedLabels){checkBrief();render();}
+        if(updateDesk||dayChanged||changedLabels){syncBrief();render();}
         updateCoverage();
         if($('preferences').open)accounts();
       }
@@ -927,7 +927,7 @@
     const target=$('ai').value;
     const hint=target==='off'?'Briefs default to Copy only. Item questions and MCP sharing require an assistant.':
       target==='claude-code'?'Briefs default to Claude Code. You can also ask it about an item after reviewing the evidence. An approved credential is required.':
-      'Preselects the app in Share brief and labels the copy button for individual items. You can change the destination each time.';
+      'Preselects the destination in AI brief and labels the copy button for individual items. You can change the destination each time.';
     $('aiHint').textContent=hint+' Nothing is shared by selecting an app. This does not change the assistant behind Ask DANDORI.';
   }
   $('ai').onchange=aiHint;
@@ -1178,7 +1178,7 @@
         automatic:f&4,waiting:f&8,attached:f&16,found:f&32});
     });
     addEventListener('dandori-update-ready',async()=>{
-      if(stoppingForUpdate||!state?.desktop||busy||revisionDirty()||unsaved()||$('title').value.trim()||dirty)return;
+      if(stoppingForUpdate||!state?.desktop||busy||revisionDirty()||briefDirty()||unsaved()||$('title').value.trim()||dirty)return;
       stoppingForUpdate=true;
       try{
         await api('quit',{},'/api/desktop/quit',false);
@@ -1527,14 +1527,41 @@
     for(const [k,node] of nodes)node.setAttribute('aria-current',String(k===cursor));
   }
   let brief=null;
+  const goals={
+    changes:'Check recent activity against the linked sources. What changed, who owes a reply and what evidence supports it?',
+    blockers:'Trace blockers and dependent tickets. Name the owner, evidence and next unblock step. Flag anything unverified.',
+    next:'Plan my next actions in order. Separate what I can do now from what needs approval or depends on someone else.'
+  };
+  function briefChanged(){
+    return brief?.original!==undefined && $('briefText').value!==brief.original;
+  }
+  function briefDirty(){
+    return !!brief && (brief.launching || briefChanged() || !!$('priorBriefText').value);
+  }
   function checkBrief(){
     if(!brief)return false;
     const ok=brief.deliveryRevision===state.deliveryRevision && brief.profile===state.rev;
+    $('refreshBrief').hidden=ok || (!!brief.number && brief.deliveryRevision!==state.deliveryRevision);
     if(!ok){
-      $('briefNote').textContent='The board or your settings changed. Close this brief and review the latest version.';
+      $('briefNote').textContent=$('refreshBrief').hidden?'Draft numbers may have changed. Save your edits and reopen this draft.':'The board changed. Load the latest context to continue. Your edits stay available for comparison.';
       $('copyBrief').disabled=$('openBrief').disabled=true;
     }
     return ok;
+  }
+  function syncBrief(){
+    if(brief && !checkBrief() && !briefChanged() && !brief.launching && !brief.number &&
+       brief.profile===state.rev && state.deliveryRevision)reloadBrief();
+    if(editor && !editor.busy && !editor.draft && !editor.number && !$('allowEdits').checked &&
+       editor.revision!==state.deliveryRevision && sameSubject(editor)){
+      editor.revision=state.deliveryRevision;
+      $('revisionNotice').textContent='Updated ticket context. Your question is unchanged.';
+      readTurns().catch(e=>flash(e.message));
+    }
+  }
+  function sameSubject(saved){
+    if(!desk || !desk.revision || desk.revision!==state.deliveryRevision)return false;
+    return saved.job ? jobs.get(String(saved.job))?.ticket.ref===saved.ticket :
+      desk.tickets.some(t=>t.ref===saved.ticket);
   }
   function targetChanged(){
     if(!brief)return;
@@ -1547,10 +1574,12 @@
     $('openBrief').hidden=!desktop;
     $('openBrief').textContent='Open in '+name;
     $('briefNote').textContent=desktop?
-      'Opens a local file with the text above. The app may also read your project folder. Use an approved assistant.':
-      chat?'Copy the text, then open ChatGPT and paste it into a new chat.':'Copy the reviewed text to paste wherever you choose.';
-    $('handoffTarget').disabled=$('handoffScope').disabled=!!brief.launching;
-    $('copyBrief').disabled=$('openBrief').disabled=!!brief.launching||!$('briefText').value.trim();
+      'Opens a private file containing exactly this text. The app may also read your project folder.':
+      chat?'Copy, open ChatGPT and paste in a new chat. Your brief stays out of the link.':'Copy the reviewed text into any approved assistant.';
+    for(const id of ['handoffTarget','handoffScope','briefGoal','closeBrief','refreshBrief'])$(id).disabled=!!brief.launching;
+    const length=$('briefText').value.length;
+    $('copyBrief').disabled=$('openBrief').disabled=!!brief.launching||!brief.info||!$('briefText').value.trim()||length>100000;
+    if(length>100000)$('briefNote').textContent='Shorten the brief or choose a smaller context. Limit 100,000 characters.';
     checkBrief();
   }
   async function prepareBrief(draft=0,ticketRef='',revision='',kind='main'){
@@ -1566,77 +1595,120 @@
       ['grok-build','claude-desktop','claude-code','codex','chatgpt'].includes(target)?target:'copy-brief';
     for(const o of $('handoffScope').options)o.disabled=o.value==='draft'?!draft:o.value==='job'?!row.job:o.value==='script'&&kind!=='main';
     $('handoffScope').value=initial;
+    $('briefGoal').value='';
     brief={ticket:ref,job:row.job,number:draft,profile:state.rev,deliveryRevision:boundRevision};
-    $('briefTitle').textContent=ref+' · Share brief';
-    $('briefScope').textContent='Copy this context or open it in another app. Private Today notes are excluded. This won’t edit the ticket.';
-    $('briefText').value='';
+    $('briefTitle').textContent='AI brief · '+ref;
+    $('briefScope').textContent='Choose what to ask another assistant. Private Today notes stay here.';
     $('briefDialog').showModal();
     await previewBrief();
   }
-  async function previewBrief(){
+  function reloadBrief(){
+    if(!brief||brief.launching)return;
+    if(!sameSubject(brief)){
+      $('briefNote').textContent='This selection is no longer available. Reopen the ticket to continue.';
+      return;
+    }
+    if(brief.number && brief.deliveryRevision!==state.deliveryRevision)return;
+    if(brief.profile!==state.rev)$('handoffTarget').value='copy-brief';
+    return previewBrief(true);
+  }
+  async function previewBrief(reload=false){
     const saved=brief;
-    if(!saved||!checkBrief()||saved.launching)return;
-    const scope=$('handoffScope').value;
-    if(saved.original!==undefined&&$('briefText').value!==saved.original&&
-       !confirm('Replace your edited brief with a new preview?')){
-      $('handoffScope').value=saved.scope;return;
+    if(!saved||saved.launching)return;
+    const scope=$('handoffScope').value, goal=$('briefGoal').value;
+    if((reload!==true && !checkBrief()) || (briefChanged() && $('priorBriefText').value &&
+       !confirm('Replace the previous comparison with your current edits?'))){
+      $('handoffScope').value=saved.scope;$('briefGoal').value=saved.goal;return;
+    }
+    if(reload===true){saved.profile=state.rev;saved.deliveryRevision=state.deliveryRevision;}
+    if(briefChanged()){
+      $('priorBriefText').value=$('briefText').value;
+      $('priorBrief').hidden=false;
     }
     const item=scope==='job'||scope==='draft';
     const info={ref:item?'item:'+saved.job:'ticket:'+saved.ticket,
       mode:scope==='script'?'script':item?'work':'default',
       draft:scope==='draft'?saved.number:0,deliveryRevision:saved.deliveryRevision};
     const request=Symbol();saved.request=request;
-    saved.scope=scope;saved.original=undefined;saved.info=null;
+    saved.scope=scope;saved.goal=goal;saved.original=undefined;saved.info=null;
     $('briefText').value='';$('briefText').disabled=true;
-    targetChanged();$('briefNote').textContent='Preparing a local preview…';
+    targetChanged();editState();$('briefNote').textContent='Preparing a local preview…';
     try{
-      const data=await api('prepare',{...info,target:'copy-brief'},'/api/open-ai',false);
+      const data=await api('prepare',{...info,question:goals[goal]||'',target:'copy-brief'},'/api/open-ai',false);
       if(brief!==saved||request!==saved.request||!checkBrief())return;
-      if(!data.portable||data.opened||!data.brief)throw Error('Could not prepare this handoff.');
+      if(!data.portable||data.opened||!data.brief)throw Error('Could not prepare this brief.');
       saved.info=info;saved.original=data.brief;
       $('briefText').disabled=false;$('briefText').value=data.brief;
       targetChanged();
     }catch(e){
       if(brief===saved&&request===saved.request){
-        saved.info=null;$('briefNote').textContent=e.message;
+        saved.info=null;$('briefNote').textContent=e.message;$('refreshBrief').hidden=false;
       }
     }
   }
   $('handoffTarget').onchange=targetChanged;
-  $('handoffScope').onchange=previewBrief;
+  $('handoffScope').onchange=$('briefGoal').onchange=previewBrief;
   $('briefText').oninput=targetChanged;
   on('jobBrief',()=>prepareBrief());
-  on('closeBrief',()=>$('briefDialog').close());
-  $('briefDialog').onclose=()=>{brief=null;$('briefText').value='';};
-  on('copyBrief',async()=>{
-    if(!checkBrief()||!brief.info||!$('briefText').value.trim())return;
-    await navigator.clipboard.writeText($('briefText').value);
-    $('briefNote').textContent='Copied. Paste into your approved assistant.';
-  });
-  on('openBrief',async()=>{
+  on('refreshBrief',reloadBrief);
+  function discardPrior(){
+    $('priorBrief').hidden=true;$('priorBriefText').value='';editState();
+  }
+  on('dismissPrior',discardPrior);
+  function leaveBrief(){
+    if(!brief?.launching && (!briefDirty()||confirm('Discard your edited brief?')))$('briefDialog').close();
+  }
+  on('closeBrief',leaveBrief);
+  $('briefDialog').oncancel=e=>{e.preventDefault();leaveBrief();};
+  $('briefDialog').onclose=()=>{brief=null;$('briefText').value='';discardPrior();};
+  async function transferBrief(copy){
     if(!checkBrief()||!brief.info||!$('briefText').value.trim()||brief.launching)return;
-    const saved=brief;
-    const target=$('handoffTarget').value==='grok-build'?'cursor':$('handoffTarget').value;
-    saved.launching=true;targetChanged();$('briefText').readOnly=true;
+    const saved=brief, reviewed=$('briefText').value;
+    const target=copy?'copy-brief':$('handoffTarget').value;
+    if(!copy && ['chatgpt','copy-brief'].includes(target))return;
+    saved.launching=true;targetChanged();editState();$('briefText').readOnly=true;
     try{
-      const result=await api('handoff',{...saved.info,target,reviewed:$('briefText').value},'/api/open-ai',false);
-      if(brief!==saved)return;
-      $('briefNote').textContent=result.message;
-      if(result.fallback_copy){
-        const pointer=button('Copy file instructions',async()=>{
-          if(checkBrief())await navigator.clipboard.writeText(result.fallback_copy);
-        });
-        $('briefNote').append(' ',pointer);
+      if(copy){
+        const verify=async()=>{
+          const result=await api('check-brief',{...saved.info,target},'/api/open-ai',false);
+          if(!result.current||brief!==saved||!checkBrief())throw Error('Review the latest brief first.');
+          return reviewed;
+        };
+        // WebKit requires the clipboard operation to begin in the user gesture.
+        if(typeof ClipboardItem!=='undefined' && navigator.clipboard.write){
+          await navigator.clipboard.write([new ClipboardItem({'text/plain':verify().then(text=>new Blob([text],{type:'text/plain'}))})]);
+        }else await navigator.clipboard.writeText(await verify());
+        $('briefNote').textContent= $('handoffTarget').value==='chatgpt'?'Copied. Open ChatGPT and paste into a new chat.':'Copied. Paste into your approved assistant.';
+        return;
       }
-      $('openBrief').hidden=true;
+      const result=await api('handoff',{...saved.info,target,reviewed},'/api/open-ai',false);
+      if(brief!==saved||!checkBrief())return;
+      $('briefNote').textContent=result.message+'.';
+      const instructions=result.instructions||result.fallback_copy;
+      if(instructions){
+        const pointer=button('Copy file instructions',async()=>{
+          if(brief===saved && checkBrief() && $('briefText').value===reviewed){
+            await navigator.clipboard.writeText(instructions);
+            flash('Paste in the assistant with access to this Mac.');
+          }
+        });
+        $('briefNote').append(' ',result.fallback_copy?'Paste the brief or these instructions. ':'If the prompt is missing, paste these instructions. ',pointer);
+      }
+      $('openBrief').hidden=!!result.opened;
+    }catch(e){
+      $('briefNote').textContent=e.message||'Could not transfer. Select the text and copy manually.';
+      $('refreshBrief').hidden=false;
     }finally{
       if(brief===saved){
         saved.launching=false;$('briefText').readOnly=false;
-        $('handoffTarget').disabled=$('handoffScope').disabled=$('copyBrief').disabled=false;
-        checkBrief();
+        for(const id of ['handoffTarget','handoffScope','briefGoal','copyBrief','openBrief','closeBrief','refreshBrief'])$(id).disabled=false;
+        if(saved.deliveryRevision!==state.deliveryRevision||saved.profile!==state.rev)checkBrief();
+        editState();
       }
     }
-  });
+  }
+  $('copyBrief').onclick=()=>transferBrief(true);
+  $('openBrief').onclick=()=>transferBrief(false);
   on('targets',async()=>{
     const list=$('targetList');
     if(!list.hidden){list.hidden=true;return;}
@@ -1726,32 +1798,78 @@
       a.href=file.href;a.target='_blank';a.rel='noopener noreferrer';card.append(a);
     }
     if(turn.suggested_prompt)card.append(button('Use suggested revision',()=>{
-      if(!$('reviewPrompt').value||confirm('Replace the current instruction?')){
+      if(editor && !editor.busy && (!$('reviewPrompt').value||confirm('Replace the current instruction?'))){
+        if(!editor.previewOnly){$('allowEdits').checked=true;reviewAccess();}
         $('reviewPrompt').value=turn.suggested_prompt;$('reviewPrompt').focus();editState();
       }
     }));
+    if(turn.answer_text){
+      card.append(button('Copy answer',async()=>{
+        await navigator.clipboard.writeText(turn.answer_text);flash('Answer copied.');
+      }));
+    }
     $('reviewHistory').append(card);
   }
+  function reviewAccess(){
+    const edit=$('allowEdits').checked;
+    $('reviewHelp').textContent='Claude Code receives the context and conversation. '+(edit?
+      'It can update the board. Review any draft before sending.':'Answers only. Board changes are disabled.');
+    $('submitReview').textContent=edit?'Ask & allow edits':'Ask DANDORI';
+  }
+  $('allowEdits').onchange=reviewAccess;
+  function suggestQuestions(){
+    const session=editor;
+    const choices=session.previewOnly?[]:[
+      ['What changed?', 'Check the latest replies and linked evidence. What changed, who acts next and why? Answer only.'],
+      ['Blockers', 'Which dependencies could block this ticket? Include owners and links. Answer only.'],
+      ['Next step', 'What should I do next? Give me the first concrete step and the source link. Answer only.']
+    ];
+    if(session.number)choices.push(['Shorter wording','Suggest a shorter version that keeps the facts, links and tone.']);
+    if($('reviewKind').value==='script')choices.push(['Speaking notes','Suggest a concise update I can say aloud, without repeating the ticket title. Answer only.']);
+    $('reviewSuggestions').replaceChildren(...choices.map(([label,prompt])=>button(label,()=>{
+      if(session!==editor||session.busy)return;
+      if(!$('reviewPrompt').value.trim()||confirm('Replace your question?')){
+        $('allowEdits').checked=false;reviewAccess();
+        $('reviewPrompt').value=prompt;$('reviewPrompt').focus();editState();
+      }
+    })));
+  }
+  function showModels(models){
+    if(!models?.length)return;
+    const picker=$('reviewTier'),current=picker.value;
+    picker.replaceChildren(...models.map(({key,label})=>{
+      const option=el('option',label);option.value=key;return option;
+    }));
+    picker.value=models.some(m=>m.key===current)?current:'auto';
+  }
+  $('reviewPrompt').onkeydown=e=>{
+    if((e.metaKey||e.ctrlKey)&&e.key==='Enter'&&!e.isComposing&&!e.repeat){
+      e.preventDefault();$('submitReview').click();
+    }
+  };
   async function readTurns(){
     const session=editor;
     const request=session.request=Symbol();
-    $('reviewHistory').replaceChildren();
     $('undoRevision').hidden=true;session.undo=null;
     const data=await revisionRequest(session,{history:true});
     if(editor!==session||request!==session.request)return;
+    $('reviewHistory').replaceChildren();
+    showModels(data.models);
     for(const turn of data.turns)drawTurn(turn);
     const last=data.turns.at(-1);
     if(!session.previewOnly && last?.undo_id&&!last.undone_at){session.undo=last.undo_id;$('undoRevision').hidden=false;}
     $('reviewHistory').scrollTop=$('reviewHistory').scrollHeight;
   }
-  $('reviewKind').onchange=()=>readTurns().catch(e=>flash(e.message));
+  $('reviewKind').onchange=()=>{$('reviewHistory').replaceChildren();suggestQuestions();readTurns().catch(e=>flash(e.message));};
   async function openRevision(slot,draft=null,prompt=''){
     if(!slot.revision||slot.revision!==desk?.revision||revisionBox.open)throw Error('Review the current ticket.');
     const original={ja:draft?.ruby||draft?.ja||'',en:draft?.en||''};
     editor={...slot,original,draft,busy:false,previewOnly:!!prompt};
-    $('reviewHelp').textContent=prompt?'This request can read evidence and suggest a reply. It cannot edit the board or send a message.':
-      'Your delivery assistant can read evidence and edit this board. Review changes before posting.';
+    $('reviewAccess').hidden=!!prompt;
+    $('allowEdits').checked=!!slot.number&&!prompt;
+    reviewAccess();
     $('revisionTitle').textContent=draft?'Edit draft':'Ask DANDORI';
+    $('reviewPrompt').placeholder='Ask a question or enable edits to revise the board…';
     $('revisionSubject').textContent=[slot.ticket,slot.job?'Job #'+slot.job:'',slot.number?'Draft '+slot.number:''].filter(Boolean).join(' · ');
     $('manualEditor').hidden=!draft;$('reviewEditor').hidden=!!draft;
     $('revisionNotice').textContent='';$('undoRevision').hidden=true;
@@ -1764,8 +1882,9 @@
       const option=el('option',title);option.value=key;return option;
     }));
     $('reviewKind').value=choices[0][0];
+    $('reviewTier').value='auto';
     revisionBox.showModal();
-    if(!draft){$('reviewPrompt').value=prompt;editState();$('reviewPrompt').focus();await readTurns();}
+    if(!draft){suggestQuestions();$('reviewPrompt').value=prompt;editState();$('reviewPrompt').focus();await readTurns();}
   }
   on('reviseTicket',()=>openRevision(activeTicket()));
   on('jumpDraft',async()=>{
@@ -1783,13 +1902,18 @@
     const session=editor;
     if(!session||session.busy)return;
     session.busy=true;session.request=null;editState();
-    const controls=['reviewKind','reviewPrompt','reviewTier','reviewImage','enText','jaText','closeRevision','forgetReview','submitReview','saveRevision','undoRevision'];
+    revisionBox.setAttribute('aria-busy','true');
+    $('reviewSuggestions').hidden=true;
+    const controls=['allowEdits','reviewKind','reviewPrompt','reviewTier','reviewImage','enText','jaText','closeRevision','forgetReview','submitReview','saveRevision','undoRevision'];
     for(const name of controls)$(name).disabled=true;
     $('revisionNotice').textContent=input.instruction?'Checking the ticket…':'Saving…';
     try{
       const result=await revisionRequest(session,input);
       if(result.turn)drawTurn(result.turn);
-      if(input.instruction){$('reviewPrompt').value='';$('reviewImage').value='';}
+      if(input.instruction){
+        $('reviewPrompt').value='';$('reviewImage').value='';
+        $('reviewPrompt').placeholder='Ask a follow-up…';
+      }
       if(result.undo_id||input.undo){
         session.undo=result.undo_id;
         $('undoRevision').hidden=!session.undo;
@@ -1809,7 +1933,10 @@
     }catch(e){$('revisionNotice').textContent=e.message;}
     finally{
       session.busy=false;editState();
+      revisionBox.setAttribute('aria-busy','false');
+      $('reviewSuggestions').hidden=false;
       for(const name of controls)$(name).disabled=false;
+      if(input.instruction)$('reviewPrompt').focus();
     }
   }
   on('saveRevision',()=>{
@@ -1825,7 +1952,9 @@
   on('submitReview',async()=>{
     const instruction=$('reviewPrompt').value.trim();
     if(!instruction)throw Error('Enter a question or a revision.');
-    const session=editor, images=[];
+    const session=editor, images=[], kind=$('reviewKind').value, tier=$('reviewTier').value, allow=$('allowEdits').checked;
+    if(!session||session.busy)return;
+    if(session.revision!==state.deliveryRevision)throw Error('The ticket changed. Check the latest version before asking for an edit.');
     const file=$('reviewImage').files?.[0];
     if(file){
       if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>4500000)
@@ -1834,10 +1963,10 @@
         const reader=new FileReader();reader.onload=()=>resolve(reader.result);
         reader.onerror=()=>reject(Error('Could not load the screenshot.'));reader.readAsDataURL(file);
       });
-      if(session!==editor||$('reviewPrompt').value.trim()!==instruction||$('reviewImage').files[0]!==file)return;
+      if(session!==editor||allow!==$('allowEdits').checked||kind!==$('reviewKind').value||tier!==$('reviewTier').value||$('reviewPrompt').value.trim()!==instruction||$('reviewImage').files[0]!==file)return;
       images.push({data});
     }
-    await applyRevision({instruction,images,tier:$('reviewTier').value,previewOnly:session.previewOnly});
+    await applyRevision({instruction,images,tier,answerOnly:!allow,previewOnly:session.previewOnly});
   });
   on('forgetReview',async()=>{
     if(!confirm('Clear this conversation from DANDORI? Saved board changes will remain.'))return;
@@ -1883,7 +2012,7 @@
         const slot=()=>({...activeTicket(),number:d.number});
         if(d.ja||d.ruby||d.en)actions.append(button('Edit draft',()=>openRevision(slot(),d)));
         actions.append(button('Ask DANDORI to revise',()=>openRevision(slot())));
-        actions.append(button('Share draft brief…',()=>prepareBrief(d.number)));
+        actions.append(button('AI brief for draft…',()=>prepareBrief(d.number)));
         const tools=el('details','');
         tools.append(el('summary','Edit or share draft'),actions);
         entry.append(tools);
@@ -2160,7 +2289,7 @@
     if(!response?.ok && version===editRevision)editRetry=setTimeout(()=>sendEdit(version,editing),1500);
   }
   function editState(forceClear=false) {
-    const editing=!forceClear && !!($('title').value.trim() || unsaved() || revisionDirty());
+    const editing=!forceClear && !!($('title').value.trim() || unsaved() || revisionDirty() || briefDirty());
     if(editing===lastEdit)return;
     lastEdit=editing;
     clearTimeout(editRetry);

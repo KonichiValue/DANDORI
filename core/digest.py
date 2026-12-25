@@ -783,7 +783,7 @@ def main() -> int:
     b = B.load(track_base=False)
     if args.item or args.ticket:
         code = _whole(b, args.item or [], args.ticket or [])
-        print("\n".join(_lines))
+        print(settings.worker_prompt("\n".join(_lines)))
         return code
     delta_data: dict | None = None
     delta_arg = args.scouted or args.delta
@@ -804,7 +804,7 @@ def main() -> int:
         code = _board(b, args, full, delta_data, expand_all=bool(args.scouted), pre=pre)
         if sum(len(x.encode("utf-8")) + 1 for x in _lines) <= BUDGET:
             break
-    print("\n".join(_lines))
+    print(settings.worker_prompt("\n".join(_lines)))
     return code
 
 

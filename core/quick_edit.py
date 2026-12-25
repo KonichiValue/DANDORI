@@ -8,9 +8,8 @@ Supports four scopes (`kind`):
             thumbnails), or rewrite `prep.explainer` in place (+ Undo)
 - `job`: walk through a job's steps concretely, or tighten `where_it_stands` / `steps` (+ Undo)
 
-Defaults to Opus 5.5 with full ticket + prepared findings + evidence screenshots in context
-so subtle domain questions ("is mentioning 値引きの金額 right here?", "what do I actually click
-for PROD and 稼働確認?") get accurate, visual, plain-English answers in seconds.
+The model picker reads Claude Code settings for each conversation. Auto delegates
+selection to the installed client, including when repairing a structured answer.
 """
 
 from __future__ import annotations
@@ -404,7 +403,7 @@ def _apply_tick(tick_spec: object, default_item_id: str | None = None) -> bool:
         if note:
             args += ["-n", note]
     proc = subprocess.run(
-        args, cwd=str(settings.REPO), capture_output=True, text=True, check=False,
+        args, cwd=str(settings.agent_directory()), capture_output=True, text=True, check=False,
     )
     return proc.returncode == 0
 
@@ -457,7 +456,7 @@ def _call_llm(
         try:
             proc = subprocess.run(
                 cmd, input=stdin, text=True, capture_output=True,
-                cwd=str(settings.REPO), env=kind.env(), timeout=tool_timeout, check=False,
+                cwd=str(settings.agent_directory()), env=kind.env(), timeout=tool_timeout, check=False,
             )
         except subprocess.TimeoutExpired:
             return "", f"The model timed out after {tool_timeout}s."
@@ -484,7 +483,7 @@ def _call_llm(
     # HTTPS call out and fell back to a CLI run that never saw the image.
     timeout = 150 if img_blocks else 90
 
-    if base_url:
+    if base_url and model_id != "auto":
         content: list[dict] = [*img_blocks, {"type": "text", "text": user_prompt}]
         payload = json.dumps({
             "model": model_id,
@@ -526,7 +525,7 @@ def _call_llm(
                 break
 
     cmd = [
-        kind.binary, "--print", "--model", model_id,
+        kind.binary, "--print", *([] if model_id == "auto" else ["--model", model_id]),
         "--tools", "",
         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
         "--setting-sources", "user",
@@ -1013,6 +1012,46 @@ def _manual_draft(body):
     return 200, {"action": "edit", "summary": "Draft saved locally.", "undo_id": token}
 
 
+def review_models() -> dict[str, str]:
+    """Use local policy and rolling aliases. Never take a CLI argument from the web view."""
+    config = settings._claude_settings()
+    env = config.get("env")
+    env = env if isinstance(env, dict) else {}
+    models = {"auto": "auto"}
+    valid = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,149}(?:\[1m\])?")
+
+    def add(key, value):
+        if isinstance(value, str) and valid.fullmatch(value) and value not in models.values():
+            models[key] = value
+
+    for family in ("sonnet", "opus", "haiku"):
+        key = f"ANTHROPIC_DEFAULT_{family.upper()}_MODEL"
+        add(family, os.environ.get(key) or env.get(key) or settings.model_id(family))
+    add("workspace", settings.env("ASK_MODEL") or settings.env("MODEL") or settings.section("ask").get("model"))
+    allowed = config.get("availableModels")
+    if isinstance(allowed, list):
+        for name in allowed[:64]:
+            if isinstance(name, str) and name not in models:
+                add("model:" + name, name)
+    return models
+
+
+def model_choices() -> list[dict]:
+    choices = []
+    for key, name in review_models().items():
+        label = "Auto · Claude Code default"
+        if key.startswith("model:"):
+            label = name
+        elif key != "auto":
+            label = f"{key.title()} · {name}"
+        choices.append({"key": key, "label": label})
+    return choices
+
+
+def _tier(body):
+    return str(body.get("tier") or ("auto" if body.get("workspace") else "opus"))
+
+
 def run(body: dict) -> tuple[int, dict]:
     """Answer or edit, then keep the exchange so the tray can show it again.
 
@@ -1027,7 +1066,8 @@ def run(body: dict) -> tuple[int, dict]:
         except ValueError as exc:
             return 409, {"error": str(exc)[:250]}
     if body.get("history"):
-        return 200, {"turns": history(body.get("kind"), body.get("ref"), body.get("draft"))}
+        return 200, {"turns": history(body.get("kind"), body.get("ref"), body.get("draft")),
+                     "models": model_choices() if body.get("workspace") else []}
     if body.get("clear_history"):
         return 200, {"cleared": clear_history(body.get("kind"), body.get("ref"), body.get("draft"))}
     if body.get("undo"):
@@ -1044,7 +1084,7 @@ def run(body: dict) -> tuple[int, dict]:
         past = history(body.get("kind"), body.get("ref"), body.get("draft"))
         if past:
             body = {**body, "prior": _prior_text(past)}
-    tier = "sonnet" if str(body.get("tier") or "").strip().lower() == "sonnet" else "opus"
+    tier = _tier(body)
     try:
         code, reply = _run(body)
     except Exception as exc:  # noqa: BLE001 - the tray must still show what happened
@@ -1071,6 +1111,9 @@ def _ask_or_answer(
 ) -> tuple[dict | None, tuple[int, dict] | None]:
     """Run `_ask_json`, apply any `tick`, and return either `(parsed, None)` for an edit
     or `(None, (status, response))` for an error or answer."""
+    if preview_only:
+        u_prompt += ('\nAnswer only. Return "action":"answer" with no tick or edit fields, '
+                     'even if the request discusses a change. Describe proposed edits in your answer.')
     ev_imgs = _auto_evidence_blocks(ticket, max_imgs=2) if not images else []
     board_before = _board_mtime()
     parsed, err = _ask_json(sys_prompt, u_prompt, model_id, images=images, extra_blocks=ev_imgs,
@@ -1078,13 +1121,13 @@ def _ask_or_answer(
     if err:
         return None, (502, {"error": err})
     if preview_only and (parsed.get("action") != "answer" or parsed.get("tick")):
-        return None, (409, {"error": "The assistant proposed an edit. No changes were made. Request a new draft."})
+        return None, (409, {"error": "The assistant proposed an edit. No changes were made. Ask again or enable board edits."})
     if parsed.get("tick") and _board_mtime() == board_before:
         _apply_tick(parsed.get("tick"), default_item_id=default_item_id)
     board_changed = _board_mtime() != board_before
     is_edit = edit_predicate(parsed) if edit_predicate else (parsed.get("action") != "answer")
     if preview_only and board_changed:
-        return None, (409, {"error": "This job changed. Reopen it before requesting a new draft."})
+        return None, (409, {"error": "The board changed. Check the latest context and ask again."})
     if not is_edit:
         resp = _format_answer_response(parsed, ticket)
         # A preview belongs to this answer, never to the posted-message workflow.
@@ -1170,7 +1213,7 @@ def _edit_draft(b: dict, req: dict) -> tuple[int, dict]:
         + ANSWER_SCHEMA_FIELDS + "\n}"
     )
     u_prompt = (
-        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False)}\n```\n\n"
         + (f"Earlier exchange in this box:\n{req['prior']}\n\n" if req["prior"] else "")
         + req["quote_block"]
         + _form_rule(_form_for(d))
@@ -1181,6 +1224,7 @@ def _edit_draft(b: dict, req: dict) -> tuple[int, dict]:
     )
     parsed, early = _ask_or_answer(
         req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
+        preview_only=req["read_only"],
         default_item_id=str(item_id),
     )
     if early is not None:
@@ -1264,7 +1308,7 @@ def _edit_script(b: dict, req: dict) -> tuple[int, dict]:
         return 404, {"error": f"no speaking prep on {t_ref}"}
     ctx = _ticket_context(ticket, b)
     u_prompt = (
-        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False)}\n```\n\n"
         + (f"Earlier exchange:\n{req['prior']}\n\n" if req["prior"] else "")
         + req["quote_block"]
         + f"Owner's request on speaking script for {t_ref}:\n{req['instruction']}\n\n"
@@ -1278,6 +1322,7 @@ def _edit_script(b: dict, req: dict) -> tuple[int, dict]:
     )
     parsed, early = _ask_or_answer(
         req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
+        preview_only=req["read_only"],
     )
     if early is not None:
         return early
@@ -1331,7 +1376,7 @@ def _edit_ticket(b: dict, req: dict) -> tuple[int, dict]:
         return 404, {"error": f"no ticket matching {t_ref}"}
     ctx = _ticket_context(ticket, b)
     u_prompt = (
-        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False)}\n```\n\n"
         + (f"Earlier exchange:\n{req['prior']}\n\n" if req["prior"] else "")
         + req["quote_block"]
         + f"Owner's question or request on ticket {t_ref}:\n{req['instruction']}\n\n"
@@ -1345,6 +1390,7 @@ def _edit_ticket(b: dict, req: dict) -> tuple[int, dict]:
     )
     parsed, early = _ask_or_answer(
         req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
+        preview_only=req["read_only"],
         edit_predicate=lambda p: p.get("action") == "edit" and isinstance(p.get("explainer"), dict),
     )
     if early is not None:
@@ -1404,7 +1450,7 @@ def _edit_job(b: dict, req: dict) -> tuple[int, dict]:
         "hold": item.get("hold"),
     }
     u_prompt = (
-        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+        f"Context JSON:\n```json\n{json.dumps(ctx, ensure_ascii=False)}\n```\n\n"
         + (f"Earlier exchange:\n{req['prior']}\n\n" if req["prior"] else "")
         + req["quote_block"]
         + f"Owner's request on Job {item_id}:\n{req['instruction']}\n\n"
@@ -1431,8 +1477,8 @@ def _edit_job(b: dict, req: dict) -> tuple[int, dict]:
         )
     parsed, early = _ask_or_answer(
         req["sys_prompt"], u_prompt, req["model_id"], req["images"], ticket,
+        preview_only=req["read_only"],
         default_item_id=str(item_id),
-        preview_only=preview_only,
         edit_predicate=lambda p: p.get("action") == "edit",
         reply_job=item,
     )
@@ -1513,20 +1559,18 @@ def _run(body: dict) -> tuple[int, dict]:
     if not instruction and images:
         instruction = "Inspect the attached screenshot(s) against this item and tell me plainly what it shows and whether anything needs changing."
 
-    # Default to Opus 5.5 so domain reasoning and subtle checks are rock-solid.
-    chosen_tier = str(body.get("tier") or "opus").strip().lower()
-    model_id = (
-        settings.model_id("sonnet", "5-5")
-        if chosen_tier == "sonnet"
-        else settings.model_id("opus", "5-5")
-    )
+    model_id = review_models().get(_tier(body))
+    if not model_id:
+        return 400, {"error": "That model is no longer configured. Reopen Ask DANDORI to refresh the list."}
 
     b = B.load(track_base=False)
     if body.get("workspace"):
         import workspace_app
         if not body.get("deliveryRevision") or body["deliveryRevision"] != workspace_app.delivery_revision():
             return 409, {"error": "Reopen this ticket to review newer work."}
-    baseline_problems = set(_validate_candidate(b))
+    # Answers never enter the save path. Avoid validating unrelated jobs.
+    read_only = body.get("previewOnly") is True or body.get("answerOnly", bool(body.get("workspace"))) is not False
+    baseline_problems = set() if read_only else set(_validate_candidate(b))
 
     try:
         profile_txt = settings.PROFILE.read_text(encoding="utf-8").strip()
@@ -1536,8 +1580,9 @@ def _run(body: dict) -> tuple[int, dict]:
     preview_only = body.get("previewOnly") is True
     if preview_only and kind != "job":
         return 400, {"error": "Choose a job for a reply preview."}
-    sys_prompt = ("Read evidence only. Never send or edit anything. Prepare a reply for review.\n"
-                  if preview_only else (
+    sys_prompt = ("Read evidence only. Never send or edit anything. "
+                  + ("Prepare a reply for review." if preview_only else "Answer the question and cite evidence.")
+                  + "\n" if read_only else (
             "You are DANDORI's senior inline assistant and surgical editor.\n"
             "You have live read-only access to ALL the same tools as DANDORI's refresher: Asana (`mcp__asana__*`), Slack (`mcp__slack__*`), Google Drive/Gmail/Calendar/Sheets (`mcp__google__*`), Notion (`mcp__notion__*`), Miro (when configured), the read-only replica DB (when configured), and local repo/codebase files (`Read`, `Grep`, `Glob`, `Bash`).\n"
             "- NEVER say you cannot see Asana, Slack, Drive, Notion, or the database after the last sweep: when the owner asks whether a comment was already posted, whether someone replied, or what the latest status is, CHECK THE LIVE SOURCE WITH YOUR TOOLS before answering.\n"
@@ -1570,9 +1615,10 @@ def _run(body: dict) -> tuple[int, dict]:
         "prior": prior,
         "images": images,
         "model_id": model_id,
-        "sys_prompt": sys_prompt,
+        "sys_prompt": settings.worker_prompt(sys_prompt),
         "quote_block": quote_block,
         "baseline_problems": baseline_problems,
         "preview_only": preview_only,
+        "read_only": read_only,
     }
     return handler(b, req)

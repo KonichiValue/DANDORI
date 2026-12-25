@@ -66,6 +66,47 @@ class Workspace(unittest.TestCase):
         self.s.configure(dict(DEFAULTS, interval=0), 1, 330)
         self.assertEqual(self.s.schedule(999, 3), ([], None))
 
+    def test_live_review_models_and_read_only_ask(self):
+        import quick_edit as edit
+        config = self.home/".claude"/"settings.json"
+        config.parent.mkdir(exist_ok=True)
+        def write(alias):
+            config.write_text(json.dumps({"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":alias,
+                "SOME_KEY":"hidden"}, "availableModels":["future-1","--tools",None]}))
+        write("managed-a")
+        self.assertEqual(edit.review_models()["sonnet"],"managed-a")
+        write("managed-next")
+        choices = edit.model_choices()
+        self.assertEqual(choices[0]["key"],"auto")
+        self.assertIn("managed-next",str(choices))
+        self.assertIn("future-1",str(choices))
+        self.assertNotIn("hidden",str(choices))
+        self.assertNotIn("--tools",str(choices))
+        request = dict(workspace=True,kind="job",ref="item:7",instruction="Check status",deliveryRevision="guard")
+        self.assertEqual(edit._run(dict(request,tier="--tools"))[0],400)
+        data = json.loads((ROOT/"core/setup/sample-board.json").read_bytes())
+        with patch.object(app,"delivery_revision",return_value="guard"), patch.object(edit.B,"load",return_value=data), \
+                patch.object(edit,"_validate_candidate",side_effect=AssertionError), \
+                patch.object(edit,"_auto_evidence_blocks",return_value=[]), patch.object(edit,"_apply_tick") as tick, \
+                patch.object(edit,"_ask_json",return_value=({"action":"answer","tick":{"done":True}},None)) as model:
+            self.assertEqual(edit._run(request)[0],409)
+            self.assertEqual(model.call_args.args[2],"auto")
+            self.assertTrue(model.call_args.kwargs["preview_only"])
+            self.assertEqual(edit._run(dict(request,tier="sonnet"))[0],409)
+            self.assertEqual(model.call_args.args[2],"managed-next")
+            tick.assert_not_called()
+
+    def test_copy_checks_revision_without_export(self):
+        import serve_ai
+        request = dict(action="check-brief",ref="ticket:Books",deliveryRevision="one",target="copy-brief")
+        with patch.object(app,"delivery_revision",return_value="one"), \
+             patch.object(serve_ai.mcp_server.B,"load",side_effect=AssertionError), \
+             patch.object(serve_ai,"_launch",side_effect=AssertionError):
+            self.assertEqual(serve_ai.open_in_ai(request),(200,{"current":True}))
+            self.assertEqual(serve_ai.open_in_ai(dict(request,deliveryRevision="other"))[0],409)
+            self.assertEqual(serve_ai.open_in_ai(dict(request,target="codex"))[0],400)
+            self.assertEqual(serve_ai.open_in_ai(dict(request,target="cursor",action="handoff"))[0],400)
+
     def test_local_draft_guards_and_undo(self):
         import quick_edit as edit
         import board
@@ -234,7 +275,7 @@ class Workspace(unittest.TestCase):
             self.assertEqual(serve_ai.open_in_ai(dict(request, ref="board"))[0], 400)
             self.assertEqual(serve_ai.open_in_ai(dict(request, deliveryRevision="old"))[0], 409)
             with patch.object(app, "delivery_revision", side_effect=[request["deliveryRevision"],"changed"]):
-                self.assertEqual(serve_ai.open_in_ai(dict(request, target="cursor"))[0], 409)
+                self.assertEqual(serve_ai.open_in_ai(dict(request, target="cursor", reviewed="approved"))[0], 409)
             launch.assert_not_called()
 
     def test_meeting_history_follows_verified_script_only(self):
@@ -320,12 +361,13 @@ class Workspace(unittest.TestCase):
                 self.assertNotIn(other, result["brief"])
             launch.assert_not_called()
             approved = "私のメモ · approved only"
-            for target in ("codex", "claude-code", "claude-desktop", "cursor"):
+            for target in ("codex", "claude-code", "claude-desktop", "cursor", "grok-build"):
                 req = dict(request, target=target, reviewed=approved)
                 code, result = serve_ai.open_in_ai(req)
                 self.assertEqual(code, 200)
                 dest, pointer, session = launch.call_args.args
-                self.assertEqual((dest, session), (target, ""))
+                self.assertEqual((dest, session), ("cursor" if target=="grok-build" else target, ""))
+                self.assertEqual(result["instructions"],pointer)
                 self.assertNotIn(approved, pointer)
                 self.assertEqual(Path(result["context_file"]).read_text(), approved)
             launch.reset_mock()

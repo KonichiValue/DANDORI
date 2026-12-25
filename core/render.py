@@ -934,7 +934,7 @@ def item_state(item: dict) -> dict:
     The item carries its own state, because the board outlives the day it was
     written on. A hold is inferred when nothing has been recorded yet.
     """
-    state = item.get("state") or ("hold" if item.get("hold") else "todo")
+    state = B.job_state(item)
     waits = item.get("waits_on") or {}
     who = waits.get("who", "")
     at = item.get("state_at") or waits.get("since", "")

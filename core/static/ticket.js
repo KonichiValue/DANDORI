@@ -737,7 +737,7 @@
         }
         const actions=el('div','run-actions');
         if(!locked&&entry.ref&&ticketsByRef.has(entry.ref)&&onHandoff)
-          actions.append(button('Share ticket brief…',()=>onHandoff(entry.ref,revision,meeting.kind),'tk-go'));
+          actions.append(button('AI brief for ticket…',()=>onHandoff(entry.ref,revision,meeting.kind),'tk-go'));
         if(!locked&&!entry.stale&&window.navigator?.clipboard?.writeText)
           actions.append(button('Copy script',async()=>{
             const words=rows(entry.blocks).flatMap(block=>rows(block.lines))
