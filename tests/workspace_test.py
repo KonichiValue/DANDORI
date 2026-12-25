@@ -1,5 +1,6 @@
 """Offline workspace invariants. All records and grants are synthetic."""
 import concurrent.futures
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -34,8 +35,12 @@ class Workspace(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
+        # Path.home reads USERPROFILE on Windows. Keep both platforms inside
+        # the disposable profile even when a test imports an adapter lazily.
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        env.update(HOME=str(self.home), USERPROFILE=str(self.home))
         for obj in [patch.multiple(settings, STATE_DIR=self.home/"state", CLIENT_DIR=self.home,
-                                   CONFIG=self.home/"config.json"), patch.dict(os.environ, {}, clear=True)]:
+                                   CONFIG=self.home/"config.json"), patch.dict(os.environ, env, clear=True)]:
             obj.start()
             self.addCleanup(obj.stop)
         self.s = app.store()
@@ -226,7 +231,9 @@ class Workspace(unittest.TestCase):
             self.assertNotIn("Private", str(card))
             self.assertNotIn("Later", str(card))
             path = settings.STATE_DIR / "meeting-scripts.json"
-            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            self.assertTrue(path.is_file() and not path.is_symlink())
+            if os.name == "posix":
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
             self.assertNotIn(self.s.identity, path.read_text())
             with self.assertRaises(Conflict):
                 meeting_book.read(self.s, {"revision":"old"}, index["revision"])
@@ -533,10 +540,11 @@ class Workspace(unittest.TestCase):
         self.assertTrue(self.s.snapshot(seq)["same"])
         target = self.home/"snapshot.db"
         self.s.backup(target)
-        with sqlite3.connect(target) as copy:
+        with closing(sqlite3.connect(target)) as copy:
             self.assertEqual(raw,zlib.decompress(copy.execute("SELECT data FROM shadow").fetchone()[0]))
         with self.assertRaises(FileExistsError):
             self.s.backup(target)
+        target.unlink()
 
     def test_pause_for_different_account_invalidates_inflight_results(self):
         self.source()
