@@ -86,13 +86,38 @@ def export(work, team):
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             export_dir = Path(tmp) / "notarized"
             subprocess.run([XCODE, "-exportNotarizedApp", "-archivePath", work / ARCHIVE,
-                            "-exportPath", export_dir], check=True)
+                            "-exportPath", export_dir], check=True, stderr=subprocess.PIPE, text=True)
             export_dir.rename(dest)
     app = dest / APP
     require(not dest.is_symlink() and not app.is_symlink(), "Indirect Xcode export path.")
     final = release.metadata(app)
     require(final["SUPublicEDKey"] == info["key"], "Update key changed during export.")
     return app
+
+
+def resume(work, team, sdk):
+    """Build once. A reserved submission can only be exported, never submitted again."""
+    if not work.exists():
+        prepare(work, team, sdk)
+    if not (work / "submission-started").exists() and not (work / "notarized").exists():
+        upload(work, team)
+    deadline = time.monotonic() + 1800
+    delay = 15
+    while True:
+        try:
+            app = export(work, team)
+            break
+        except subprocess.CalledProcessError as exc:
+            if not (isinstance(exc.cmd, (tuple, list)) and "-exportNotarizedApp" in exc.cmd
+                    and "is processing and not ready for distribution" in (exc.stderr or "")):
+                raise
+            if time.monotonic() + delay > deadline:
+                raise TimeoutError("Still processing. Run resume with this same staging folder.") from exc
+            print(f"Waiting for Apple. Checking the existing submission in {delay}s.", flush=True)
+            time.sleep(delay)
+            delay = min(120, delay * 2)
+    release.verify_signed.verify(app, team)
+    print(f"Verified {app}", flush=True)
 
 
 def gh(*args):
@@ -141,7 +166,8 @@ def inputs():
                 == package.ROOT / n for n in names), "Indirect build input.")
     blobs = subprocess.check_output(["git", "hash-object", "--no-filters", "--", *names], cwd=package.ROOT,
                                     text=True).splitlines()
-    return dict(zip(names, blobs, strict=True))
+    require(len(names) == len(blobs), "Missing build input hashes.")
+    return dict(zip(names, blobs))
 
 
 def check_downloads(version, expected):
@@ -207,7 +233,8 @@ def publish(repo, commit, assets, expected, version):
 
 def ship(work, team, signer, refs):
     app = export(work, team)
-    targets = [(repository(channel), ref) for channel, ref in zip(CHANNELS, refs, strict=True)]
+    require(len(CHANNELS) == len(refs), "A verified commit is required for each repository.")
+    targets = [(repository(channel), ref) for channel, ref in zip(CHANNELS, refs)]
     for repo, ref in targets:
         source_commit(repo, ref)
     with tempfile.TemporaryDirectory(dir=work) as tmp:
@@ -227,7 +254,7 @@ def main():
     parser.add_argument("work", type=Path, help="Private staging folder outside the checkout")
     parser.add_argument("--team", required=True)
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("prepare", "submit"):
+    for action in ("prepare", "submit", "resume"):
         actions.add_parser(action).add_argument("--sparkle-archive", type=Path, required=True)
     actions.add_parser("upload")
     actions.add_parser("verify")
@@ -242,6 +269,8 @@ def main():
     require(sys.platform == "darwin" and os.uname().machine == "arm64", "Release on an Apple silicon Mac.")
     require(not args.work.is_symlink() and not work.is_relative_to(package.ROOT),
             "Choose a private staging folder outside the source tree.")
+    if args.action == "resume":
+        return resume(work, args.team, args.sparkle_archive)
     if args.action in ("prepare", "submit"):
         prepare(work, args.team, args.sparkle_archive)
     if args.action in ("submit", "upload"):
@@ -253,4 +282,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as exc:
+        if exc.stderr:
+            print(exc.stderr, file=sys.stderr)
+        raise

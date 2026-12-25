@@ -47,7 +47,10 @@ def project(data, today):
                           warning=warning, lines=lines, detail=detail, **meta)
 
     lines = []
-    for ticket, idx in zip(view._rows(data.get("tickets")), index["tickets"], strict=True):
+    tickets = view._rows(data.get("tickets"))
+    if len(tickets) != len(index["tickets"]):
+        raise ValueError("Incomplete ticket index")
+    for ticket, idx in zip(tickets, index["tickets"]):
         if not idx["has_script"]:
             continue
         prep = view._prep(ticket["prep"])

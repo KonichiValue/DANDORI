@@ -15,6 +15,23 @@ the mechanics below do not change. Below, "the owner" is the person in
 Tool names below are indicative. Use whatever equivalents you have for Asana,
 Slack and Notion.
 
+## Linked work and follow-ups
+
+For assigned work, follow Asana dependencies upstream and dependents downstream
+across project and owner boundaries, respecting excluded projects. Use the scout
+results where available. Otherwise request dependencies.gid and dependents.gid
+and follow each direction separately until completion, deduplicating task IDs.
+Check the linked engineering work and explicit blockers in descriptions or comments
+even when the parent timestamp is unchanged. Flag inaccessible branches as gaps.
+Explain the impact on the owner's next action. Never infer a deployment from a
+merge offer, agreement, disappearing link or closed engineering task.
+
+For a reference like “the ticket above”, read the earlier linked message and
+nearby top-level conversation as well as replies. Match the actual task link or
+identifier. A shared DM alone is insufficient. Keep ambiguous updates for review.
+Record each material decision with its exact permalink, speaker and time in
+events. Keep private context out of customer-facing drafts.
+
 ## Stop rather than improvise
 
 You need the Asana and Slack tools to do this at all. If they are missing, or

@@ -48,7 +48,7 @@ fn endpoint(line: &str, fixture: bool) -> Option<(u16, String)> {
     }
     Some((port, mode.into()))
 }
-fn start(path: &Path, fixture: bool) -> Option<(u16, Child, bool)> {
+fn start(path: &Path, fixture: bool) -> Option<(u16, Child, String)> {
     if !path.is_file() || path.is_symlink() {
         return None;
     }
@@ -84,7 +84,7 @@ fn start(path: &Path, fixture: bool) -> Option<(u16, Child, bool)> {
     });
     let ready = rx.recv_timeout(Duration::from_secs(20)).ok().flatten();
     if let Some((port, mode)) = ready {
-        return Some((port, child, matches!(mode.as_str(), "owner" | "fixture")));
+        return Some((port, child, mode));
     }
     // Never kill a worker that might be committing a sync.
     drop(child.stdin.take());
@@ -129,7 +129,7 @@ fn external(url: &Url, port: u16) {
 pub fn run(path: &Path, fixture: bool) -> Result<(), &'static str> {
     let ready = start(path, fixture);
     #[cfg(target_os = "macos")]
-    let attached = ready.as_ref().is_some_and(|r| !r.2);
+    let attached = ready.as_ref().is_some_and(|r| r.2 == "managed");
     let port = ready.as_ref().map(|r| r.0);
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
@@ -212,7 +212,8 @@ pub fn run(path: &Path, fixture: bool) -> Result<(), &'static str> {
         })
         .build(context)
         .map_err(|_| "Cannot create the DANDORI window")?;
-    if let Some((_, mut child, owns_service)) = ready {
+    if let Some((_, mut child, mode)) = ready {
+        let owns_service = matches!(mode.as_str(), "owner" | "fixture");
         let handle = app.handle().clone();
         // An attached helper exits after discovery. A standalone worker keeps
         // syncing when the view closes. A fixture exits when its stdin closes.

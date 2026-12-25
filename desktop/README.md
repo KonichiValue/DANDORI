@@ -79,6 +79,16 @@ TypeScript reader is a separate comparison tool.
 - The schema stays compatible with the previous store. Run comparisons
   against disposable profiles. Keep live delivery data out of build inputs.
 
+## Resume a Mac release
+
+Ticket edits, new comments and sync results use the running service. Batch application code changes into a tested release. From a clean checkout, use a fresh private staging path outside the checkout for each new build.
+
+```sh
+python3 -B desktop/release_mac.py "$STAGING" --team "$TEAM" resume --sparkle-archive "$SPARKLE_ARCHIVE"
+```
+
+The command prepares the archive, reserves a single upload, waits up to 30 minutes for the Apple processing response and runs signed verification. Repeat it with the same folder to continue an interrupted export. An uncertain upload keeps its reservation. Check Xcode Organizer before starting another submission. Signing, Keychain approval, managed installation and publishing retain their existing checks.
+
 ## Build and verify
 
 On the target OS use Rust, Tauri 2 prerequisites, Node and Python 3.12 or 3.13.

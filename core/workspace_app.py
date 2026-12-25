@@ -448,6 +448,12 @@ def command(body, desktop=False):
     s = store()
     now = int(time.time())
     action = body.get("action")
+    if action == "activity" and legacy():
+        import notify
+        import scout
+        seen = scout.load_seen()
+        return dict(recent=notify.last_change().get("recent", []),
+                    review=list((seen.get("unlinked_dm") or {}).values()))
     if action == "tabOrder":
         return {"order": _tab_order(s, body)}
     if action == "meetings":
@@ -487,7 +493,16 @@ def command(body, desktop=False):
             import calendar_sync
             import serve_agent
             import notify
-            label, tone = serve_agent.sync_status_info()
+            import scout
+            seen = scout.load_seen()
+            label, tone = serve_agent.sync_status_info(seen)
+            receipt = notify.last_change()
+            state["syncHistory"] = dict(scan=seen.get("checked_at"), board=serve_agent.board_checked_at(),
+                full=seen.get("last_full_refresh_at"), attempt=seen.get("last_full_attempt_at"),
+                linked=seen.get("linked_tasks"), gaps=seen.get("link_gaps", 0),
+                unmatched=len(seen.get("unlinked_dm") or {}))
+            state["changeLabels"] = {r["ref"]: r["lines"][0] for r in receipt.get("recent", [])
+                                     if r["ref"] and not r["removed"] and r["at"][:10] == day}
             with serve_agent.job_lock:
                 job_state = dict(serve_agent.job)
             with serve_agent.scout_lock:
@@ -501,7 +516,7 @@ def command(body, desktop=False):
             if message := serve_agent.note_status(plan["pending"]):
                 label, tone = message, "warn"
             state.update(legacyCheck=interruption or label, legacyWarning=bool(interruption) or tone == "warn",
-                         lastChange=notify.last_change(), scouting=scouting,
+                         lastChange={k: receipt.get(k) for k in ("text", "at")}, scouting=scouting,
                          deliveryBusy=job_state.get("state") in ("running", "signing_in"),
                          calendarBehind=plan["behind"],
                          waitingNotes=bool(plan["waiting"]), calendarPlan=plan)

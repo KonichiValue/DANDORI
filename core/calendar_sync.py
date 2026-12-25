@@ -1064,7 +1064,9 @@ def _native_minutes(events, join):
     candidates, standup = _note_inputs(rooms, requested) if requested else ([], None)
     result = join(calls=calls, candidates=candidates, standup=standup)
     out = {}
-    for (slots, docs), info in zip(originals, result, strict=True):
+    if len(originals) != len(result):
+        raise ValueError("Incomplete calendar join")
+    for (slots, docs), info in zip(originals, result):
         for event_id, slot in slots.items():
             refs = info["refs"][slot]
             if docs or refs:

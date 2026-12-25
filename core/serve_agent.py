@@ -289,6 +289,10 @@ def sync_status_info(seen: dict | None = None) -> tuple[str, str]:
 
     if scout.pending_sync(b_raw, seen_data):
         return "Changes pending", "warn"
+    if seen_data.get("link_gaps"):
+        return "Incomplete dependency checks", "warn"
+    if seen_data.get("unlinked_dm"):
+        return "Review unlinked Slack messages", "warn"
     candidates = [dt for dt in (b_at, s_at) if dt is not None]
     if not candidates:
         return "Never checked", "warn"
@@ -1695,6 +1699,8 @@ def run_agent(kind: str, background: bool = False, handoff: tuple | None = None)
     nxt = ""
     try:
         with acquire_sweep_lock(kind):
+            if kind == "refresh" and not background:
+                scout.record_full_attempt()
             checked_before = board_checked_at()
             before = notify.change_snapshot(board.load(_board_path(), track_base=False)) if _board_path().exists() else None
             # Clean unapplied patch files from any dead run only after acquiring the lock.
@@ -1880,7 +1886,7 @@ def run_agent(kind: str, background: bool = False, handoff: tuple | None = None)
                         set_job("failed", "Incomplete source checks. The next check will retry them.")
                         return
                     blocked_delta = ""
-                    if kind == "refresh":
+                    if kind == "refresh" and not scout.load_seen().get("link_gaps"):
                         scout.record_full_refresh()
                     if settings.auto_asana_status():
                         try:

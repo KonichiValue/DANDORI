@@ -48,7 +48,7 @@ const context={
 const source={id:'demo.chat',label:'Chat',account:'demo',feature:'chat',generation:'1',due:200,checked:98};
 const item={id:1,seq:1,edit:0,revision:'v1',seen:1,source:source.id,title:'First',summary:''};
 response={seq:1,now:100,rev:1,prefs:{theme:'desk',interval:5},deskTheme:'christmas',reset:true,sources:[source],
-  items:[item],seen:[],removed:[],legacy:true,legacyCheck:'Changes pending',legacyWarning:true};
+  items:[item],seen:[],removed:[],legacy:true,syncHistory:{linked:4,gaps:1,attempt:'2026-01-01'},legacyCheck:'Changes pending',legacyWarning:true};
 async function run(){
   vm.runInNewContext(script,context);
   await new Promise(resolve=>setImmediate(resolve));
@@ -56,6 +56,17 @@ async function run(){
   assert.equal(get('themeArt').href,'/workspace-art/christmas.css');
   assert.equal(get('problem').hidden,true);
   assert.equal(get('health').className,'warn');
+  assert.match(get('syncHistory').textContent,/4 linked tasks · 1 gap/);
+  assert.match(get('syncHistory').textContent,/completion unconfirmed/);
+  const firstResponse=response;
+  response={review:[{url:'javascript:bad',refs:[]}],recent:[{ref:'Sample',at:'2026-01-01',lines:['Status A → B']}]};
+  get('recentWork').hidden=true;
+  get('syncStatus').hidden=false;
+  get('activity').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get('recentWork').children.length,1);
+  assert.equal(get('recentWork').children[0].children[1].textContent,'Status A → B');
+  response=firstResponse;
   const card=get('items').children[0], before=get('coverage').children[0];
   assert.match(before.textContent,/Checked/);
   assert.equal(get('coverage').children[1].className,'warn');
@@ -118,7 +129,7 @@ async function run(){
   assert.match(get('problem').textContent,/different workspace/);
   assert.equal(get('title').value,'日本語の入力中');
   assert.ok(!calls.some(([,body,key])=>key==='third'||JSON.stringify(body||{}).includes('日本語')));
-  assert.ok(calls.every(([,body])=>!body||['state','editor','review'].includes(body.action)));
+  assert.ok(calls.every(([,body])=>!body||['state','editor','review','activity'].includes(body.action)));
   console.log('Today passed · quiet sync, restart, offline recovery, workspace isolation, draft continuity');
 }
 async function nativeWake(legacy=false){

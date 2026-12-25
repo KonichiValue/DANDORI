@@ -1922,7 +1922,7 @@ def main(*, desktop_ready=None) -> int:
         print(f"http://127.0.0.1:{server.server_port}/", flush=True)
 
     try:
-        with DeskWatch(settings.STATE_DIR, workspace_app.delivery_changed) as observer:
+        with DeskWatch(lambda: settings.STATE_DIR, workspace_app.delivery_changed) as observer:
             server.desk_watch = observer
             if desktop_ready:
                 desktop_ready(server.server_port)

@@ -16,6 +16,7 @@ STANDALONE_ID = "app.dandori.desktop.preview"
 
 _guard = threading.RLock()
 _editors = set()
+_editor_versions = {}
 _bridge = None
 _entered = 0
 _draining = False
@@ -38,16 +39,22 @@ def operation():
                 _entered -= 1
 
 
-def editor(tab, dirty):
+def editor(tab, dirty, version=None):
     if not isinstance(tab, str) or not re.fullmatch(r"[a-zA-Z0-9-]{12,64}", tab) or type(dirty) is not bool:
         raise ValueError("Invalid editor state")
+    if version is not None and (type(version) is not int or version < 1):
+        raise ValueError("Invalid editor revision")
     with _guard:
+        if tab in _editor_versions and (version is None or version <= _editor_versions[tab]):
+            return
         if dirty:
             if _draining:
                 raise ValueError("DANDORI is restarting. Reopen the app before editing.")
             _editors.add(tab)
         else:
             _editors.discard(tab)
+        if version is not None:
+            _editor_versions[tab] = version
 
 
 def _authorizing():
@@ -134,7 +141,7 @@ def status():
 def command(body):
     action = body.get("action")
     if action == "editor":
-        editor(body.get("tab"), body.get("dirty"))
+        editor(body.get("tab"), body.get("dirty"), body.get("version"))
         return {"ok": True}
     if action == "status":
         return status()

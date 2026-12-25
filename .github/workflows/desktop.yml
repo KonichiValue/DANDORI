@@ -15,6 +15,9 @@ permissions:
 
 jobs:
   desktop:
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -72,6 +75,7 @@ jobs:
           python tests/performance_delta.py
           python tests/workspace_ai_test.py
           python tests/connector_scout_test.py
+          python tests/refresh_evidence_test.py
           python tests/windows_msix.py
           python tests/release_updates_test.py
       - name: Verify managed Mac installation and rollback in disposable homes

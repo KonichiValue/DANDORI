@@ -40,7 +40,7 @@
   class Unreachable extends Error {}
   async function api(action, input={}, url='/api/workspace', retry=true, abort=new AbortController()) {
     const boardRead=['state','delivery','detail','meetings'].includes(action);
-    const read=boardRead || action==='status' || action==='catalog';
+    const read=boardRead || action==='activity' || action==='status' || action==='catalog';
     const limit = setTimeout(() => abort.abort(), read ? 12000 : action==='watch' ? 26000 : 110000);
     try {
       const response = await fetch(url,{method:'POST', headers:{'Content-Type':'application/json','X-Desk-Key':key},
@@ -132,6 +132,20 @@
     if($('prep').textContent!==prep)$('prep').textContent=prep;
     $('checkBoard').hidden=!state.legacy;
     $('checkBoard').disabled=!!(state.deliveryBusy||state.scouting);
+    const history=state.legacy && state.syncHistory;
+    $('activity').hidden=$('reconcile').hidden=$('syncHistory').hidden=!history;
+    $('reconcile').disabled=$('checkBoard').disabled;
+    if(history){
+      const time=iso=>iso?new Date(iso).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'No record';
+      const lines=['Delta scan · '+time(history.scan),'Board review · '+time(history.board),
+        'Full review completed · '+time(history.full)];
+      if(history.attempt && (!history.full || Date.parse(history.attempt)>Date.parse(history.full)))
+        lines.push('Full review attempted · '+time(history.attempt)+' · completion unconfirmed');
+      if(history.linked!=null)lines.push(history.linked+' linked tasks'+(history.gaps?' · '+history.gaps+(history.gaps===1?' gap':' gaps'):''));
+      if(history.unmatched)lines.push(history.unmatched+' Slack messages without a ticket event');
+      const report=lines.join('\n');
+      if($('syncHistory').textContent!==report)$('syncHistory').textContent=report;
+    }
     const change=state.legacy && state.lastChange;
     const receipt=change?.text ? change.text+' · '+stamp(Date.parse(change.at)/1000) : '';
     if($('lastChange').textContent!==receipt)$('lastChange').textContent=receipt;
@@ -297,7 +311,7 @@
       j.action_today?'Today':j.state==='hold'?j.hold?.until:'';
     return {key:'job-'+id,job:id,task:j,item,ref:t.ref,title:j.title||t.title_en||t.ref,
       meta:[jobNumber(id),t.ref,waits?.who?'Waiting on '+waits.who:jobStates[j.state]||j.state],
-      sub:[timing,j.after?'After #'+j.after:'',item?.draft_count?'Draft ready':'',progress(j)],
+      sub:[state.changeLabels?.[t.ref]||"",timing,j.after?'After #'+j.after:'',item?.draft_count?'Draft ready':'',progress(j)],
       search:[t.title_en,t.title_ja,t.status,j.urgency,item?.summary]};
   }
   function recordRow(item){
@@ -427,7 +441,7 @@
       .map(t=>({key:'ticket-'+t.ref,ref:t.ref,title:t.title_en||t.title_ja||t.ref,
         meta:[t.ref,t.has_script?slot.warning || (t.stale?'Review changes':'Script ready'):'No script yet',
           t.has_script?slot.label:''],
-        sub:[t.status,progress(t)],search:[t.title_ja,...t.jobs.map(j=>jobNumber(j.id))]}));
+        sub:[state.changeLabels?.[t.ref]||"",t.status,progress(t)],search:[t.title_ja,...t.jobs.map(j=>jobNumber(j.id))]}));
     if(desk.rooms?.some(r=>r.kind==='notes'))rows.unshift({key:'room-notes',room:'notes',
       title:'Meeting notes',meta:['Sources & talking points'],sub:[],search:[]});
     return rows;
@@ -722,8 +736,9 @@
           state.deskTheme=data.deskTheme;theme();
         }
         const {now,legacyCheck,legacyWarning,calendarBehind,waitingNotes,calendarPlan}=data;
-        Object.assign(state,{lastChange:data.lastChange,scouting:data.scouting,today:data.today,deliveryBusy:data.deliveryBusy,deliveryCursor:data.deliveryCursor,now,legacyCheck,legacyWarning,calendarBehind,waitingNotes,calendarPlan});
-        if(updateDesk||dayChanged){checkBrief();render();}
+        const changedLabels=JSON.stringify(state.changeLabels)!==JSON.stringify(data.changeLabels);
+        Object.assign(state,{changeLabels:data.changeLabels,syncHistory:data.syncHistory,lastChange:data.lastChange,scouting:data.scouting,today:data.today,deliveryBusy:data.deliveryBusy,deliveryCursor:data.deliveryCursor,now,legacyCheck,legacyWarning,calendarBehind,waitingNotes,calendarPlan});
+        if(updateDesk||dayChanged||changedLabels){checkBrief();render();}
         updateCoverage();
         if($('preferences').open)accounts();
       }
@@ -962,7 +977,42 @@
     }catch(e){flash(e.message);$('prep').disabled=false;}
   };
   on('settings',settings);on('addSource',settings);
+  let receiptRequest=0;
+  on('activity',async()=>{
+    const box=$('recentWork'), request=++receiptRequest;
+    if(!box.hidden){box.hidden=true;return;}
+    const data=await api('activity');
+    if(request!==receiptRequest||$('syncStatus').hidden)return;
+    box.replaceChildren();
+    for(const row of data.review){
+      if(!/^https:\/\/(?:[\w-]+\.)*slack\.com\/archives\/D[A-Z0-9]+\/p\d{16}(?:[?#].*)?$/.test(row.url))continue;
+      const link=document.createElement('a');
+      link.href=row.url;link.rel='noopener noreferrer';link.target='_blank';
+      link.textContent='Review Slack ↗ · Possible match · '+row.refs.join(', ');
+      box.append(link);
+    }
+    for(const row of data.recent){
+      const card=el('section','');
+      const title=row.ref+' · '+stamp(Date.parse(row.at)/1000);
+      card.append(row.removed?el('strong',title):button(title+' · Timeline',()=>{
+        syncPanel(false);selectTicket(row.ref,'timeline');
+      }));
+      for(const line of row.lines)card.append(el('div',line));
+      box.append(card);
+    }
+    if(!box.children.length)box.append(el('p','No ticket changes recorded yet.'));
+    box.hidden=false;
+  });
+  $('reconcile').onclick=async()=>{
+    $('reconcile').disabled=true;
+    try{
+      const result=await api('refresh',{},'/api/refresh',false);
+      flash(result.queued?'Full review queued.':'Reviewing the delivery board…');
+      await refresh();
+    }catch(e){flash(e.message);$('reconcile').disabled=false;}
+  };
   function syncPanel(open){
+    if(!open){receiptRequest++;$('recentWork').hidden=true;}
     $('syncStatus').hidden=!open;$('health').setAttribute('aria-expanded',String(open));
   }
   $('checkBoard').onclick=async()=>{
@@ -1738,14 +1788,22 @@
   });
   // Only report changes to edit state. Never send draft content to the updater.
   const tab=crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
-  let lastEdit=false;
+  let lastEdit=false, editRevision=0, editRetry;
+  async function sendEdit(version, editing){
+    try{
+      const response=await fetch('/api/updates',{method:'POST',headers:{'Content-Type':'application/json','X-Desk-Key':key},
+        body:JSON.stringify({action:'editor',tab,dirty:editing,version}),keepalive:true});
+      if(!response.ok)throw Error('Editor state unavailable');
+    }catch{
+      if(version===editRevision)editRetry=setTimeout(()=>sendEdit(version,editing),1500);
+    }
+  }
   function editState(forceClear=false) {
     const editing=!forceClear && !!($('title').value.trim() || unsaved());
     if(editing===lastEdit)return;
     lastEdit=editing;
-    fetch('/api/updates',{method:'POST',headers:{'Content-Type':'application/json','X-Desk-Key':key},
-      body:JSON.stringify({action:'editor',tab,dirty:editing}),keepalive:true})
-      .catch(()=>{lastEdit=!editing;});
+    clearTimeout(editRetry);
+    sendEdit(++editRevision,editing);
   }
   document.addEventListener('input',e=>{
     if(e.target===$('question')||e.target===$('packet'))e.target.dataset.changed='1';

@@ -149,6 +149,12 @@ A Calendar connection and a meeting-notes connection can have different permissi
 
 Routine checks look for changes since the last verified read. A source can require a fresh read if its checkpoint expires. A failed check leaves the saved view available and marks the gap. Open the header status to see coverage, new updates and meeting notes. New notes can bring the next check forward.
 
+**What changed?** Open the sync status in the header. Today shows the first change on each affected ticket for the day. The history keeps the latest change for up to 40 tickets, including those with no open jobs. Choose **Timeline** to check the evidence. System notifications show counts only.
+
+- **Check for changes** checks assigned work and follows upstream blockers and downstream dependents, even across teams. It stops at completed tasks and respects excluded projects. Missing reads and the 150-task safety limit leave a visible gap.
+- **Slack follow-ups** include recent top-level messages in DMs linked to active work in the last seven days. References to work and nearby replies are candidates for review. Unlinked messages can be opened in Slack to check attribution. A merge offer alone leaves deployment unconfirmed.
+- **Full review** checks the wider board for missed changes and stale preparation. Automatic full reviews run on initial setup, after long coverage gaps or for weekly maintenance. The header distinguishes scan time, board review, last completed full review and a later attempt without confirmation.
+
 A call can finish before its transcript arrives. If the notes are still pending, check **Week** for the event and the time of the last calendar read. Give the source time to publish the notes before preparing another script.
 
 ## AI and privacy

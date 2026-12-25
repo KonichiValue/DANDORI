@@ -233,6 +233,7 @@ def run_tests() -> list[str]:
                         "gid": "1200000000000101",
                         "name": "ホールド解除",
                         "completed": False,
+                        "dependencies": [], "dependents": [],
                         "modified_at": "2026-11-10T23:30:00.000Z",
                         "assignee": "Alex Example",
                         "projects": [{"gid": "1200000000000001"}],

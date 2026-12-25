@@ -67,6 +67,27 @@ class Promotion(unittest.TestCase):
         with patch("builtins.print"):
             mac.ship(self.work, self.team, self.work, self.versions)
 
+    def test_resume_waits_without_resubmitting(self):
+        (self.work / "submission-started").touch()
+        app = self.work / mac.APP
+        pending = mac.subprocess.CalledProcessError(70, [mac.XCODE, "-exportNotarizedApp"],
+                    stderr='Archive is processing and not ready for distribution.')
+        with patch.object(mac, "export", side_effect=[pending, pending, app]), \
+                patch.object(mac.time, "sleep") as sleep, patch.object(mac, "upload") as upload, \
+                patch.object(mac.release.verify_signed, "verify") as verify:
+            mac.resume(self.work, self.team, None)
+            self.assertEqual(sleep.call_count, 2)
+            verify.assert_called_once_with(app, self.team)
+            upload.assert_not_called()
+
+    def test_resume_stops_on_real_error(self):
+        (self.work / "submission-started").touch()
+        denied = mac.subprocess.CalledProcessError(70, [mac.XCODE, "-exportNotarizedApp"], stderr="Denied")
+        with patch.object(mac, "export", side_effect=denied), patch.object(mac.time, "sleep") as sleep, \
+                self.assertRaises(mac.subprocess.CalledProcessError):
+            mac.resume(self.work, self.team, None)
+        sleep.assert_not_called()
+
     def test_order_and_repeat(self):
         self.ship()
         self.ship()
