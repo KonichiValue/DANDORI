@@ -437,6 +437,13 @@ def _dm_anchors(board, now):
     return channels
 
 
+_WORK_UPDATE = re.compile(
+    r"\b(?:tickets?|asana|merg(?:e[ds]?|ing)|releas(?:e[ds]?|ing)|deploy\w*|block\w*|unblock\w*|"
+    r"fix(?:ed|es|ing)?|prod(?:uction)?|test(?:ed|s|ing)?|roll(?:back|ed back)|revert(?:s|ed|ing)?|"
+    r"shipp(?:ed|ing)|approv(?:e[ds]?|al|ing)|PRs?|[A-Z]+-\d+|version monitor)\b"
+    r"|チケット|リリース|マージ|修正|テスト|反映済|デプロイ", re.I)
+
+
 def _contextual_messages(messages, anchors):
     """Keep work references and short follow-ups together without assigning by proximity."""
     unique = {m["key"]: m for m in messages}
@@ -451,7 +458,7 @@ def _contextual_messages(messages, anchors):
         m["candidates"] = candidates
         m["url"] = m.get("url") or candidates[0]["prefix"] + m["ts"].replace(".", "")
         body = m["text"]
-        if (re.search(r"(?i)\b(?:ticket|asana|merge|release|deploy\w*|block\w*|fix|prod|testing|test|rollback|PR|[A-Z]+-\d+)\b|チケット|リリース|マージ|修正|テスト", body)
+        if (_WORK_UPDATE.search(body)
                 or any(v["ticket"] in body or (v["gid"] and v["gid"] in body) for v in candidates)):
             relevant.setdefault(ch, []).append(float(m["ts"]))
         elif (any(0 <= float(m["ts"]) - float(v["second"]) <= 900 for v in candidates)

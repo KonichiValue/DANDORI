@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 # Increase for each distributed Mac build, including prerelease -> final.
 # A semantic release number alone can go backwards at that transition.
-MAC_BUILD = "12"
+MAC_BUILD = "13"
 
 
 def smoke(engine, *, quit_from_settings=False):

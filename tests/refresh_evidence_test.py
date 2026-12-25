@@ -68,6 +68,21 @@ class Evidence(unittest.TestCase):
             board["tickets"][0]["events"].append(dict(source_url=result[-1]["url"]))
             self.assertEqual(len(scout._unlinked(board, dict(unlinked_dm=pending), [])), 2)
 
+    def test_standalone_delivery_update_hours_after_ticket_link(self):
+        channel = "D123456789"
+        url = "https://example.slack.com/archives/" + channel + "/p1700000000000000"
+        board = {"tickets": [dict(ref="Books", id="123", events=[dict(source_url=url)])]}
+        anchors = scout._dm_anchors(board, datetime.fromtimestamp(1700020000, timezone.utc))
+        for text in ("Perfect, merged now.", "Fixed", "Released", "Unblocked", "Rolled back",
+                     "Tested", "PR approved", "マージ済み", "version monitor"):
+            body = f"=== Message from Alex at 14:00 ===\nMessage TS: 1700010000.123456\n> {text}"
+            rows = [dict(m, source="linked_dm:demo") for m in scout._parse_channel_messages(body, channel)]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(scout._contextual_messages([dict(rows[0], text="See you at lunch")], anchors), [])
+            result = scout._contextual_messages(rows, anchors)
+            self.assertEqual(result[0]["candidates"][0]["ticket"], "Books")
+            self.assertTrue(result[0]["url"].endswith("/p1700010000123456"))
+
     def test_receipt_hides_drafts(self):
         def snapshot(status, draft):
             b = dict(tickets=[dict(ref="Book", asana=dict(status=status),

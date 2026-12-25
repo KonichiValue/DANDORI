@@ -8,7 +8,7 @@
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-**In the source tree · 2.0.3 · Build 12**
+**In the source tree · 2.0.3 · Build 13**
 
 See what changed on a ticket, follow the work blocking it and open the script for one meeting. The stable Mac download above is an earlier build. Merging source changes leaves installed copies on their existing version until a signed release is available.
 
