@@ -8,9 +8,9 @@
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-**In this source tree · 2.0.5 · Build 15**
+**In this source tree · 2.0.6 · Build 16**
 
-Today shows the latest ticket changes alongside the job state, Asana status, assignee and due date. Open a saved reply or request a draft for an active to-do. The download above stays on 2.0.4 until the next public release.
+Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **↗ AI brief…** to review context for another assistant. Both follow ticket updates while you work. The download above stays on 2.0.4 until the next public release.
 
 *The screenshots follow a fictional library book drive. Start with job #48, confirm the collection with the driver and take the update into the morning meeting.*
 
@@ -84,14 +84,14 @@ In the example, job #48 has three steps. Check off the box count, choose **View 
 
 **Mark done** closes the job on the delivery board. **Private notes → Archive** hides the item in Today and leaves the delivery job open. If a newer edit arrives while you’re writing, keep your draft, choose **See latest** and compare before saving. Use **Undo** when offered.
 
-Choose **Today → My Work** for one card per active ticket on the connected board. Due actions come first, followed by recently changed tickets. **Tracking** keeps tickets with no open action in view. A completed ticket stays visible while you have unfinished work on it. Open a card for the full checklist, timeline, milestones or **Share brief…**.
+Choose **Today → My Work** for one card per active ticket on the connected board. Due actions come first, followed by recently changed tickets. **Tracking** keeps tickets with no open action in view. A completed ticket stays visible while you have unfinished work on it. Open a card for the full checklist, timeline, milestones or **AI brief…**.
 
 ### Edit and review without leaving Today
 
 - **Updates** shows unread items. Select one to see the recorded changes and open its timeline. If there is no comparison, the card shows the current summary or latest activity.
 - **Request a draft…** opens an editable instruction on an active to-do without a saved draft. Review it and choose **Ask DANDORI**. The preview can read evidence and suggest a reply. It cannot change the job or send the message. A held draft stays available for review until the hold clears.
 - **Edit or share draft → Edit draft** saves the original languages locally. Keep readings such as `{本|ほん}` when changing Japanese text. **Undo edit** restores the prior wording while the item is unchanged. A conflicting edit leaves your text available to copy.
-- **Ask DANDORI** opens the delivery assistant for a job, ticket walkthrough, meeting script or draft. Choose a model, add an optional screenshot and review the scope before submitting. The assistant can change board content. A saved conversation stays attached to its subject. Use **Clear conversation** to forget it.
+- **Ask DANDORI** opens the delivery assistant for a job, ticket walkthrough, meeting script or draft. Pick a starter question or type your own. Add a screenshot if needed. Press ⌘ Enter on Mac or Ctrl Enter on Windows to submit. Ticket questions start in answer-only mode. Check **Allow board edits** to request a change. **Ask DANDORI to revise** starts with edits enabled for that draft. A saved conversation stays attached to its subject. Use **Clear conversation** to forget it.
 - **Change Asana status to…** previews an eligible change on an assigned ticket. Confirm the exact change to update Asana or cancel to leave it alone. **Posted and close** records a message you already sent.
 - **Settings → Connections → View sync coverage** lists the sources and scan schedule. **Edit delivery setup** opens the configuration form.
 
@@ -180,10 +180,11 @@ A call can finish before its transcript arrives. If the notes are still pending,
 
 ![A job brief ready to edit, with Codex selected as the destination.](.github/guide/handoff.png)
 
+- **Choose a model.** Auto uses the default from Claude Code. The picker reads local model aliases, the workspace model and any additional IDs in Claude Code’s `availableModels` when a conversation opens. Changes to these settings work without an app update. Your provider controls which models are available. Scheduled refreshes keep their own settings.
 - **Ask about an item.** Choose an assistant in Settings. On a supported record, enter a question and choose **Review evidence**. Check the text and source before copying or asking Claude Code. Private notes stay out of the item preview.
-- **Share brief…** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **Copy only** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Edit or share draft → Share draft brief…**.
-- **Choose the context.** Use **Selected job** for one task, **Whole ticket** for related open work, **Meeting script** for speaking lines or **Selected draft** for a specific reply. Only relevant choices are enabled. Review the text and remove anything unnecessary. If the board or preferences change, reopen the preview before sharing.
-- **Choose the destination.** Select **Grok Build / Cursor**, **Claude Desktop**, **Claude Code** or **Codex**, then use **Open in…**. DANDORI saves the reviewed text in a private local file and gives the app instructions to read it. If opening fails, copy the brief or the file instructions. For **ChatGPT**, copy the text, open ChatGPT and paste it into a new chat. Your choice here leaves the default assistant unchanged.
+- **AI brief…** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **Copy only** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Edit or share draft → AI brief for draft…**.
+- **Choose the context.** Use **Selected job** for one task, **Ticket and open jobs** for related open work, **Meeting script** for speaking lines or **Selected draft** for a specific reply. Only relevant choices are enabled. Review the text and remove anything unnecessary. Choose a request to focus the brief on changes, blockers or next steps. Untouched ticket and job previews follow board changes automatically. Choose **Load latest** after editing to keep your earlier text for comparison. Reopen a numbered draft after a board change to confirm the right message.
+- **Choose the destination.** Select **Grok Build / Cursor**, **Claude Desktop**, **Claude Code · Terminal** or **Codex**, then use **Open in…**. DANDORI saves the reviewed text in a private local file and gives the app instructions to read it. If opening fails, copy the brief or the file instructions. For **ChatGPT**, copy the text, open ChatGPT and paste it into a new chat. Your choice here leaves the default assistant unchanged.
 - **Check access.** A desktop assistant may have access to other project files and may send data to its provider. Use an approved assistant. The local preview excludes private Today notes.
 - **Share Today through MCP only when needed.** Enable the option under **Sync and privacy** with an assistant selected. A supported client can use `python3 core/mcp_server.py --workspace-only` from the matching checkout. The read-only view includes source summaries and excludes private notes. Turn sharing off when finished.
 

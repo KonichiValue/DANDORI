@@ -72,8 +72,8 @@
 <h2 id="headline"></h2><p id="when"></p><a id="link" target="_blank" rel="noopener noreferrer" hidden>View original ↗</a>
 <section id="changeSummary" aria-label="Update details" hidden></section>
 <div class="line" id="ticketTools" hidden>
-<button id="reviseTicket" aria-haspopup="dialog" title="Ask a question or edit this board with the delivery assistant">Ask DANDORI</button>
-<button id="jobBrief" aria-haspopup="dialog" title="Preview and copy context or open it in another app">Share brief…</button>
+<button id="reviseTicket" aria-haspopup="dialog" title="Ask a question or edit this board with the delivery assistant"><svg viewBox="0 0 24 24" aria-hidden="true" width="18" height="18" fill="currentColor"><path d="M10 2C9 9 8 10 1 12c7 2 8 3 9 10 2-7 3-8 10-10-7-2-8-3-10-10ZM19 0l1.2 3.8L24 5l-3.8 1.2L19 10l-1.2-3.8L14 5l3.8-1.2Z"/></svg>Ask DANDORI</button>
+<button id="jobBrief" aria-haspopup="dialog" title="Preview and copy context or open it in another app"><svg viewBox="0 0 24 24" aria-hidden="true" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6M10 14 21 3m-7 0h7v7"/></svg>AI brief…</button>
 <button id="jumpDraft" hidden></button>
 </div>
 <div id="detailTabs" role="group" aria-label="Ticket details" hidden></div>
@@ -113,29 +113,33 @@
 </section>
 <section id="reviewEditor">
 <div class="pair"><label>Work on<select id="reviewKind"></select></label>
-<label>Model<select id="reviewTier"><option value="sonnet">Sonnet</option><option value="opus">Opus</option></select></label></div>
+<label>Model<select id="reviewTier"><option value="auto">Auto · Claude Code default</option></select></label></div>
 <div id="reviewHistory" aria-live="polite"></div>
+<label id="reviewAccess"><input type="checkbox" id="allowEdits"> Allow board edits</label>
+<div class="ai-suggestions" id="reviewSuggestions" role="group" aria-label="Start a question"></div>
 <label>Question or revision<textarea id="reviewPrompt" maxlength="4000" rows="3" placeholder="Check the latest reply or shorten this draft…"></textarea></label>
 <label>Optional screenshot<input id="reviewImage" type="file" accept="image/jpeg,image/png,image/webp"></label>
-<p id="reviewHelp" class="muted">Your configured delivery assistant receives the ticket, relevant board context, prior conversation and evidence. It can check sources and edit this board. Review changes before posting.</p>
-<div class="line"><button id="forgetReview">Clear conversation</button><button class="primary" id="submitReview">Ask DANDORI</button></div>
+<p id="reviewHelp" class="muted">Claude Code receives this ticket, related evidence and your conversation.</p>
+<div class="line"><button id="forgetReview">Clear conversation</button><button class="primary" id="submitReview" aria-keyshortcuts="Meta+Enter Control+Enter">Ask DANDORI</button></div>
 </section>
 <div class="line"><p id="revisionNotice" role="status"></p><button id="undoRevision" hidden>Undo edit</button></div>
 </dialog>
 <dialog id="briefDialog" aria-labelledby="briefTitle">
-<div class="line"><h2 id="briefTitle">Review handoff</h2><button id="closeBrief">Close</button></div>
+<div class="line"><h2 id="briefTitle">AI brief</h2><button id="closeBrief">Close</button></div>
 <p id="briefScope"></p>
-<div class="pair"><label>Open with<select id="handoffTarget">
+<div class="pair"><label>Destination<select id="handoffTarget">
 <option value="copy-brief">Copy only</option><option value="grok-build">Grok Build / Cursor</option>
 <option value="claude-desktop">Claude Desktop</option><option value="codex">Codex</option>
-<option value="claude-code">Claude Code</option><option value="chatgpt">ChatGPT</option></select></label>
-<label>Context<select id="handoffScope"><option value="ticket">Whole ticket</option>
+<option value="claude-code">Claude Code · Terminal</option><option value="chatgpt">ChatGPT</option></select></label>
+<label>Context<select id="handoffScope"><option value="ticket">Ticket and open jobs</option>
 <option value="job">Selected job</option><option value="script">Meeting script</option>
 <option value="draft">Selected draft</option></select></label></div>
+<label>Request<select id="briefGoal"><option value="">Suggested for this context</option><option value="changes">What changed and who owes a reply?</option><option value="blockers">Find blockers and dependencies</option><option value="next">Plan my next steps</option></select></label>
+<details id="priorBrief" hidden><summary>Previous edits · kept here for comparison</summary><textarea readonly aria-label="Previous brief" id="priorBriefText" rows="4"></textarea><button id="dismissPrior">Discard previous edits</button></details>
 <label>Review and edit before sharing<textarea id="briefText" rows="12" maxlength="100000"></textarea></label>
 <a id="chatLink" href="https://chatgpt.com/" rel="noopener noreferrer" target="_blank" hidden>Open ChatGPT ↗</a>
 <p id="briefNote" role="status"></p>
-<div class="line"><button id="copyBrief">Copy brief</button><button class="primary" id="openBrief" hidden></button></div>
+<div class="line"><button id="refreshBrief" hidden>Load latest</button><button id="copyBrief">Copy brief</button><button class="primary" id="openBrief" hidden></button></div>
 </dialog>
 <dialog id="preferences" aria-labelledby="prefsTitle">
 <div class="line"><img src="/icon-192.png" alt="" width="44" height="44"><small id="welcome">Workspace settings</small><button class="plain" id="dismiss">Close</button></div>
@@ -155,7 +159,7 @@
 <label><input type="radio" name="role" value="ce"><b>Engineering</b><span>Issues &amp; reviews</span></label>
 <label><input type="radio" name="role" value="custom"><b>Custom</b><span>Start with tasks</span></label></fieldset>
 <div class="pair"><label>Your name <input id="name" maxlength="80" placeholder="Optional"></label>
-<label>Default app for briefs<select id="ai" aria-describedby="aiHint"><option value="off">Copy only · item AI off</option><option value="claude-code">Claude Code · Ask</option>
+<label>Default app for briefs<select id="ai" aria-describedby="aiHint"><option value="off">Copy only · item AI off</option><option value="claude-code">Claude Code · Terminal</option>
 <option value="claude-desktop">Claude Desktop</option><option value="chatgpt">ChatGPT</option><option value="codex">Codex</option><option value="grok-build">Grok Build</option><option value="cursor">Cursor</option></select></label></div>
 <p class="muted" id="aiHint">No messages are sent automatically.</p>
 <details id="more"><summary>Sync and privacy</summary>

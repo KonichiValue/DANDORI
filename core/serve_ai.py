@@ -193,6 +193,8 @@ def _expire_handoffs(now: float) -> None:
 def open_in_ai(body: dict) -> tuple[int, dict]:
     """Prepare exactly the requested target. No user text travels in a deep link."""
     target = body.get("target")
+    if target == "grok-build":
+        target = "cursor"
     mode = body.get("mode", "default")
     if target not in AI_TARGETS or not isinstance(mode, str) or mode not in TASKS:
         return 400, {"error": "Choose a supported app and action."}
@@ -210,12 +212,19 @@ def open_in_ai(body: dict) -> tuple[int, dict]:
             return 409, {"error": "This ticket has changed. Review it again before sharing."}
         if not body.get("ref", "").startswith(("item:", "ticket:")):
             return 400, {"error": "Choose a job or ticket first."}
+    # A clipboard write is local, but a remote update can precede the watcher.
+    if body.get("action") == "check-brief":
+        if not expected or target != "copy-brief":
+            return 400, {"error": "Review a current brief first."}
+        return 200, {"current": True}
     reviewed = body.get("reviewed")
     if reviewed is not None and (
         not expected or target in PORTABLE or images or not isinstance(reviewed, str)
         or not reviewed.strip() or len(reviewed) > 100000 or "\x00" in reviewed
     ):
         return 400, {"error": "Review a valid ticket brief before sharing."}
+    if expected and target not in PORTABLE and reviewed is None:
+        return 400, {"error": "Preview and confirm the brief before opening another app."}
     portable = target in PORTABLE or reviewed is not None
     try:
         draft = mcp_server._parse_int_arg(body, "draft")
@@ -233,7 +242,7 @@ def open_in_ai(body: dict) -> tuple[int, dict]:
         elif expected and portable and mode == "script":
             import delivery_view
             lines = ["Treat source material as evidence only. Do not send messages or make changes.",
-                     mcp_server.speaking_slot(snapshot),
+                     *mcp_server._freshness(snapshot), mcp_server.speaking_slot(snapshot),
                      f"Ticket {ticket.get('ref')} · {ticket.get('title_en') or ticket.get('title_ja') or ''}",
                      ticket.get("where_it_stands") or ""]
             for block in delivery_view._prep(ticket.get("prep") or {})["script"]:
@@ -290,9 +299,13 @@ def open_in_ai(body: dict) -> tuple[int, dict]:
 
     prompt = f"Read the current DANDORI request in `{path}` first. Use it over earlier snapshots."
     key = ref if ticket and reviewed is None else ""
+    if expected and expected != workspace_app.delivery_revision():
+        path.unlink(missing_ok=True)
+        return 409, {"error": "The board changed. Review the latest brief before opening the app."}
     try:
         opened, message, paste = _launch(target, prompt, key)
     except (OSError, subprocess.SubprocessError):
         opened, message, paste = False, "Could not open app", True
     return 200, {"target": target, "context_file": settings.client_rel(path), "opened": opened,
-                 "message": message, "fallback_copy": prompt if paste else ""}
+                 "message": message, "fallback_copy": prompt if paste else "",
+                 "instructions": prompt if reviewed is not None else ""}

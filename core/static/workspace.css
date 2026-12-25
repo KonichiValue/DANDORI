@@ -413,3 +413,30 @@ button[data-sort-group]{-webkit-user-select:none;user-select:none}
 #drafts .line {gap:7px}
 #drafts details details {border:0;padding:4px 0}
 #drafts details details summary {font-size:13px;color:var(--muted);margin-bottom:6px}
+
+/* A conversation stays here. A brief goes to another tool after review. */
+#ticketTools :is(#reviseTicket,#jobBrief){
+  display:inline-flex;align-items:center;gap:6px;min-height:36px;
+  border-radius:11px;font-weight:670;padding-inline:12px
+}
+#reviseTicket{background:var(--primary);color:var(--on-primary);border-color:transparent}
+#reviseTicket:enabled:hover{background:var(--accent);color:var(--paper)}
+#jobBrief,.ai-suggestions button{color:var(--accent);background:var(--tint);border-color:var(--accent-line)}
+#jobBrief:enabled:hover,.ai-suggestions button:enabled:hover{border-color:var(--accent)}
+.ai-suggestions{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+.ai-suggestions button{font-size:13px;border-radius:20px;padding:6px 11px}
+#reviewHistory:empty{display:none}
+#reviewHistory small{display:block}
+#reviewHistory article p{color:var(--fg)}
+#revisionNotice:empty{margin:0}
+#revisionDialog[aria-busy=true] #revisionNotice{color:var(--accent);font-weight:650}
+#revisionDialog .pair>*{min-width:0}
+#briefDialog #priorBriefText{height:12vh;min-height:80px;margin-block:8px}
+#priorBrief{margin-bottom:12px}
+@media(prefers-reduced-motion:no-preference){
+  #ticketTools svg{transition:transform .18s ease}
+  #reviseTicket:enabled:hover svg{transform:rotate(14deg) scale(1.08)}
+  #jobBrief:enabled:hover svg{transform:translate(1px,-1px)}
+}
+#reviewAccess{display:flex;align-items:center;gap:7px;font-size:14px;margin:9px 0}
+#reviewAccess input{width:auto;accent-color:var(--accent)}

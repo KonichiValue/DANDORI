@@ -214,6 +214,9 @@ def _format_item_work_block(it: dict, t_ref: str, focus_draft: int = 0, *, porta
         out.append(f"\n#### Focused Draft {focus_draft}")
         out.append("```json\n" + json.dumps(all_drafts[focus_draft - 1], ensure_ascii=False, separators=(",", ":")) + "\n```")
 
+    # A focused portable brief must not expose other recipients or links.
+    if portable and has_focus_draft:
+        all_drafts = []
     sent_drafts = [(idx, dr) for idx, dr in enumerate(all_drafts, 1) if not B.unsent(dr) and idx != focus_draft]
     unsent_drafts = [(idx, dr) for idx, dr in enumerate(all_drafts, 1) if B.unsent(dr) and idx != focus_draft]
     if sent_drafts:

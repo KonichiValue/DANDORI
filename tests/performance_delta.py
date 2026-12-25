@@ -64,7 +64,7 @@ class LiveUpdates(unittest.TestCase):
                                            _html_cache={"key": None}, _md_rendered_sig=None))
         self.data = example(40 if BENCHMARK else 5)
         self.save()
-        self.page = serve.rebuild_response()[0]
+        self.page = serve.rebuild().encode()
         self.parts = serve.board_changes({})["parts"]
 
     def save(self):
