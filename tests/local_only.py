@@ -429,42 +429,42 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
             settings.invalidate_prefs_cache()
 
             try:
-                # 1. Cold GET / with gzip
+                # 1. Cold GET /desk with gzip
                 st, hdrs, gz_body = call(
-                    "GET", "/", {"Host": own_host, "Accept-Encoding": "gzip"}
+                    "GET", "/desk", {"Host": own_host, "Accept-Encoding": "gzip"}
                 )
                 if st != 200:
-                    bad.append(f"cold GET / returned {st}")
+                    bad.append(f"cold GET /desk returned {st}")
                     return bad
                 if hdrs.get("content-encoding") != "gzip":
-                    bad.append(f"cold GET / missing gzip header: {hdrs.get('content-encoding')!r}")
+                    bad.append(f"cold GET /desk missing gzip header: {hdrs.get('content-encoding')!r}")
                 raw_html = gzip.decompress(gz_body).decode("utf-8")
                 if serve.KEY not in raw_html or "Cache Benchmark Ticket" not in raw_html:
-                    bad.append("cold GET / missing substituted key or ticket title")
+                    bad.append("cold GET /desk missing substituted key or ticket title")
                 if render_calls != 1:
-                    bad.append(f"cold GET / expected 1 render call, got {render_calls}")
+                    bad.append(f"cold GET /desk expected 1 render call, got {render_calls}")
                 html_file = out_dir / "desk.html"
                 md_file = out_dir / "desk.md"
                 if not html_file.exists() or not md_file.exists():
-                    bad.append("cold GET / did not write output/desk.html and output/desk.md")
+                    bad.append("cold GET /desk did not write output/desk.html and output/desk.md")
                 first_mtime = html_file.stat().st_mtime_ns
 
-                # 2. Cached GET / (gzip + identity) - zero re-render and zero disk write
+                # 2. Cached GET /desk (gzip + identity) - zero re-render and zero disk write
                 time.sleep(0.01)
                 st2, hdrs2, gz_body2 = call(
-                    "GET", "/", {"Host": own_host, "Accept-Encoding": "gzip"}
+                    "GET", "/desk", {"Host": own_host, "Accept-Encoding": "gzip"}
                 )
                 if st2 != 200 or hdrs2.get("content-encoding") != "gzip" or gz_body2 != gz_body:
-                    bad.append("cached GET / (gzip) did not return identical precompressed bytes")
+                    bad.append("cached GET /desk (gzip) did not return identical precompressed bytes")
                 st3, hdrs3, plain_body = call(
-                    "GET", "/", {"Host": own_host, "Accept-Encoding": "identity"}
+                    "GET", "/desk", {"Host": own_host, "Accept-Encoding": "identity"}
                 )
                 if st3 != 200 or hdrs3.get("content-encoding") or plain_body.decode("utf-8") != raw_html:
-                    bad.append("cached GET / (identity) did not match uncompressed HTML")
+                    bad.append("cached GET /desk (identity) did not match uncompressed HTML")
                 if render_calls != 1:
-                    bad.append(f"cached GET / re-rendered unexpectedly ({render_calls} calls)")
+                    bad.append(f"cached GET /desk re-rendered unexpectedly ({render_calls} calls)")
                 if html_file.stat().st_mtime_ns != first_mtime:
-                    bad.append("cached GET / rewrote output/desk.html unnecessarily")
+                    bad.append("cached GET /desk rewrote output/desk.html unnecessarily")
 
                 before_parts = serve.board_changes({})["parts"]
                 known = {name: pair[0] for name, pair in before_parts.items()}
@@ -488,10 +488,10 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
                 time.sleep(0.01)
                 io_util.atomic_write_text(board_path, json.dumps(updated), mode=0o600)
                 st4, _, gz_body4 = call(
-                    "GET", "/", {"Host": own_host, "Accept-Encoding": "gzip"}
+                    "GET", "/desk", {"Host": own_host, "Accept-Encoding": "gzip"}
                 )
                 if st4 != 200 or "Updated Ticket Title" not in gzip.decompress(gz_body4).decode("utf-8"):
-                    bad.append("GET / after board change did not invalidate cache")
+                    bad.append("GET /desk after board change did not invalidate cache")
                 if render_calls != 2:
                     bad.append(f"board change expected 2 render calls, got {render_calls}")
 
@@ -517,7 +517,7 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
                 )
                 if pst != 200:
                     bad.append(f"POST /api/prefs returned {pst}")
-                st5, _, _ = call("GET", "/", {"Host": own_host, "Accept-Encoding": "gzip"})
+                st5, _, _ = call("GET", "/desk", {"Host": own_host, "Accept-Encoding": "gzip"})
                 if st5 != 200 or render_calls != 3:
                     bad.append(f"prefs change expected 3 render calls, got {render_calls}")
 

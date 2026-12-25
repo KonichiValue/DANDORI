@@ -20,6 +20,7 @@ from datetime import date
 
 import prioritize as P
 import settings
+from render import format_day
 from render import day_words, draft_html, draft_plain, esc, esc_url, link_btn, ticket_tags
 
 KIND = {
@@ -33,7 +34,7 @@ KIND = {
 
 def when(iso: str) -> str:
     try:
-        return date.fromisoformat(str(iso)[:10]).strftime("%a %-d %b")
+        return format_day(date.fromisoformat(str(iso)[:10]), "%a %-d %b")
     except (TypeError, ValueError):
         return str(iso or "")
 

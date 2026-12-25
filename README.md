@@ -1,14 +1,57 @@
 # DANDORI (段取り)
 
-**Your tickets aren't the problem. Spending the first hour of every morning playing detective across Asana and Slack is.**
+<img src="packaging/icon-192.png" alt="The DANDORI daruma" width="84">
 
-**[Install](#-install) · [Setup](#-setup) · [Cursor & Claude](#-cursor--claude) · [Manual setup in Terminal](#manual-setup-in-terminal) · [When it sulks](#-when-it-sulks)**
+**2.0.0 · Daruma Preview** brings tasks, replies, reviews and meeting records
+together in Today. Pick Delivery, Engineering or Custom and work locally
+without a model account. Choose the sources and AI tools you actually use.
 
-**DANDORI** (段取り) is Japanese for lining up the work before you start it. Ask anyone with a Japanese client and they will tell you that is 80% of the job.
+DANDORI’s original code and documentation are available under the [MIT License](LICENSE).
+You can use, change and redistribute them with the license notice. Third-party
+components retain their own terms. Private workspaces and provider data are excluded.
 
-It is a self-updating desk for Kraken CDLs (currently v1.4.1 *Yukibana*). It quietly checks Asana, Slack, Google Calendar, and meeting notes in the background, drafts your replies in your own voice, writes what you say at standup, and keeps every job on one permanent number until it closes.
+### Start here
 
-And **it never sends a message**. Every reply waits for your own finger on the keyboard, because "sorry, my robot replied to the client" is not a career milestone.
+- **Desktop preview** · Launch DANDORI Preview, select a role, then add your first task. A Mac with a registered DANDORI service reopens that desk. A fresh installation uses private application storage.
+- **Existing delivery desk** · The standalone v2 preview opens Today with a searchable queue beside the selected job. Use Meeting scripts for talking points and Q&A, or Milestones for progress and linked tickets. Your delivery board stays authoritative. Mark done changes the job. Archive in Today only hides the mirrored item. An already running older desk keeps its original interface.
+- **Connections** · Use a team OAuth profile and explicitly preview a read before enabling it. See [connector setup](CONNECTORS.md) for supported data shapes, scopes and manual configuration. Verify each account and feature on the target tenant.
+- **Updates** · Open Settings → App updates. The standalone preview requires a manual replacement. See [desktop release and transfer](packaging/RELEASE.md) for signed Mac and Windows update channels.
+- **AI** · Claude Code can answer questions on a selected record using an approved model credential. Other assistants receive a reviewable copy. To allow a supported MCP client read-only access, explicitly enable sharing and run `python3 core/mcp_server.py --workspace-only` or the desktop executable with `--mcp --workspace-only`.
+- **Privacy** · Personal notes are excluded from the AI preview. Backups are private local files. Use the encrypted transfer command when moving to another machine. Exit the app from Settings to stop the local server.
+
+### Native rewrite in progress
+
+[The Tauri 2 desktop build](desktop/README.md) opens the editable Today
+workspace. Rust runs the loopback server, validates connections and OAuth
+callbacks, schedules sync, and stores the workspace. It also handles concurrent
+board merges, individual job edits, ticket projections and AI review checks.
+Rust also handles native credential storage and workspace transfer records.
+The Python host still runs Full desk rendering, client hooks, some application
+commands, agent orchestration and transfer encryption.
+Existing managed desks retain a single service. See the
+[release checks](packaging/RELEASE.md) before switching that service to Rust.
+
+Settings → Theme includes all nine original themes. On an existing
+delivery desk, Today follows its saved theme until you choose a different
+one. Closing Settings without saving restores the previous choice.
+
+### Working in Today
+
+- **Start the day** with Briefing when a brief exists for today. Due today also includes overdue work, follow-ups and holds to revisit. A job behind an open prerequisite stays in Open.
+- **Track a job** by entering its number or ticket name. Red means it is yours, blue means waiting, amber means on hold, green means sent or done and grey means dropped. The next follow-up and owner appear in the queue.
+- **Prepare a meeting** from Meeting scripts. Choose a ticket to switch between Japanese, English and both. Furigana controls the readings. Copy takes the spoken lines only. Team huddles and programme rollups have separate views. Meeting notes links to the sources recorded on the board.
+- **Review a draft** before pasting it into the intended destination. Mark as posted records a message you already posted. It can move the job to Waiting. Undo is available briefly.
+- **Check freshness** by selecting the sync status in the header. Check for changes starts a delivery check. Use the gear for Settings → Connections to reconnect a provider. A saved view can be out of date during an interruption.
+- **Use an assistant** from the selected job, draft or script. Copy brief creates a portable handoff. Opening a desktop assistant can give it access to local project context. Only use an approved destination.
+- **Week** groups meetings, notes, follow-ups and milestones by workday. Open a job directly or check which notes still need review. Suggested days are labelled separately from deadlines.
+- **Open Full desk** for the original views and advanced delivery controls.
+
+### Delivery desk
+
+The original delivery workflow keeps My Work and What I Say together. It
+checks Asana, Slack, Calendar and meeting notes, drafts replies for review,
+and keeps every job on one permanent number until it closes. The following
+sections describe that workflow and its original Mac setup.
 
 ![DANDORI desk: morning brief, weekly strip, and numbered to-do list](.github/DANDORI.png)
 

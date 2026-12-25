@@ -1,0 +1,96 @@
+name: Desktop smoke
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "LICENSE"
+      - "core/**"
+      - "desktop/**"
+      - "packaging/**"
+      - "tests/**"
+      - ".github/workflows/desktop.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check native UI and Rust board reader
+        working-directory: desktop
+        run: |
+          npx --yes --package typescript@5.9.3 tsc -p .
+          git diff --exit-code -- ui/desk.js
+          cargo test --locked
+          cargo build --locked
+          cargo test --locked --manifest-path engine/Cargo.toml --target-dir target
+          cargo build --release --locked --manifest-path engine/Cargo.toml --target-dir target
+          cargo test --locked --manifest-path vault/Cargo.toml --target-dir target
+          cargo build --release --locked --manifest-path vault/Cargo.toml --target-dir target
+      - name: Isolated desktop build dependencies
+        run: python -m pip install pyinstaller==6.19.0 tzdata cryptography
+      - name: Storage and process boundaries
+        env:
+          DANDORI_CI_CREDENTIAL_TEST: "1"
+        run: |
+          python tests/portable.py
+          python desktop/verify_vault.py desktop/target/release
+      - name: Workspace and ticket interactions
+        run: |
+          node tests/workspace_ui.js
+          node tests/ticket_ui.js
+      - name: Connector fixtures
+        run: |
+          python tests/connectors_test.py
+          python tests/connector_auth_test.py
+          python tests/workspace_transfer.py
+          python tests/workspace_test.py
+          python desktop/verify_store.py desktop/target/release/dandori-store
+          python desktop/verify_assistant.py desktop/target/release/dandori-store
+          python desktop/verify_calendar.py desktop/target/release/dandori-store
+          python desktop/verify_protocol.py desktop/target/release/dandori-store
+          python desktop/verify_merge.py desktop/target/release/dandori-store
+          python desktop/verify_oauth.py desktop/target/release/dandori-store
+          python desktop/verify_transport.py desktop/target/release/dandori-store
+          python desktop/verify_freshness.py desktop/target/release/dandori-store
+          python desktop/verify_http.py desktop/target/release/dandori-store
+          python desktop/verify_runtime.py desktop/target/release/dandori-store
+          python tests/performance_delta.py
+          python tests/workspace_ai_test.py
+          python tests/connector_scout_test.py
+          python tests/windows_msix.py
+          python tests/release_updates_test.py
+      - name: Verify managed Mac installation and rollback in disposable homes
+        if: runner.os == 'macOS'
+        run: |
+          python desktop/verify_install.py
+          python desktop/verify_public_release.py
+          python desktop/verify_release_mac.py
+      - name: Assemble the native app and test worker isolation, relaunch and recovery
+        run: python desktop/package.py --output dist/native-ci
+      - name: Encrypted transfer through the native Mac application
+        if: runner.os == 'macOS'
+        run: python desktop/verify_transfer.py desktop/target/release/dandori-store --app "dist/native-ci/DANDORI Preview.app"
+      - name: Encrypted transfer through the native Windows worker
+        if: runner.os == 'Windows'
+        run: python desktop/verify_transfer.py desktop/target/release/dandori-store
+      - name: Freeze, smoke test and validate unsigned MSIX locally
+        if: runner.os == 'Windows'
+        run: >-
+          python packaging/windows_msix.py --pack-only
+          --publisher "CN=DANDORI CI" --display-publisher "DANDORI CI"
+          --base-url https://updates.example.org/dandori/ --output dist/msix-ci

@@ -1,0 +1,98 @@
+/* Also embedded in the offline Lab. Keep palette names consistent with the
+   desk and the select in Settings. The page requests artwork only on demand. */
+:root[data-theme=plain]{
+  --bg:#eef0f4;--fg:#1e2c40;--paper:#fff;--line:#d9dfe7;--tint:#e6eef9;
+  --muted:#505f74;--accent:#155695;--mast:#0d1524;
+}
+:root[data-theme=kraken]{
+  --bg:#f5ece2;--fg:#321d37;--paper:#fffcf8;--line:#e5d6cb;--tint:#fde7f2;
+  --muted:#66536a;--accent:#a51361;--mast:#29162f;--accent-line:#df1d80;
+  --primary:#4b2e4f;--focus:#bd216f;
+}
+:root[data-theme=ukiyoe]{
+  --bg:#ede5d6;--fg:#1f3144;--paper:#fffcf5;--line:#dcd3c2;--tint:#e5eef3;
+  --muted:#535f6b;--accent:#194d81;--mast:#202d3e;--accent-line:#b76b4a;
+  --primary:#22486b;--focus:#a4371b;
+}
+:root[data-theme=ai]{
+  --bg:#dce5f2;--fg:#142943;--paper:#fbfcfe;--line:#c6d4e6;--tint:#e8effb;
+  --muted:#485e76;--accent:#194f87;--mast:#0a1f3c;--primary:#163d69;
+}
+:root[data-theme=sakura]{
+  --bg:#f7e6ec;--fg:#3b2431;--paper:#fffbfc;--line:#e9cdd7;--tint:#fbeaf2;
+  --muted:#695463;--accent:#8c3554;--mast:#321b29;--accent-line:#d791a9;--primary:#6a3049;
+}
+:root[data-theme=christmas]{
+  --bg:#fcf6ec;--fg:#17392d;--paper:#fff;--line:#e4dece;--tint:#fff0ec;
+  --muted:#51635c;--accent:#9d2236;--mast:#124332;--accent-line:#d7ad5a;
+  --primary:#17392d;--focus:#126c6c;
+}
+:root[data-theme=koke]{
+  --bg:#dde8e0;--fg:#1c3425;--paper:#fbfdfb;--line:#c8dbcf;--tint:#e6f2ea;
+  --muted:#4a6151;--accent:#285937;--mast:#0c1f18;--primary:#204831;
+}
+:root[data-theme=sumi]{
+  --bg:#e0e2e6;--fg:#22262d;--paper:#fcfcfd;--line:#ced1d8;--tint:#eceef2;
+  --muted:#515865;--accent:#343942;--mast:#14161c;
+}
+:root[data-theme=yoru]{
+  color-scheme:dark;
+  --bg:#0e1118;--fg:#eef1f7;--paper:#171b24;--line:#323b4e;--tint:#23324b;
+  --muted:#b3bccd;--accent:#a3caff;--mast:#0a0d13;--primary:#a3caff;--on-primary:#10233b;
+  --warn:#ffcd9b;--alert:#422e1e;--focus:#f9a47f;--shadow:none;
+}
+:root:is([data-theme=plain],[data-theme=kraken],[data-theme=ukiyoe],[data-theme=ai],
+         [data-theme=sakura],[data-theme=christmas],[data-theme=koke],[data-theme=sumi],[data-theme=yoru]){
+  --bar:var(--mast);--on-bar:#fff;--good:#93e6bc;--quiet:var(--muted);
+}
+:root[data-theme=dark]{--good:#90dabd}
+:root[data-theme] header{background:var(--bar,var(--paper));color:var(--on-bar,var(--fg));border-bottom-color:var(--accent-line,var(--mast,var(--line)))}
+:root[data-theme=christmas] header{border-bottom-width:3px}
+
+/* Local prints stay on the paper behind the controls. No scroll listeners,
+   animated layers or overlays on top of the reading surfaces. */
+@media screen{
+  :root:is([data-theme=kraken],[data-theme=ukiyoe],[data-theme=sakura],[data-theme=christmas]) body{
+    isolation:isolate;position:relative;
+  }
+  :root:is([data-theme=kraken],[data-theme=ukiyoe],[data-theme=sakura],[data-theme=christmas]) body::before{
+    content:"";position:absolute;pointer-events:none;z-index:-1;inset:0;background-repeat:no-repeat;
+  }
+  :root[data-theme=kraken] body::before{
+    background-image:var(--k-tent);background-position:calc(100% + 65px) -95px;
+    background-size:clamp(320px,43vw,740px) auto;opacity:.16;
+  }
+  :root[data-theme=kraken] .logo::after{
+    content:"";width:22px;height:21px;margin-left:2px;background:var(--k-mark) center/contain no-repeat;
+  }
+  :root[data-theme=ukiyoe] body::before{
+    background-image:var(--u-print);background-size:cover;background-position:center 30%;
+    mask-image:linear-gradient(90deg,#0004 10%,#0007 60%,#000 82%);opacity:.41;
+  }
+  :root[data-theme=sakura] body::before{
+    background-image:var(--s-branch);background-position:left 45px;
+    background-size:clamp(250px,34vw,540px) auto;opacity:.62;transform:scaleX(-1);
+  }
+  :root[data-theme=christmas] body::before{
+    background-image:var(--fir);background-position:left 57px;background-size:auto clamp(128px,14vw,184px);
+    transform:scaleX(-1);opacity:.78;
+  }
+  :root:is([data-theme=ai],[data-theme=koke],[data-theme=sumi],[data-theme=yoru]) .landscape{
+    display:block;position:absolute;right:0;bottom:0;width:52%;height:100%;opacity:.22;z-index:-1;
+    mask-image:linear-gradient(to right,transparent,#000 55%);
+  }
+  [data-theme=ai] .landscape{filter:hue-rotate(55deg) saturate(.8)}
+  [data-theme=koke] .landscape{filter:hue-rotate(-32deg) saturate(.65)}
+  [data-theme=sumi] .landscape{filter:grayscale(1)}
+  [data-theme=yoru] .landscape>circle{fill:#ffe3ad}
+  [data-theme=yoru] .landscape>path{fill:#375484}
+  [data-theme=yoru] .landscape>path:last-of-type{fill:#243761}
+}
+@media screen and (max-width:760px){
+  :root[data-theme=ukiyoe] body::before{height:390px;opacity:.28;mask-image:linear-gradient(#000,transparent)}
+  :root[data-theme=christmas] body::before{background-position:left 107px;opacity:.38}
+  :root[data-theme=sakura] body::before{background-position:left 85px;opacity:.38}
+}
+@media(forced-colors:active){
+  :root[data-theme] body::before,:root[data-theme] .logo::after,:root[data-theme] .landscape{display:none}
+}

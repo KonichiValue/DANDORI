@@ -36,7 +36,11 @@ import render_path
 import render_week
 import scout
 import settings
+from render import format_day
 from render import (
+    CardCache,
+    card_dependencies,
+    ticket_anchor as anchor,
     revisions,
     asset,
     prefs,
@@ -80,13 +84,6 @@ from render import (
     when_words,
 )
 
-
-
-def anchor(ref: str) -> str:
-    """A stable URL-safe id for a mostly-Japanese tag."""
-    ascii_part = re.sub(r"[^0-9A-Za-z]+", "", ref)
-    digest = hashlib.md5(ref.encode("utf-8")).hexdigest()[:6]
-    return f"t-{ascii_part}{digest}" if ascii_part else f"t-{digest}"
 
 
 GROUPS = {"todo": "mine", "hold": "blocked", "waiting": "theirs"}
@@ -1036,7 +1033,7 @@ def checked_status(data: dict) -> tuple[str, str]:
     now = settings.now()
     mins = max(0.0, (now - then).total_seconds() / 60.0)
     same_day = then.date() == now.date()
-    when = then.strftime("%H:%M") if same_day else then.strftime("%-d %b %H:%M")
+    when = then.strftime("%H:%M") if same_day else format_day(then, "%-d %b %H:%M")
     if mins >= 240 or (not same_day and mins >= 60):
         return f"Stale · checked {when}", "warn"
     if mins >= (settings.auto_sweep_mins() or 40) + 5:
@@ -1384,20 +1381,32 @@ def move_views(data: dict, ticket: dict, offset: int) -> dict:
     }
 
 
-def render(data: dict, *, live: dict | None = None) -> str:
+def render(data: dict, *, live: dict | None = None, fragments_only: bool = False,
+           cache: CardCache | None = None, previous: dict | None = None) -> str:
     # The initial page and incremental responses share exactly one render.
     # A browser can skip any number of revisions and still request just the
     # fragments it lacks. No per-browser cache or event replay is needed.
     parts: dict = {}
 
     def part(name: str, html: str) -> str:
-        rev = hashlib.blake2s(html.encode(), digest_size=10).hexdigest()
+        # The per-ticket cache returns the very same string on a hit. Reuse
+        # its revision without encoding and hashing every draft a second time.
+        last = previous and previous.get(name)
+        if last and last[1] is html:
+            rev = last[0]
+        else:
+            rev = hashlib.blake2s(html.encode(), digest_size=10).hexdigest()
         parts[name] = (rev, html)
+        if fragments_only:
+            return ""
         return f'<div data-part="{esc(name)}" data-rev="{rev}">{html}</div>'
 
     today = settings.now().date()
-    pretty = today.strftime("%a %-d %b")
-    people.load(data)
+    pretty = format_day(today, "%a %-d %b")
+    if cache is None:
+        people.load(data)
+    else:
+        cache.start(data, today)
     item_index = index_items(data.get("tickets", []))
     tickets = ordered_tickets(data, item_index)
     # "Raise at the onsite" and "Raise at standup" are different instructions,
@@ -1415,11 +1424,14 @@ def render(data: dict, *, live: dict | None = None) -> str:
         for t in groups["live"] + groups["clear"]
     }
 
-    def cards_for(rows: list[dict]) -> str:
-        return "".join(
-            render_ticket(t, refs[t.get("ref", "")], raise_label, soon, item_index, data.get("checked_at"))
-            for t in rows
-        )
+    def card_for(t: dict) -> str:
+        ident = refs[t.get("ref", "")]
+        checked = data.get("checked_at")
+        args = (t, ident, raise_label, soon, item_index, checked)
+        if cache is None:
+            return render_ticket(*args)
+        inputs = (t, soon, card_dependencies(t, item_index), post_update(t, checked))
+        return cache.card(ident, inputs, render_ticket, *args)
 
     cards = ""
     # Closed on both sides is finished: desk.md and the finder still have it.
@@ -1435,7 +1447,7 @@ def render(data: dict, *, live: dict | None = None) -> str:
     <details class="tk-fold" data-remember="tk-{key}">
       <summary>{esc(title)} <span class="n">{len(groups[key])}</span>
       <span class="q">{esc(why)}</span><span class="fold-hint"></span></summary>
-      {cards_for(groups[key])}
+      {"".join(card_for(t) for t in groups[key])}
     </details>"""
 
     mine = sum(
@@ -1478,11 +1490,44 @@ def render(data: dict, *, live: dict | None = None) -> str:
     tabs = view_tabs(mine, has_script, script_session(data))
     directory = people_json(data)
     search = finder_index([t for t in tickets if ticket_group(t) != "closed"], refs)
+    desk_parts = f"""
+    {part("jump", jump_bar(tickets, refs, True))}
+    {part("brief", render_brief.render(data, refs))}
+    {part("milestone", render_milestone.render(data, refs))}
+    {part("priority", render_prioritize.render(data, refs))}
+    {part("week", render_week.render(data, tickets, refs))}
+    {part("track", render_track(tickets, refs, soon))}
+    {part("tickets", '<span id="tickets"></span>')}
+    {"".join(part(refs[t.get("ref", "")], card_for(t)) for t in groups["live"])}
+    {part("clear", cards)}
+    {part("gaps", gap_block)}
+    {part("directory", directory)}
+    {part("index", search)}"""
+    speaking_parts = render_standup.render(data, refs, built, stale, part=part, cache=cache)
+    if cache is not None:
+        cache.finish()
+    # Which items are closed right now. The page remembers this set, so when
+    # `./tick.py 45` in a terminal reloads it, the page can tell which number
+    # just fell rather than only that something did.
+    shut = ",".join(
+        sorted(
+            str(i.get("id"))
+            for t in tickets
+            for i in t.get("items", [])
+            if state_of(i)["closed"]
+        )
+    )
+    if live is not None:
+        live.update(parts=parts, tabs=tabs, meets=meets_today(), meeting=meeting, meetingLabel=meeting_label,
+                    date=pretty, closed=shut, prep=prep_label, needsPrep=needs_prep)
+    if fragments_only:
+        return ""
+
     body = f"""
 <header class="top"><div class="top-in">
-  <span class="brand"><img src="/icon-192.png" alt="" data-err-remove="1">
+  <a class="brand" href="{'/workspace' if getattr(settings, 'WORKSPACE_UI', False) else '/'}" title="Open DANDORI"><img src="/icon-192.png" alt="" data-err-remove="1">
   <span class="brand-k" aria-hidden="true"><i class="brand-mark"></i><i class="brand-word"></i></span>
-  <h1>{esc(settings.desk_name())}</h1></span>
+  <h1>{esc(settings.desk_name())}</h1></a>
   {tabs}
   <span class="acts">
     <span class="date">{esc(pretty)}</span>
@@ -1497,21 +1542,10 @@ def render(data: dict, *, live: dict | None = None) -> str:
 </div></header>
 <div class="wrap" id="top">
   <div id="view-desk" role="tabpanel">
-    {part("jump", jump_bar(tickets, refs, True))}
-    {part("brief", render_brief.render(data, refs))}
-    {part("milestone", render_milestone.render(data, refs))}
-    {part("priority", render_prioritize.render(data, refs))}
-    {part("week", render_week.render(data, tickets, refs))}
-    {part("track", render_track(tickets, refs, soon))}
-    {part("tickets", '<span id="tickets"></span>')}
-    {"".join(part(refs[t.get("ref", "")], cards_for([t])) for t in groups["live"])}
-    {part("clear", cards)}
-    {part("gaps", gap_block)}
-    {part("directory", directory)}
-    {part("index", search)}
+    {desk_parts}
   </div>
   <div id="view-standup" role="tabpanel">
-    {part("speaking", render_standup.render(data, refs, built, stale))}
+    {speaking_parts}
   </div>
 </div>
 {finder()}
@@ -1539,20 +1573,6 @@ def render(data: dict, *, live: dict | None = None) -> str:
 </dialog>
 {render_dialogs.help_dialog()}
 {render_dialogs.settings_dialog()}"""
-    # Which items are closed right now. The page remembers this set, so when
-    # `./tick.py 45` in a terminal reloads it, the page can tell which number
-    # just fell rather than only that something did.
-    shut = ",".join(
-        sorted(
-            str(i.get("id"))
-            for t in tickets
-            for i in t.get("items", [])
-            if state_of(i)["closed"]
-        )
-    )
-    if live is not None:
-        live.update(parts=parts, tabs=tabs, meets=meets_today(), meeting=meeting, meetingLabel=meeting_label,
-                    date=pretty, closed=shut, prep=prep_label, needsPrep=needs_prep)
     return shell(
         settings.desk_name(),
         body,

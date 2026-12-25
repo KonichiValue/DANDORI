@@ -232,14 +232,43 @@
   }
   if (changed) changed.addEventListener("click", function () { reloadKeepingPlace(); });
 
+  if (window.crypto && window.crypto.randomUUID) {
+    var updateTab = window.crypto.randomUUID(), holdingUpdate = false;
+    function reportDraft(clear) {
+      var pending = !clear && ([].slice.call(document.querySelectorAll(".ask textarea,.qe-in"))
+        .some(function (input) { return input.value.trim(); }) || !!document.querySelector(".ask-imgs:not([hidden])"));
+      if (pending === holdingUpdate) return;
+      holdingUpdate = pending;
+      fetch("/api/updates", {method:"POST", headers:authHeaders({"Content-Type":"application/json"}),
+        body:JSON.stringify({action:"editor",tab:updateTab,dirty:pending}),keepalive:true})
+        .catch(function(){holdingUpdate = !pending;});
+    }
+    document.addEventListener("input", function () {reportDraft(false);});
+    window.addEventListener("pagehide", function () {reportDraft(true);});
+    window.addEventListener("pageshow", function () {reportDraft(false);});
+    setInterval(function () { if (holdingUpdate) reportDraft(false); }, 3000);
+  }
+  function scrolling() {
+    return window.deskPlace && window.deskPlace.scrolling && window.deskPlace.scrolling();
+  }
+  if (window.dandoriUpdater) {
+    var stoppingForUpdate = false;
+    window.addEventListener("dandori-update-ready", function () {
+      if (stoppingForUpdate || !safeToReload()) return;
+      stoppingForUpdate = true;
+      fetch("/api/desktop/quit", {method:"POST", headers:authHeaders({"Content-Type":"application/json"}),
+        body:JSON.stringify({action:"quit"})})
+        .then(function (r) { if (!r.ok) stoppingForUpdate = false; })
+        .catch(function () { stoppingForUpdate = false; });
+    });
+  }
   function safeToReload() {
-    // Everything else survives a reload: the open tab is in sessionStorage, the
-    // folds are in localStorage, the browser puts the scroll back. Half a
-    // sentence in a composer does not, so that is the one thing worth stopping
-    // for. Losing what the owner was typing to a helpful refresh would be worse than
-    // the staleness it fixes.
+    // A restart can coincide with momentum, selecting a quote, or composing
+    // the first character in an otherwise empty reply field.
+    var selection = window.getSelection && window.getSelection();
+    if (scrolling() || (selection && !selection.isCollapsed)) return false;
     var half = [].slice.call(document.querySelectorAll(".ask textarea,.qe-in"))
-      .some(function (t) { return t.value.trim(); })
+      .some(function (t) { return t === document.activeElement || t.value.trim(); })
       || !!document.querySelector(".ask-imgs:not([hidden])");
     // The reply line under an answer is always there, so only an open box at
     // the foot of a card counts as open: an empty reply line is not theirs.
@@ -261,6 +290,14 @@
   // suspended tab can reconcile in one round trip. Never replace a live editor.
   var updating = false, held = null, patchFailures = 0, displayError = "";
   function protectedPart(el) {
+    // A highlighted quote may be heading for the clipboard or Ask. Keep that
+    // range intact even when it crosses two cards and neither has an editor.
+    var selection = window.getSelection && window.getSelection();
+    if (selection && !selection.isCollapsed) {
+      for (var i = 0; i < selection.rangeCount; i++) {
+        if (selection.getRangeAt(i).intersectsNode(el)) return true;
+      }
+    }
     return el && (el.querySelector(".ask-box:not([hidden]),.qe-slot:not([hidden]),.ask-imgs:not([hidden]),.ai-menu") ||
       [].some.call(el.querySelectorAll("textarea"), function (t) { return t.value.trim() || t === document.activeElement; }));
   }
@@ -268,28 +305,38 @@
     var desk = document.getElementById("view-desk"), speech = document.getElementById("view-standup");
     var current = new Map(), waiting = [];
     document.querySelectorAll("[data-part]").forEach(function (el) { current.set(el.dataset.part, el); });
-    var place = window.deskPlace && window.deskPlace.take();
+    var place = null, modified = false, applied = {};
+    function beforeChange() {
+      if (!modified && window.deskPlace) place = window.deskPlace.take();
+      modified = true;
+    }
     var wanted = new Set(data.order);
     current.forEach(function (el, name) {
       if (wanted.has(name)) return;
       if (protectedPart(el)) waiting.push(el);
-      else el.remove();
+      else { beforeChange(); el.remove(); }
     });
-    var cursor = desk.firstElementChild;
+    var cursor = desk.firstElementChild, speakingCursor = speech.firstElementChild;
     data.order.forEach(function (name) {
-      var el = current.get(name), pair = data.parts[name], speaking = name === "speaking";
+      var el = current.get(name), pair = data.parts[name];
+      var speaking = name === "speaking" || name.startsWith("speaking-");
+      var next = speaking ? speakingCursor : cursor;
       if (!el) {
         if (!pair) throw new Error("Missing board section");
         el = document.createElement("div");
         el.dataset.part = name;
       }
       var replace = pair && el.dataset.rev !== pair[0];
-      if ((replace || (!speaking && cursor !== el)) && protectedPart(el)) {
+      if ((replace || next !== el) && protectedPart(el)) {
         waiting.push(el);
       } else {
-        if (speaking && !el.parentNode) speech.appendChild(el);
-        if (!speaking && cursor !== el) desk.insertBefore(el, cursor);
+        if (next !== el) {
+          beforeChange();
+          (speaking ? speech : desk).insertBefore(el, next);
+        }
         if (replace) {
+          beforeChange();
+          applied[name] = pair;
           var week = name === "week" && document.getElementById("week");
           var offset = week && Number(week.dataset.offset);
           el.innerHTML = pair[1];
@@ -302,9 +349,10 @@
           if (offset && data.weekOffset !== offset) weekTo(offset, true);
         }
       }
-      if (!speaking) cursor = el.nextElementSibling;
+      if (speaking) speakingCursor = el.nextElementSibling;
+      else cursor = el.nextElementSibling;
     });
-    if (data.parts.directory) PEOPLE = null;
+    if (applied.directory) PEOPLE = null;
     if (data.meets) meets = JSON.parse(data.meets);
     if (data.tabs) {
       var nav = document.createElement("div");
@@ -326,16 +374,17 @@
     document.body.dataset.stamp = data.stamp;
     drawnBoard = data.board;
     drawnFrom = data.stamp;
-    held = waiting.length ? {data: data, nodes: waiting} : null;
-    if (window.deskUpdated) window.deskUpdated(data.parts);
+    held = waiting.length ? {data: data, nodes: waiting, navigation: weekRequest} : null;
+    if (window.deskUpdated) window.deskUpdated(applied);
     meetMark();
-    if (window.deskPlace) window.deskPlace.put(place);
+    if (modified && window.deskPlace) window.deskPlace.put(place);
     if (changed) changed.hidden = true;
   }
   function requestParts() {
     if (updating || ticking() || navigatingWeek) return;
     updating = true;
     var known = {}, base = drawnFrom, navigation = weekRequest, generation = localEdits;
+    var requested = (lastStatusSnap || {}).stamp;
     var week = document.getElementById("week");
     if (week && Number(week.dataset.offset)) known._weekOffset = Number(week.dataset.offset);
     document.querySelectorAll("[data-part]").forEach(function (el) { known[el.dataset.part] = el.dataset.rev; });
@@ -348,6 +397,9 @@
     }).then(async function (data) {
       if (!data.retry && window.deskPlace && window.deskPlace.whenStill) await window.deskPlace.whenStill();
       updating = false;
+      var latest = (lastStatusSnap || {}).stamp;
+      // The board may have moved again during a long gesture or tab suspension.
+      if (latest && latest !== requested && latest !== data.stamp) { later(100); return; }
       if (ticking() || base !== drawnFrom || data.retry || navigation !== weekRequest ||
           generation !== localEdits) { later(500); return; }
       applyParts(data);
@@ -384,8 +436,13 @@
     if (!restarted && s.live_parts && document.readyState === "loading") return false;
     if (!restarted && s.live_parts && document.getElementById("view-desk")) {
       if (moved || localEdits !== verifiedEdits) requestParts();
-      else if (held && !ticking() && held.data.stamp === drawnFrom &&
-               held.nodes.some(function (el) { return !protectedPart(el); })) applyParts(held.data);
+      else if (held && !updating && !navigatingWeek && !ticking() && held.data.stamp === drawnFrom &&
+               !scrolling() &&
+               held.nodes.some(function (el) { return !protectedPart(el); })) {
+        // Never restore an old selected week from an editor-delayed patch.
+        if (held.navigation !== weekRequest) requestParts();
+        else applyParts(held.data);
+      }
       return false;
     }
     if (!restarted && !moved) return false;
@@ -418,6 +475,33 @@
     return false;
   }
 
+  // One passive subscription per visible desk. A wake-up only asks for
+  // status. The normal revision comparison still protects edits and scroll.
+  var watchingDesk = false, retryWatchAt = 0;
+  function watchDesk(s) {
+    if (document.hidden || !Number.isSafeInteger(s.desk_cursor) ||
+        !document.getElementById("view-desk") || Date.now() < retryWatchAt) return false;
+    if (watchingDesk) return true;
+    watchingDesk = true;
+    fetch("/api/desk/watch", {
+      method: "POST", headers: authHeaders({"Content-Type": "application/json"}),
+      body: JSON.stringify({after: s.desk_cursor}), signal: requestDeadline(20000)
+    }).then(function (r) {
+      if (!r.ok) throw new Error("Periodic checks");
+      return r.json();
+    }).then(function (event) {
+      watchingDesk = false;
+      if (document.hidden) return;
+      if (event.changed) later(40);
+      else watchDesk(lastStatusSnap || s);
+    }).catch(function () {
+      watchingDesk = false;
+      retryWatchAt = Date.now() + 30000;
+      if (!document.hidden) later(1000);
+    });
+    return true;
+  }
+
   var polling = false;
   var pollErrors = 0;
   function poll() {
@@ -439,6 +523,10 @@
       var finished = lastStatusSnap && lastStatusSnap.state === "running" && s.state !== "running";
       var newCheck = lastStatusSnap && s.checked_epoch && s.checked_epoch !== lastStatusSnap.checked_epoch;
       syncPopoverConnections(s);
+      if (deferredThreads.size && safeToReload()) {
+        deferredThreads.forEach(function (ref) { redraw(ref); });
+        deferredThreads.clear();
+      }
       if (syncPop && !syncPop.hidden && (finished || (newCheck && s.state !== "running"))) loadActivity();
       if (s.state === "idle" && s.sync_label) s.message = s.sync_label;
       if (s.state !== "signing_in" && s.state !== "needs_login") {
@@ -574,7 +662,8 @@
       } else {
         say(s.sync_label || s.message || "Waiting for first check", s.sync_tone === "warn" ? "warn" : "");
       }
-      later(2500);
+      var watching = watchDesk(s);
+      later(watching && !held && !displayError && !ticking() && (!syncPop || syncPop.hidden) ? 8000 : 2500);
     }).catch(function () {
       polling = false;
       if (++pollErrors < 3) { later(2000); return; }
@@ -661,10 +750,21 @@
       var info = document.getElementById("sp-coverage");
       var coverage = (verified ? "Last verified " + verified : "No complete check yet") +
         (s.watching_notes && autoMins && s.in_hours ? " · Watching for meeting notes" : "");
+      if (s.notes_pending) {
+        coverage += " · " + s.notes_pending + (s.notes_pending === 1 ? " meeting note" : " meeting notes") +
+          " found, awaiting board update";
+      }
       if (info && s.cal_checked_at) {
         var verifiedCal = new Date(s.cal_checked_at);
         if (!isNaN(verifiedCal)) coverage += " · Calendar checked " +
           verifiedCal.toLocaleString([], {hour:"2-digit",minute:"2-digit"});
+      }
+      if (s.cal_next && autoMins) {
+        var checkTime = new Date(s.cal_next * 1000);
+        var today = checkTime.toDateString() === new Date().toDateString();
+        coverage += s.cal_next <= Date.now()/1000 ? " · Calendar check due" :
+          " · Next calendar check around " + checkTime.toLocaleString([], today ?
+            {hour:"2-digit",minute:"2-digit"} : {weekday:"short",hour:"2-digit",minute:"2-digit"});
       }
       updateText(info, coverage);
       var change = document.getElementById("sp-change");
@@ -1094,20 +1194,19 @@
     });
   });
 
-  // An answer landed. Put it into the card it was asked from, in place, and
-  // keep whatever the owner was reading where it was on screen. A reload did the
-  // same job and dropped them somewhere else on the board, which is what they
-  // asked to stop. If the answer also rewrote the board (a draft changed, an item moved)
-  // that card needs redrawing from the board, and that is a reload.
+  // Let the live comparison deliver answers and board edits in one pass.
+  // A separate thread response could otherwise overwrite a newer card or
+  // replace a reply field while the owner is typing or attaching an image.
   function landed(ids, s) {
     var refs = {};
     ids.forEach(function (id) {
       refs[mine[id].ref] = true;
       delete mine[id];
     });
-    if (s.board && drawnBoard && s.board !== drawnBoard) {
-      say("Answered, and it changed the board");
-      if (!boardMoved(s)) later(2500);
+    var moved = s.board && drawnBoard && s.board !== drawnBoard;
+    if (moved || (s.live_parts && s.stamp && s.stamp !== drawnFrom && document.getElementById("view-desk"))) {
+      say(moved ? "Answered, and it changed the board" : "Answered");
+      if (!boardMoved(s)) later(pending() ? 900 : 2500);
       return;
     }
     say("Answered");
@@ -1133,33 +1232,31 @@
     if (s && s.stamp && !s.live_parts) drawnFrom = s.stamp;
   }
 
-  // One card's conversation, fetched and swapped in. What the owner has typed into a
-  // reply line survives it, and the screen does not move.
-  // One conversation's markup, or null when the server would not draw it.
+  // For older servers, retry protected conversations on the normal poll.
+  // Keep only their identifiers so a delayed retry fetches current markup.
+  var deferredThreads = new Set();
   function thread(ref) {
-    return fetch("/api/thread?ref=" + encodeURIComponent(ref)).then(function (r) {
+    return fetch("/api/thread?ref=" + encodeURIComponent(ref), {signal: requestDeadline(15000)}).then(function (r) {
       return r.ok ? r.text() : null;
     }).catch(function () { return null; });
   }
   function redraw(ref, fresh) {
-    return thread(ref).then(function (html) {
+    var base = drawnFrom;
+    return thread(ref).then(async function (html) {
+      if (window.deskPlace && window.deskPlace.whenStill) await window.deskPlace.whenStill();
+      if (base !== drawnFrom) { deferredThreads.add(ref); return; }
       if (html === null) throw new Error("no thread");
-      var place = window.deskPlace ? window.deskPlace.take() : null;
+      var place, modified = false;
       [].forEach.call(document.querySelectorAll(".ask[data-ask]"), function (box) {
         if (box.dataset.ask !== ref) return;
         var threadEl = box.querySelector(".ask-thread");
         if (!threadEl) return;
-        var kept = {};
-        [].forEach.call(threadEl.querySelectorAll(".fu"), function (fu) {
-          var t = fu.querySelector("textarea");
-          if (t && t.value.trim()) kept[fu.dataset.parent] = t.value;
-        });
+        if (protectedPart(threadEl)) { deferredThreads.add(ref); return; }
+        if (!modified && window.deskPlace) place = window.deskPlace.take();
+        modified = true;
         invalidatePart(threadEl);
         threadEl.innerHTML = html;
-        for (var k in kept) {
-          var back = threadEl.querySelector('.fu[data-parent="' + k + '"] textarea');
-          if (back) back.value = kept[k];
-        }
+        showSends(threadEl);
         (fresh || []).forEach(function (id) {
           var li = threadEl.querySelector('.qa[data-qa="' + id + '"]');
           if (li) li.classList.add("fresh");
@@ -1168,8 +1265,7 @@
         var count = box.querySelector(".ask-n");
         if (count) count.textContent = n + " asked";
       });
-      showSends();
-      if (window.deskPlace) window.deskPlace.put(place);
+      if (modified && window.deskPlace) window.deskPlace.put(place);
     }).catch(function () {
       // No thread to swap in, so fall back to what this used to do: reload,
       // unless the owner is mid-sentence, in which case offer it.
@@ -2652,18 +2748,21 @@
     fetch("/api/week?offset=" + offset, {signal: requestDeadline(10000)}).then(function (r) {
       if (!r.ok) throw new Error("the desk server would not draw that week");
       return r.text();
-    }).then(function (html) {
-      var cur = document.getElementById("week");
+    }).then(async function (html) {
+      if (window.deskPlace && window.deskPlace.whenStill) await window.deskPlace.whenStill();
       if (request !== weekRequest) return;
+      var cur = document.getElementById("week");
       navigatingWeek = false;
       if (!cur) return;
       var t = document.createElement("div");
       t.innerHTML = html.trim();
       if (!t.firstElementChild || t.firstElementChild.id !== "week") throw new Error("Week unavailable");
       var shown = cur.closest("[data-part]");
+      var place = window.deskPlace && window.deskPlace.take();
       cur.replaceWith(t.firstElementChild);
       if (shown) shown.dataset.rev = "";
       meetMark();
+      if (window.deskPlace) window.deskPlace.put(place);
     }).catch(function (err) {
       if (request !== weekRequest) return;
       navigatingWeek = false;
@@ -2926,37 +3025,45 @@
       localEdits++;
     }
   }
-  function swapMoveView(node, html) {
-    var wrap = document.createElement("div");
-    wrap.innerHTML = html.trim();
-    var next = wrap.firstElementChild;
-    if (!next || next.id !== node.id) return false;
-    invalidatePart(node);
-    node.replaceWith(next);
-    if (window.deskRememberFolds) window.deskRememberFolds(next);
-    return true;
-  }
   function syncMove(views, offset) {
     var week = document.getElementById("week");
     var ticket = document.getElementById(views.id);
     var todo = document.getElementById("todo");
     if (!week || !ticket || !todo || Number(week.dataset.offset) !== offset) return false;
-    if (week.classList.contains("week-loading")) return false;
-    if (!swapMoveView(week, views.week)) return false;
+    // Validate the entire move before touching any DOM. Keep the independent
+    // week strip up to date even when an editor holds the ticket and list.
+    var nodes = [week, todo, ticket];
+    if (scrolling() || week.classList.contains("week-loading") || protectedPart(week)) return false;
+    var holdCard = protectedPart(todo) || protectedPart(ticket) || ticket.querySelector(".qa[data-live]");
+    var replacements = [views.week, views.todo, views.ticket].map(function (html) {
+      var wrap = document.createElement("div");
+      wrap.innerHTML = (html || "").trim();
+      return wrap.firstElementChild;
+    });
+    if (replacements.some(function (el, i) { return !el || el.id !== nodes[i].id; })) return false;
+    if (holdCard) { nodes.length = 1; replacements.length = 1; }
+    var place = window.deskPlace && window.deskPlace.take();
+    nodes.forEach(function (node, i) {
+      invalidatePart(node);
+      node.replaceWith(replacements[i]);
+    });
+    replacements.forEach(function (next) {
+      if (window.deskRememberFolds) window.deskRememberFolds(next);
+      showFeet(next);
+      showSends(next);
+    });
     meetMark();
-    // Leave an active editor and its attachments intact. The normal poll
-    // will reconcile the rest once it is safe to replace this card.
-    if (ticket.querySelector(".ask-box:not([hidden]),.qe-slot:not([hidden]),.ask-imgs:not([hidden]),.qa[data-live]") ||
-        [].some.call(ticket.querySelectorAll("textarea"), function (t) { return t.value.trim(); })) return false;
-    if (!swapMoveView(todo, views.todo) || !swapMoveView(ticket, views.ticket)) return false;
+    if (holdCard) {
+      if (window.deskPlace) window.deskPlace.put(place);
+      return false;
+    }
     if (window.deskChoices) window.deskChoices();
     var badge = document.querySelector('.views [data-view="desk"] .badge');
     if (badge) {
       badge.textContent = String(views.mine);
       badge.classList.toggle("quiet", !views.mine);
     }
-    showFeet();
-    showSends();
+    if (window.deskPlace) window.deskPlace.put(place);
     return true;
   }
   function adopt(j) {
@@ -2982,9 +3089,9 @@
         // Never hide a concurrent sweep by claiming its stamp for a partial redraw.
         if (!j.redraw && (!j.previous || j.previous === drawnFrom)) {
           try {
-            if (j.views) syncMove(j.views, body.week);
+            var applied = !j.views || syncMove(j.views, body.week);
             // Reconcile counts, speaking view and any concurrent changes after Undo.
-            if (!(lastStatusSnap || {}).live_parts) adopt(j);
+            if (applied && !(lastStatusSnap || {}).live_parts) adopt(j);
           } catch (err) {
             // The save succeeded. Leave the old stamp for the safe reload.
             if (changed) changed.hidden = false;
@@ -3028,10 +3135,10 @@
   }
   function stepMark(li, list, on) {
     li.classList.toggle("done", on);
-    li.classList.remove("pop");
+    // An entire batch of steps can finish together. Let the browser paint
+    // their animations in one frame without forcing layout for each step.
+    li.classList.toggle("pop", on);
     if (on) {
-      void li.offsetWidth;
-      li.classList.add("pop");
       setTimeout(function () { li.classList.remove("pop"); }, 420);
     }
     stepPaint(list);
@@ -3051,7 +3158,7 @@
     if (!li || !list) return;
     stepMark(li, list, on);
     b.setAttribute("aria-busy", "true");
-    tick(n, "step", "", null, { step: k, off: !on }).then(function (j) {
+    tick(n, "step", "", null, { step: k, off: !on, stepRevision: b.dataset.stepRevision }).then(function (j) {
       b.removeAttribute("aria-busy");
       if (j && j.closed) {
         if (!j.views) mark(n, true, AFTER.done);

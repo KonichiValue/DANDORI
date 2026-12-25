@@ -29,3 +29,15 @@ packaging/icon.icns
 .DS_Store
 __pycache__/
 *.pyc
+
+# Local design explorations. Final artwork is in packaging/.
+/generated_images/
+
+# Native desktop build outputs
+/desktop/target/
+/desktop/gen/
+
+# Generated from the original delivery theme assets
+/desktop/ui/themes.css
+
+/desktop/engine/target/

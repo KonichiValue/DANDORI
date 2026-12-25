@@ -79,8 +79,11 @@ def recall_session(key: str) -> "tuple[str, bool]":
     for f in (home / "sessions").glob("*.json"):
         try:
             info = json.loads(f.read_text(encoding="utf-8"))
-            if info.get("sessionId") == sid:
-                os.kill(int(info.get("pid")), 0)
+            if info.get("sessionId") == sid and os.name != "nt":
+                pid = int(info.get("pid"))
+                if pid <= 0:
+                    continue
+                os.kill(pid, 0)
                 live = True
                 break
         except (OSError, ValueError, TypeError, AttributeError):

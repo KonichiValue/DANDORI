@@ -1,0 +1,589 @@
+// Exercise Today in a synthetic tab. No browser, account, provider or network.
+'use strict';
+const fs=require('node:fs'), path=require('node:path'), vm=require('node:vm');
+const assert=require('node:assert/strict');
+const script=fs.readFileSync(path.join(__dirname,'../core/static/workspace.js'),'utf8');
+const html=fs.readFileSync(path.join(__dirname,'../core/static/workspace.html'),'utf8');
+const elements=new Map(), events={}, calls=[];
+function el(){
+  return {value:'',hidden:false,open:false,dataset:{},children:[],textContent:'',
+    options:[],getBoundingClientRect:()=>({top:0,left:0}),classList:{add(){},remove(){},contains(){return false;}},
+    focus(){},scrollIntoView(){},scrollTop:0,
+    addEventListener(){}, setAttribute(){}, removeAttribute(){},remove(){},
+    append(...children){this.children.push(...children);},
+    insertBefore(child){this.children.push(child);},
+    replaceChildren(...children){this.replaced=(this.replaced||0)+1;this.children=children;},
+    showModal(){this.open=true;}, close(){this.open=false;}};
+}
+for(const match of html.matchAll(/ id="([^"]+)"/g))elements.set(match[1],el());
+const get=id=>{assert.ok(elements.has(id),id);return elements.get(id);};
+const meta=(key,id)=>selector=>({getAttribute:()=>selector.includes('desk-key')?key:id});
+let session='original',fail=false,serverKey='first',response;
+const context={
+  document:{getElementById:get,querySelector:meta('first','original'),querySelectorAll:()=>[],
+    documentElement:el(),createElement:el,createElementNS:el,addEventListener(){},elementFromPoint:()=>null},
+  DOMParser:class {parseFromString(){return {querySelector:meta(serverKey,session)};}},
+  crypto:{randomUUID:()=> 'sample-editor-id'},location:{hash:''},window:{innerWidth:900,DandoriTicket:()=>({clear(){}})},
+  matchMedia:()=>({addEventListener(){}}),addEventListener:(n,fn)=>{events[n]=fn;},
+  AbortController,setTimeout(){},clearTimeout(){},console,
+  async fetch(url,request){
+    const body=request.body&&JSON.parse(request.body);
+    if(body?.action==='detail'){
+      const r=response.items?.find(i=>i.id===body.id);
+      return {ok:true,json:async()=>({...r,note:''})};
+    }
+    calls.push([url,body,request.headers?.['X-Desk-Key']]);
+    if(url==='/workspace'){
+      if(fail)throw Error('offline');
+      return {ok:true,text:async()=>''};
+    }
+    if(request.headers['X-Desk-Key']!==serverKey)return {status:403,json:async()=>({error:'bad key'})};
+    return {status:200,ok:true,json:async()=>response};
+  }
+};
+const source={id:'demo.chat',label:'Chat',account:'demo',feature:'chat',generation:'1',due:200,checked:98};
+const item={id:1,seq:1,edit:0,revision:'v1',seen:1,source:source.id,title:'First',summary:''};
+response={seq:1,now:100,rev:1,prefs:{theme:'desk',interval:5},deskTheme:'christmas',reset:true,sources:[source],
+  items:[item],seen:[],removed:[],legacy:true,legacyCheck:'Changes pending',legacyWarning:true};
+async function run(){
+  vm.runInNewContext(script,context);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(context.document.documentElement.dataset.theme,'christmas');
+  assert.equal(get('themeArt').href,'/workspace-art/christmas.css');
+  assert.equal(get('problem').hidden,true);
+  assert.equal(get('health').className,'warn');
+  const card=get('items').children[0], before=get('coverage').children[0];
+  assert.match(before.textContent,/Checked/);
+  assert.equal(get('coverage').children[1].className,'warn');
+  assert.equal(card.children[1].children[0].textContent,'First');
+  response={same:true,deskTheme:'sakura',now:101,legacyCheck:'Changes pending',legacyWarning:true};
+  await events.online();
+  assert.equal(get('coverage').children[0],before);
+  assert.equal(card.replaced,1);
+  assert.equal(context.document.documentElement.dataset.theme,'sakura');
+  assert.equal(get('themeArt').href,'/workspace-art/sakura.css');
+  get('title').value='日本語の入力中';
+  serverKey='second';
+  response={seq:2,now:110,rev:1,prefs:{theme:'system',interval:5},reset:true,sources:[source],
+    items:[{...item,seq:2,title:'Updated'}],seen:[],removed:[],legacy:true,legacyCheck:'Checked'};
+  await events.online();
+  assert.equal(get('problem').hidden,true);
+  assert.equal(get('title').value,'日本語の入力中');
+  assert.equal(get('items').children[0],card);
+  assert.equal(card.children[1].children[0].textContent,'Updated');
+  assert.equal(calls.at(-1)[1].after,0);
+  assert.equal(calls.at(-1)[2],'second');
+  assert.equal(get('health').className,'');
+  const stable=get('coverage').children[0];
+  response={same:true,now:400,legacyCheck:'Last update failed',legacyWarning:true};
+  await events.online();
+  assert.equal(get('coverage').children[0],stable);
+  assert.match(stable.textContent,/Behind schedule/);
+  assert.equal(stable.className,'warn');
+  assert.equal(get('health').className,'warn');
+  assert.equal(get('title').value,'日本語の入力中');
+  const notes={...source,id:'demo.notes',feature:'meetings',label:'Notes',checked:402,due:700};
+  response={seq:4,now:405,rev:1,prefs:{theme:'system',interval:5},reset:true,sources:[source,notes],
+    items:[{...item,seq:2,seen:0,draft_count:1},{...item,id:2,seq:4,source:notes.id,title:'Notes'}],
+    seen:[],removed:[],legacy:true,calendarPlan:{waiting:1,checked:395,next:510}};
+  await events.online();
+  assert.equal(get('meetingTitle').textContent,'New meeting notes');
+  assert.equal(get('newCount').textContent,'2');
+  assert.ok(get('tabs').children.some(tab=>tab.textContent==='Drafts'));
+  const timing=get('coverage').children.find(row=>row.textContent.includes('Awaiting notes'));
+  assert.match(timing.textContent,/1 meeting · Checked .*Next around/);
+  get('meetings').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get('read').textContent,'Mark 1 shown as seen');
+  // A second update arrives while scrolling. It is not on the screen yet.
+  events.scroll();
+  response={seq:5,now:410,rev:1,reset:false,sources:[source,notes],items:[
+    {...item,id:3,seq:5,source:notes.id,title:'Another note'}],seen:[],removed:[]};
+  await events.online();
+  response={same:true,now:411};
+  get('read').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  const reviews=calls.filter(([,body])=>body?.action==='review');
+  assert.equal(reviews.length,1);
+  assert.deepEqual(reviews[0][1],{through:4,ids:[2],action:'review'});
+  serverKey='third';fail=true;
+  await events.online();
+  assert.match(get('problem').textContent,/restart/);
+  session='another';fail=false;
+  await events.online();
+  assert.match(get('problem').textContent,/different workspace/);
+  assert.equal(get('title').value,'日本語の入力中');
+  assert.ok(!calls.some(([,body,key])=>key==='third'||JSON.stringify(body||{}).includes('日本語')));
+  assert.ok(calls.every(([,body])=>!body||['state','editor','review'].includes(body.action)));
+  console.log('Today passed · quiet sync, restart, offline recovery, workspace isolation, draft continuity');
+}
+async function nativeWake(legacy=false){
+  serverKey='first';
+  for(const id of elements.keys())elements.set(id,el());
+  const timers=new Map();
+  const observer={...context,setTimeout(fn,ms){timers.set(ms,fn);return ms;},clearTimeout(ms){timers.delete(ms);}};
+  response={seq:9,now:300,rev:1,storage:'rust',legacy,deliveryCursor:6,prefs:{theme:'system',interval:5},reset:true,
+    sources:[source],items:[{...item,seq:9}],seen:[],removed:[]};
+  vm.runInNewContext(script,observer);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(timers.has(3500),false);
+  const watch=timers.get(100);
+  response={changed:true};
+  await watch();
+  assert.equal(calls.at(-1)[0],'/api/workspace/watch');
+  assert.equal(calls.at(-1)[1].after,9);
+  assert.equal(calls.at(-1)[1].delivery,6);
+  response={seq:10,now:301,rev:1,sources:[source],items:[{...item,seq:10,title:'Arrived'}],removed:[],seen:[]};
+  await timers.get(0)();
+  assert.equal(calls.at(-1)[1].after,9);
+  assert.equal(get('items').children[0].children[1].children[0].textContent,'Arrived');
+  observer.fetch=async()=>{throw Error('offline');};
+  await timers.get(100)();
+  assert.ok(timers.has(3500));
+  console.log('Native Today passed · commit wake, incremental fetch and timer recovery');
+}
+async function protectDraft(){
+  serverKey='first';session='original';
+  for(const id of elements.keys())elements.set(id,el());
+  response={seq:1,now:100,rev:1,prefs:{theme:'system',interval:5,ai:'chatgpt'},reset:true,
+    sources:[source],items:[item],seen:[],removed:[]};
+  vm.runInNewContext(script,context);
+  await new Promise(resolve=>setImmediate(resolve));
+  get('packet').value='My edited handoff';
+  get('packet').dataset.changed='1';
+  get('note').value='My note';
+  response={...response,seq:2,items:[{...item,seq:2,revision:'v2',title:'New evidence'}]};
+  await events.online();
+  assert.equal(get('outdated').hidden,false);
+  assert.equal(get('transfer').hidden,true);
+  assert.equal(get('previousText').value,'My edited handoff');
+  get('compare').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get('note').value,'My note');
+  assert.equal(get('previousText').value,'My edited handoff');
+  assert.equal(get('headline').textContent,'New evidence');
+  assert.ok(!calls.some(([,body])=>JSON.stringify(body||{}).includes('My edited handoff')));
+  console.log('Today passed · incoming evidence preserves note and previous handoff');
+}
+async function weekNavigation(){
+  const selected=[];
+  let reads=0;
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  for(const id of elements.keys())elements.set(id,el());
+  const test={...context,location:{hash:'#week'},window:{innerWidth:900,DandoriTicket:()=>({
+    clear(){},index:async revision=>({revision,tickets:[],sessions:[],milestones:[]}),
+    show:async options=>selected.push(options.day.date)
+  })}};
+  response={seq:1,now:300,rev:1,legacy:true,prefs:{theme:'system',interval:5},reset:true,
+    deliveryRevision:'v1',calendarPlan:{checked:200},today:'2026-12-24',items:[],sources:[],removed:[],seen:[]};
+  test.fetch=async(url,req)=>{
+    const {action,revision}=JSON.parse(req.body);
+    if(action==='delivery'){
+      reads++;
+      const days=[21,22,23,24,25].map(d=>({date:'2026-12-'+d,jobs:[],
+        events:d===24?[{end:'1970-01-01T00:10:00Z',title:'Review',work:true}]:[]}));
+      return {ok:true,json:async()=>({days,revision,calendar:true,offDays:['2026-12-25']})};
+    }
+    return {ok:true,json:async()=>response};
+  };
+  vm.runInNewContext(script,test);
+  await tick();
+  assert.equal(selected.at(-1),'2026-12-24');
+  const friday=get('items').children[4];
+  assert.match(friday.children[0].textContent,/Out of office/);
+  friday.onclick();
+  await tick();
+  assert.equal(selected.at(-1),'2026-12-25');
+  response={...response,same:true,reset:false,now:500};
+  await events.online();
+  assert.equal(reads,1,'A quiet check should not recalculate the week');
+  response.now=610;
+  await events.online();
+  assert.equal(reads,2,'Meeting end should expire the join link');
+  response.deliveryRevision='v2';
+  await events.online();
+  assert.equal(reads,3);
+  assert.equal(selected.at(-1),'2026-12-25','Keep the selected day after a board edit');
+  response.calendarPlan={checked:620};
+  await events.online();
+  assert.equal(reads,4,'Refresh for a new calendar receipt');
+  console.log('Week passed · time off, quiet checks, meeting end, selection and calendar updates');
+}
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+
+function syntheticTab(fetch,options={}){
+  for(const id of elements.keys())elements.set(id,el());
+  const timers=new Map(), listeners={};
+  let serial=0;
+  const tab={...context,fetch,AbortSignal,URL,
+    Option:class{constructor(label,value){this.textContent=label;this.value=value;}},
+    document:{...context.document,hidden:false,addEventListener:(name,fn)=>listeners[name]=fn},
+    addEventListener:(name,fn)=>listeners[name]=fn,
+    setTimeout(fn,ms){timers.set(++serial,{fn,ms});return serial;},
+    clearTimeout(id){timers.delete(id);},
+    ...options};
+  function advance(ms){
+    const entry=Array.from(timers).find(([,timer])=>timer.ms===ms);
+    assert.ok(entry,'No timer set for '+ms+'ms');
+    timers.delete(entry[0]);
+    return entry[1].fn();
+  }
+  vm.runInNewContext(script,tab);
+  return {listeners,advance,document:tab.document,timers};
+}
+const reply=(body,status=200)=>({status,ok:status>=200&&status<300,json:async()=>body});
+const snapshot=()=>({seq:9,now:100,rev:1,prefs:{theme:'system',interval:5},
+  reset:true,sources:[source],items:[],seen:[],removed:[]});
+
+async function nativeUpdates(){
+  const signals=[];
+  let quits=0;
+  const {listeners}=syntheticTab(async(url,req)=>{
+    if(url==='/api/desktop/quit'){
+      assert.equal(req.headers['X-Desk-Key'],'first');
+      quits++;
+      return quits===1?reply({error:'Busy'},409):reply({state:'stopping'},202);
+    }
+    if(url==='/api/updates')return reply({version:'2.0.0'});
+    return reply({...snapshot(),desktop:true});
+  },{window:{...context.window,dandoriUpdater:true},location:{hash:'#updates',assign:path=>signals.push(path)}});
+  get('profile').elements={namedItem:()=>({})};
+  await settle();
+  assert.deepEqual(signals,['/_updates/status']);
+  const report=flags=>listeners['dandori-updates']({detail:flags});
+  report(7);
+  assert.equal(get('autoUpdates').checked,true);
+  assert.equal(get('update').disabled,false);
+  assert.equal(get('version').textContent,'2.0.0');
+  get('update').onclick();
+  await settle();
+  get('autoUpdates').checked=false;
+  get('autoUpdates').onchange();
+  get('autoUpdates').checked=true;
+  get('autoUpdates').onchange();
+  assert.deepEqual(signals.slice(1),['/_updates/check','/_updates/disable','/_updates/enable']);
+  report(55);
+  assert.match(get('updateStatus').textContent,/background service together/);
+  report(9);
+  assert.match(get('updateStatus').textContent,/Restart paused/);
+  const restart=listeners['dandori-update-ready'];
+  get('title').value='Unfinished task';
+  await restart();
+  assert.equal(quits,0);
+  get('title').value='';
+  await restart();
+  await Promise.all([restart(),restart()]);
+  await restart();
+  assert.equal(quits,2,'Retry when safe and never quit twice');
+  console.log('Signed updates passed · settings, managed service, drafts and restart coordination');
+}
+
+async function receipts(){
+  let current={...snapshot(),sources:[{...source,checked:null}]};
+  const {listeners}=syntheticTab(async()=>reply(current));
+  get('preferences').open=true;
+  await settle();
+  const account=get('accounts').children[0],coverage=get('coverage').children[0];
+  const check=account.children[3].children[0];
+  assert.match(get('health').textContent,/awaiting first check/);
+  assert.match(account.children[2].textContent,/Never checked/);
+  assert.doesNotMatch(account.children[2].textContent,/Checked/);
+  assert.match(coverage.textContent,/Never checked/);
+  current={...snapshot(),sources:[{...source,checked:null,expires:250}]};
+  await listeners.online();
+  assert.equal(get('accounts').children[0],account);
+  assert.equal(check.disabled,true);
+  assert.match(coverage.textContent,/First check in progress/);
+  current={...snapshot(),sources:[{...source,error:'rate_limit',retry:230,due:220}]};
+  await listeners.online();
+  assert.equal(check.disabled,true);
+  assert.match(coverage.textContent,/Provider delayed.*Checked.*Next around/);
+  assert.equal(get('health').className,'warn');
+  current={...snapshot(),sources:[{...source,error:'auth',blocked:true,checked:null}]};
+  await listeners.online();
+  assert.match(coverage.textContent,/Sign in again.*Never checked/);
+  assert.doesNotMatch(coverage.textContent,/Next around|Due now/);
+  current=snapshot();
+  await listeners.online();
+  assert.equal(check.disabled,false);
+  assert.equal(account.children[3].children[0],check);
+  assert.equal(get('health').className,'');
+  const prior=coverage.textContent;
+  current={...snapshot(),sources:[{...source,expires:150}]};
+  await listeners.online();
+  assert.equal(coverage.textContent,prior,'A background lease should not blink the last receipt');
+  assert.equal(get('accounts').replaced,1);
+  console.log('Receipts passed · first sync, retry window, sign-in and stable settings controls');
+}
+
+async function recoverView(){
+  let status=200,reads=0;
+  const {listeners,advance}=syntheticTab(async(url,req)=>{
+    const body=JSON.parse(req.body);
+    assert.equal(body.action,'state');
+    reads++;
+    if(reads===1)return reply(snapshot());
+    assert.equal(body.after,9,'Retry should keep the verified cursor');
+    if(status===0)throw Error('disconnected');
+    return reply({same:true,seq:9,now:110},status);
+  });
+  await settle();
+  const label=get('health').textContent;
+  status=409;
+  await listeners.online();
+  assert.equal(get('health').textContent,label);
+  assert.equal(get('problem').hidden,true);
+  await advance(250);
+  assert.match(get('health').textContent,/Update delayed/);
+  assert.match(get('problem').textContent,/Showing the view from/);
+  assert.doesNotMatch(get('health').textContent,/Offline/);
+  status=200;
+  await advance(500);
+  assert.equal(get('problem').hidden,true);
+  status=0;
+  await listeners.online();
+  assert.match(get('health').textContent,/Reconnecting/);
+  status=200;
+  await advance(1500);
+  assert.equal(get('problem').hidden,true);
+  assert.equal(get('health').textContent,label);
+  console.log('Recovery passed · quiet commit race, delayed warning, verified cursor and retry');
+}
+
+async function visibility(){
+  let reads=0,live=0;
+  const {listeners,advance,document}=syntheticTab(async(url,req)=>{
+    const body=JSON.parse(req.body);
+    if(body.action==='watch'){
+      live++;
+      return new Promise((resolve,reject)=>req.signal.addEventListener('abort',()=>{
+        live--;reject(Error('cancelled'));
+      }));
+    }
+    if(body.action==='state'){
+      reads++;
+      return reply(reads===1?{...snapshot(),storage:'rust',deliveryCursor:6}:
+        {same:true,seq:9,now:105,deliveryCursor:7});
+    }
+    throw Error('Unexpected operation');
+  });
+  await settle();
+  const wait=advance(100);
+  assert.equal(live,1);
+  document.hidden=true;
+  listeners.visibilitychange();
+  await wait;
+  assert.equal(live,0);
+  await listeners.online();
+  await listeners.focus();
+  assert.equal(reads,1,'Background tab performed unnecessary work');
+  document.hidden=false;
+  await listeners.visibilitychange();
+  await listeners.focus();
+  assert.equal(reads,2,'Restoring one window should need only one check');
+  assert.equal(get('problem').hidden,true);
+  console.log('Visibility passed · cancelled hidden watch, one check on return');
+}
+
+async function detailRecovery(){
+  let reads=0,details=0;
+  const {advance}=syntheticTab(async(url,req)=>{
+    const {action}=JSON.parse(req.body);
+    if(action==='state'){
+      reads++;
+      return reply(reads===1?{...snapshot(),items:[item]}:{same:true,seq:9,now:111});
+    }
+    if(action==='detail'){
+      if(++details===1)throw Error('lost response');
+      return reply({...item,note:''});
+    }
+    throw Error('Unexpected operation');
+  });
+  await settle();
+  assert.match(get('hint').textContent,/Checking again/);
+  const card=get('items').children[0];
+  await advance(1000);
+  await settle();
+  assert.equal(details,2);
+  assert.equal(get('headline').textContent,'First');
+  assert.equal(get('hint').hidden,true);
+  assert.equal(get('items').children[0],card);
+  assert.equal(card.replaced,1);
+  console.log('Detail recovery passed · retry on unchanged board without rebuilding list');
+}
+
+async function connectionCheck(){
+  const ready={state:'ready',rows:[{name:'google',target:'google',ok:false,action:'Sign in'}]};
+  let health=ready;
+  const {listeners}=syntheticTab(async url=>url==='/api/status'?reply({health}):
+    reply({...snapshot(),rev:0,legacy:true}));
+  await settle();
+  const panel=get('checks');
+  panel.querySelectorAll=()=>panel.children.map(row=>row.children[2]).filter(Boolean);
+  const role={};
+  get('profile').elements={namedItem:()=>role};
+  get('settings').onclick();
+  await settle();
+  assert.equal(get('save').textContent,'Save settings');
+  assert.equal(get('prefsTitle').textContent,'Workspace settings');
+  assert.equal(role.value,'cdl');
+  const jumps=[];
+  for(const id of ['connectionsTitle','more','updatesTitle'])get(id).scrollIntoView=()=>jumps.push(id);
+  for(const id of ['goConnections','goSync','goUpdates'])get(id).onclick();
+  await settle();
+  assert.deepEqual(jumps,['connectionsTitle','more','updatesTitle']);
+  await listeners.online();
+  await settle();
+  const row=panel.children[0], connect=row.children[2];
+  assert.equal(connect.textContent,'Sign in');
+  health={state:'running',rows:[]};
+  await listeners.online();
+  await settle();
+  assert.equal(panel.children[0],row);
+  assert.equal(connect.disabled,true);
+  health=ready;
+  await listeners.online();
+  await settle();
+  assert.equal(panel.children[0],row);
+  assert.equal(connect.disabled,false);
+  assert.equal(panel.replaced,1);
+  console.log('Connection check passed · sign-in control survives health polling');
+}
+
+async function racingIndex(){
+  let version='v1';
+  const {listeners,advance}=syntheticTab(
+    async()=>reply({...snapshot(),deliveryRevision:version}),
+    {window:{...context.window,DandoriTicket:()=>({
+      clear(){},index:async revision=>({revision:revision==='v2'?'v3':revision,tickets:[],sessions:[],milestones:[]})
+    })}});
+  await settle();
+  version='v2';
+  await listeners.online();
+  assert.equal(get('problem').hidden,true);
+  assert.doesNotMatch(get('health').textContent,/Offline|delayed/);
+  version='v3';
+  await advance(250);
+  assert.equal(get('problem').hidden,true);
+  console.log('Index race passed · follow a newer commit quietly');
+}
+
+
+async function reconnectSource(){
+  const notes={...source,id:'demo.meetings',label:'Notes',feature:'meetings'};
+  const mapped={id:'demo',oauth:true,endpoint:'https://demo.example/',
+    capabilities:{work:{tool:'search_work'},meetings:{tool:'read_notes',arguments:{channel:'staff'}}}};
+  const other={...mapped,id:'other',endpoint:'https://other.example/'};
+  let catalog=[other,mapped],grant='connected',approved=false,confirmation='';
+  const actions=[];
+  const {advance}=syntheticTab(async(url,req)=>{
+    const body=JSON.parse(req.body);
+    actions.push(body);
+    switch(body.action){
+      case 'state':return reply({...snapshot(),presets:{},sources:[source,notes]});
+      case 'catalog':return reply({catalog});
+      case 'status':
+        if(grant==='lost')throw Error('Network interruption');
+        return reply({state:grant});
+      case 'authorize':
+        grant='pending';
+        return reply({url:'https://login.example/authorize'});
+      case 'preview':
+        return reply({replace:'Notes',count:1,sample:['議事録'],token:'consent-'+actions.filter(a=>a.action==='preview').length});
+      case 'connect':return reply({ok:true});
+      default:throw Error('Unexpected operation');
+    }
+  },{confirm:message=>{confirmation=message;return approved;}});
+  get('preferences').open=true;
+  await settle();
+  const reconnect=get('accounts').children[1].children[3].children[1];
+  reconnect.onclick();
+  await settle();
+  assert.equal(get('sourceTitle').textContent,'Reconnect Notes');
+  assert.equal(get('server').value,'demo');
+  assert.equal(get('server').disabled,true);
+  assert.equal(get('quick').value,'meetings');
+  assert.equal(get('quick').children.length,1,'Do not offer an unrelated feature during repair');
+  assert.match(get('readScope').textContent,/read_notes/);
+  assert.match(get('auth').textContent,/Signed in to demo/);
+  assert.deepEqual(actions.map(a=>a.action),['state','catalog','status']);
+  get('quickTest').onclick();
+  await settle();
+  assert.equal(get('approval').hidden,false);
+  assert.match(get('reviewScope').textContent,/demo.*Notes.*read_notes/);
+  assert.match(get('sample').textContent,/議事録/);
+  get('signin').onclick();
+  await settle();
+  assert.match(confirmation,/Replies, Notes/);
+  assert.equal(actions.some(a=>a.action==='authorize'),false,'Respect cancelled reauthorization');
+  approved=true;
+  get('signin').onclick();
+  await settle();
+  assert.equal(get('approval').hidden,true,'Discard old preview at sign-in');
+  assert.equal(get('quickTest').disabled,true);
+  assert.equal(get('authorize').hidden,false);
+  assert.equal(get('authorize').href,'https://login.example/authorize');
+  grant='lost';
+  await advance(1800);
+  assert.match(get('auth').textContent,/automatically/);
+  grant='connected';
+  await advance(2000);
+  assert.match(get('auth').textContent,/Preview records/);
+  assert.equal(get('authorize').hidden,true);
+  assert.equal(get('quickTest').disabled,false);
+  assert.equal(actions.filter(a=>a.action==='authorize').length,1);
+  assert.equal(actions.filter(a=>a.action==='preview').length,1,'Sign-in should not request records');
+  assert.equal(actions.some(a=>a.action==='connect'),false);
+  get('quickTest').onclick();
+  await settle();
+  get('accept').onclick();
+  await settle();
+  assert.deepEqual(actions.filter(a=>a.action==='connect'),[{action:'connect',token:'consent-2'}]);
+  assert.ok(actions.filter(a=>a.action==='preview').every(a=>a.feature==='meetings'&&a.binding.tool==='read_notes'));
+  catalog=[other];
+  reconnect.onclick();
+  await settle();
+  assert.equal(get('provision').hidden,true);
+  assert.match(get('noServers').textContent,/demo is unavailable/);
+  catalog=[other,{...mapped,capabilities:{work:{tool:'work'}}}];
+  get('reloadCatalog').onclick();
+  await settle();
+  assert.equal(get('recommended').hidden,true,'A missing mapping must never fall back to another feature');
+  assert.ok(actions.every(a=>!a.account||a.account==='demo'));
+  console.log('OAuth repair passed · mapped scope, confirmation, retry, fresh consent and missing account');
+}
+
+async function stalePreview(){
+  const accounts=['first','second'].map(id=>({id,endpoint:'https://'+id+'.example/',capabilities:{work:{tool:'tickets'}}}));
+  let finish;
+  const actions=[];
+  syntheticTab(async(url,req)=>{
+    const body=JSON.parse(req.body);
+    actions.push(body);
+    if(body.action==='state')return reply({...snapshot(),presets:{}});
+    if(body.action==='catalog')return reply({catalog:accounts});
+    if(body.action==='preview')return new Promise(resolve=>finish=()=>resolve(reply({count:1,sample:['Private'],token:'stale'})));
+    throw Error('Unexpected operation');
+  });
+  get('preferences').open=true;
+  await settle();
+  get('connect').onclick();
+  await settle();
+  get('quickTest').onclick();
+  await settle();
+  get('server').value='second';
+  get('server').onchange();
+  get('server').value='first';
+  get('server').onchange();
+  finish();
+  await settle();
+  assert.equal(get('approval').hidden,true,'Discard late preview even after a round trip to the same account');
+  assert.equal(get('sample').textContent,'');
+  assert.deepEqual(actions.map(a=>a.action),['state','catalog','preview']);
+  console.log('Preview isolation passed · ignored stale sample after switching accounts');
+}
+
+run().then(weekNavigation).then(protectDraft).then(()=>nativeWake()).then(()=>nativeWake(true))
+  .then(receipts).then(recoverView).then(visibility).then(detailRecovery).then(connectionCheck).then(racingIndex)
+  .then(reconnectSource).then(stalePreview).then(nativeUpdates)
+  .catch(err=>{console.error('FAIL',err);process.exitCode=1;});

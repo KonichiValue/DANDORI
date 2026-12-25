@@ -429,13 +429,16 @@
   function placeKey(el){
     if(!el)return '';
     if(el.id)return '#'+el.id;
+    if(el.dataset&&/^\d+$/.test(el.dataset.job)){
+      return (el.classList.contains('act')?'act:':'row:')+el.dataset.job;
+    }
     var a=el.querySelector&&el.querySelector('.ask[data-ask]');
     return a?'@'+a.dataset.ask:'';
   }
   function takePlace(){
     var y=window.scrollY||window.pageYOffset||0;
     if(y<8)return {key:'TOP',top:0,y:0};
-    var sel='details.act-draft[id],.act,details.job[id],article.tk[id],article.st-tk[id],#brief,#week,#todo';
+    var sel='details.act-draft[id],.act,.tr[data-job],details.job[id],article.tk[id],article.st-tk[id],#brief,#week,#todo';
     // Hit-test the reading line instead of measuring every job on both tabs.
     // A second sample handles a gap between cards or a taller sticky header.
     var el=null;
@@ -461,7 +464,9 @@
     if(p.key==='TOP'){instantScrollTo(0);return}
     var el=null;
     if(p.key&&p.key.charAt(0)==='#')el=document.getElementById(p.key.slice(1));
-    else if(p.key&&p.key.charAt(0)==='@'){
+    else if(/^(act|row):\d+$/.test(p.key)){
+      el=document.querySelector((p.key.startsWith('act:')?'.act':'.tr')+'[data-job="'+p.key.slice(4)+'"]');
+    }else if(p.key&&p.key.charAt(0)==='@'){
       var a=document.querySelector('.ask[data-ask="'+p.key.slice(1).replace(/"/g,'')+'"]');
       el=a&&a.closest('.act');
     }
@@ -484,22 +489,22 @@
       }
     }catch(e){}
   }
-  // Keep the network active during a gesture. Only the DOM swap waits for
-  // momentum to settle, bounded so continuous scrolling cannot starve updates.
+  // Keep the network active during a gesture. Batch a live update in the first
+  // quiet frame, even if a trackpad flick lasts longer than the poll interval.
   var lastScroll=0;
+  function scrolling(){return Date.now()-lastScroll<125}
   function whenStill(){
-    var start=Date.now();
-    if(start-lastScroll>=125)return;
     return new Promise(function(resolve){
       function check(){
-        var now=Date.now(), wait=Math.min(125-(now-lastScroll),1500-(now-start));
-        if(wait<=0)resolve();
-        else setTimeout(check,wait);
+        if(document.hidden||typeof requestAnimationFrame!=='function'){resolve();return}
+        if(scrolling()){setTimeout(check,Math.max(1,125-(Date.now()-lastScroll)));return}
+        requestAnimationFrame(function(){if(scrolling())check();else resolve()});
       }
       check();
     });
   }
-  window.deskPlace={take:takePlace,put:putPlace,saveBeforeReload:saveBeforeReload,whenStill:whenStill};
+  window.deskPlace={take:takePlace,put:putPlace,saveBeforeReload:saveBeforeReload,
+                    whenStill:whenStill,scrolling:scrolling};
   try{
     var wasAutoReload=sessionStorage.getItem('desk-auto-reload')==='1';
     sessionStorage.removeItem('desk-auto-reload');
@@ -824,14 +829,20 @@
       if(saved)start=saved;
     }catch(e){}
     if(location.hash.indexOf('#s-')===0)start='standup';
+    if(/^#job-\d+-draft-\d+$/.test(location.hash)){
+      start='desk';
+      var draftTarget=document.getElementById(location.hash.slice(1));
+      if(draftTarget)requestAnimationFrame(function(){reveal(draftTarget)});
+    }
     show(start,false);
   }
   // The jump rail scrolls horizontally using the browser's native gestures.
   // Vertical wheel input must continue scrolling the page, even over the rail.
-  var removeSpy;
+  var removeSpy, invalidateSpy;
   function bindSpy(){
     if(removeSpy)removeSpy();
     removeSpy=null;
+    invalidateSpy=null;
     var view=document.getElementById('view-'+document.body.dataset.view);
     var nav=view&&view.querySelector('nav.jump');
     if(!nav)return;
@@ -865,6 +876,7 @@
     }
     function schedule(){if(!frame)frame=requestAnimationFrame(paint)}
     function invalidate(){dirty=true;schedule()}
+    invalidateSpy=invalidate;
     var observer=typeof ResizeObserver==='function'?new ResizeObserver(invalidate):null;
     if(observer)observer.observe(view);
     window.addEventListener('scroll',schedule,{passive:true});
@@ -884,14 +896,17 @@
   }
   bindSpy();
   window.deskUpdated=function(parts){
-    paintChoices();
+    if(!parts||parts.jump||parts.track)paintChoices();
     board=document.body.dataset.board;
     if(!parts||parts.index){
       index=JSON.parse(document.getElementById('desk-index').textContent);
       if(pal&&!pal.hidden)filter(palIn.value);
     }
     updateMeeting();
-    bindSpy();
+    // Keep the current highlight on an unchanged jump rail. A moved card
+    // still needs new positions, never a cycle of removing and adding classes.
+    if(!parts||parts.jump||parts.speaking||!invalidateSpy)bindSpy();
+    else if(Object.keys(parts).length)invalidateSpy();
   };
 
   // The earlier half of a timeline, fetched when the owner asks for it.

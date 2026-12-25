@@ -254,7 +254,7 @@ def desk_guards_hold() -> list[str]:
     if not node:
         return []
     errors = []
-    for test in ("reload.js", "handoff.js"):
+    for test in ("reload.js", "handoff.js", "workspace_ui.js", "ticket_ui.js"):
         done = subprocess.run(
             [node, str(ROOT / "tests" / test)],
             capture_output=True, text=True, check=False, cwd=ROOT,
@@ -670,7 +670,18 @@ def distribution_files(root: Path) -> list[str]:
         out = subprocess.run(
             ["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True, check=True
         ).stdout.rstrip("\0").split("\0")
-        for name in ("tests/local_http.py", "tests/handoff.js", "core/desk_client.py", "core/static/christmas.css",
+        for name in ("LICENSE", "core/delivery_view.py", "core/desk_watch.py", "core/native_store.py", "core/native_http.py", "core/native_runtime.py", "core/credential_store.py", "core/connectors.py", "core/connector_http.py",
+                     "core/connector_auth.py", "tests/connector_auth_test.py",
+                     "packaging/windows_msix.py", "tests/windows_msix.py",
+                     "core/workspace_transfer.py", "tests/workspace_transfer.py", "packaging/desktop.spec",
+                     "tests/connectors_test.py", "packaging/desktop.py", "packaging/build_desktop.py",
+                     "tests/portable.py", "packaging/dandori.png", "packaging/dock.png",
+                     "packaging/dock.icns", "packaging/dandori.ico", "packaging/prepare_icons.swift", "core/workspace_store.py", "core/workspace_app.py",
+                     "packaging/mac_updates.py", "packaging/update_bridge.m", "tests/release_updates_test.py",
+                     "core/release_updates.py", "CONNECTORS.md", "packaging/dandori.svg", "core/workspace_ai.py", "core/connector_scout.py", "core/static/workspace.html",
+                     "core/static/ticket.js", "core/static/ticket.css", "core/static/workspace.js", "core/static/workspace.css", "core/static/workspace-themes.css", "tests/workspace_test.py",
+                     "tests/performance_delta.py", "tests/workspace_ai_test.py", "tests/connector_scout_test.py",
+                     "tests/ticket_ui.js", "tests/local_http.py", "tests/handoff.js", "tests/workspace_ui.js", "core/desk_client.py", "core/static/christmas.css",
                      "packaging/launch_dandori.sh", "packaging/stage_runtime.py"):
             if name not in out and (root / name).is_file():
                 out.append(name)
@@ -689,17 +700,8 @@ def distribution_files(root: Path) -> list[str]:
     return files
 
 
-def tracked_files_are_generic() -> list[str]:
-    """Nothing in config.json that names a real person, client or workspace,
-    and no raw credentials or private keys, has leaked into a git-tracked file.
-
-    Every CDL runs the same git-tracked core with their own local config.json
-    and me/profile.md. A quick edit tested locally can easily leave a real
-    client name, Asana project GID, Slack channel or API token in a prompt or
-    module before a pull request is opened. Checking git ls-files catches that
-    before commit, including on fresh clones / CI without config.json.
-    """
-    cfg = settings.conf()
+def private_markers(cfg: dict) -> list[tuple[str, str]]:
+    """Local identity and workspace values that must never ship in a release."""
     needles: list[tuple[str, str]] = []
     example_values = {
         "owner.name": {"Alex Example"},
@@ -778,6 +780,20 @@ def tracked_files_are_generic() -> list[str]:
         add("database.mcp", db.get("mcp"))
         add("database.conn", db.get("conn"))
 
+    return needles
+
+
+def tracked_files_are_generic() -> list[str]:
+    """Nothing in config.json that names a real person, client or workspace,
+    and no raw credentials or private keys, has leaked into a git-tracked file.
+
+    Every CDL runs the same git-tracked core with their own local config.json
+    and me/profile.md. A quick edit tested locally can easily leave a real
+    client name, Asana project GID, Slack channel or API token in a prompt or
+    module before a pull request is opened. Checking git ls-files catches that
+    before commit, including on fresh clones / CI without config.json.
+    """
+    needles = private_markers(settings.conf())
     try:
         out = distribution_files(ROOT)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

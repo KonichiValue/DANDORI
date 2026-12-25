@@ -110,6 +110,17 @@ def working_days_on(n: int) -> str:
     return day.isoformat()
 
 
+def _owned_status(ticket, d, target):
+    if ticket is not None and d.get("asana_status"):
+        asana = ticket.setdefault("asana", {})
+        assignee = str(asana.get("assignee") or "").strip().lower()
+        if not asana.get("completed") and assignee in settings.owner_aliases():
+            want_st = str(d["asana_status"]).strip()
+            if want_st and want_st != str(asana.get("status") or "").strip():
+                asana["status_should"] = want_st
+                asana["status_why"] = f"posted {target[:60]}"
+
+
 def posted(
     item: dict,
     k: int,
@@ -141,14 +152,7 @@ def posted(
         step(item, sends)
     d["sent"] = True
     d["sent_at"] = B.now()
-    if ticket is not None and d.get("asana_status"):
-        asana = ticket.setdefault("asana", {})
-        assignee = str(asana.get("assignee") or "").strip().lower()
-        if not asana.get("completed") and assignee in settings.owner_aliases():
-            want_st = str(d["asana_status"]).strip()
-            if want_st and want_st != str(asana.get("status") or "").strip():
-                asana["status_should"] = want_st
-                asana["status_why"] = f"posted {target[:60]}"
+    _owned_status(ticket, d, target)
     said = note or f"posted: {target}"
     if label.endswith("more to send"):
         reply = who or render.replier(d)
@@ -218,6 +222,53 @@ def step(item: dict, k: int, untick: bool = False) -> str:
     return ""
 
 
+_MOVE_FIELDS = ("state", "state_at", "state_note", "waits_on", "hold",
+                "closed_at", "sent_by_you", "steps_done")
+
+
+def _native_move(store, ticket, item, action, note, waiting, chase, sent, undo, draft, step_num):
+    """Send one minimal job projection, never a ticket, draft body or timeline."""
+    drafts = B.drafts(item)
+    fields = {name: item[name] for name in _MOVE_FIELDS if name in item}
+    messages = [{"open": B.unsent(d), "step": d.get("step"),
+                 "expects_reply": d.get("expects_reply"), "pending_reply": d.get("pending_reply")}
+                for d in drafts]
+    extras = {}
+    if draft is not None:
+        if not 1 <= draft <= len(drafts):
+            raise ValueError("Review the latest drafts.")
+        message = drafts[draft - 1]
+        target = message.get("target") or f"draft {draft}"
+        note = note or f"posted: {target}"
+        extras.update(draft=draft, sends=B.step_for_draft(item, message),
+                      reply=render.replier(message), close=sent)
+    stamp = B.now()
+    result = store.delivery(job=fields, drafts=messages, action=action, at=stamp,
+                            steps=[s for s in item.get("steps") or [] if isinstance(s, str)],
+                            index=step_num, undo=undo, note=note, who=waiting,
+                            chase=(chase or working_days_on(2)) if action in ("waiting", "posted") else chase,
+                            **extras)
+    after = result["job"]
+    if len(result["pending"]) != len(drafts):
+        raise ValueError("The draft list changed. Review the latest job.")
+    for name in _MOVE_FIELDS:
+        if name in after:
+            item[name] = after[name]
+        else:
+            item.pop(name, None)
+    if after["history"]:
+        item.setdefault("history", []).extend(after["history"])
+    if action in ("mine", "posted"):
+        for d, pending in zip(drafts, result["pending"]):
+            if pending is None:
+                d.pop("pending_reply", None)
+            else:
+                d["pending_reply"] = pending
+    if draft is not None:
+        message.update(sent=True, sent_at=stamp)
+        _owned_status(ticket, message, target)
+
+
 def apply_move(
     ids: list[str],
     *,
@@ -233,6 +284,8 @@ def apply_move(
     rebuild_fn: Callable[[], object] | None = None,
     remind: bool = True,
     data: dict | None = None,
+    native=None,
+    save_job: Callable[[str], None] | None = None,
 ) -> tuple[bool, str, dict | None]:
     """Apply a tick transition in-process, save the board, and rebuild outputs.
 
@@ -247,9 +300,19 @@ def apply_move(
     if missing:
         return False, f"no item numbered {', '.join(missing)}", None
 
-    people.load(data)
+    if save_job is None:
+        people.load(data)
     for ident in ids:
         ticket, item = B.by_id(data, ident)
+        if native is not None:
+            action = ("step" if step_num is not None else "posted" if draft is not None else
+                      "mine" if mine or undo else "waiting" if waiting else "dropped" if dropped
+                      else "sent" if sent else "chase" if chase else "done")
+            try:
+                _native_move(native, ticket, item, action, note, waiting, chase, sent, undo, draft, step_num)
+            except ValueError as exc:
+                return False, str(exc), None
+            continue
         if step_num is not None:
             problem = step(item, step_num, undo)
             if problem:
@@ -293,9 +356,12 @@ def apply_move(
 
     # Snapshot before writing, the same as every agent run does. tick.py is the
     # most frequent writer, so it should not be the one without a way back.
-    keep.keep("tick")
     try:
-        B.save(data)
+        if save_job is None:
+            keep.keep("tick")
+            B.save(data)
+        else:
+            save_job("tick")
     except ValueError as exc:
         return False, str(exc), None
     if rebuild_fn is not None:

@@ -266,6 +266,16 @@ def settings_dialog() -> str:
             ("on", "Automatic", "Keep status in step on tickets assigned to you."),
             ("off", "Ask first", "Show Set in Asana on each card."),
         ))
+    # An older service may reload these templates before it supports Today.
+    workspace = '<h3 id="connections">Connections</h3>'
+    updates = ""
+    if getattr(settings, "WORKSPACE_UI", False):
+        workspace = """<h3 id="connections">Workspace</h3>
+    <p>Choose your role, assistant and sources.</p>
+    <p><a class="btn" href="/workspace#settings">Roles &amp; connections</a>
+    <a class="btn" href="/workspace">Open Today</a></p>
+    <h3>Delivery desk access</h3>"""
+        updates = '<h3>App version</h3><p><a class="btn" href="/workspace#updates">Check for app updates</a></p>'
     return f"""
 <dialog class="help set" id="settings" aria-labelledby="settings-title">
   <div class="help-in">
@@ -279,7 +289,7 @@ def settings_dialog() -> str:
     <div class="set-nav" role="tablist" aria-label="Settings categories">{nav}</div>
     <p id="pref-error" role="status" hidden>Settings haven’t saved yet. Retrying automatically.</p>
     <section id="panel-connections" role="tabpanel" aria-labelledby="tab-connections">
-    <h3 id="connections">Service access</h3>
+    {workspace}
     <p>Approve a connection in your browser. Automatic updates will catch up when you reconnect.</p>
     <div class="chk-upgrade" data-sync-upgrade hidden>
       <b>Desk update ready</b>
@@ -299,7 +309,8 @@ def settings_dialog() -> str:
     <p class="chk-note"></p>
     </section>
     <section id="panel-updates" role="tabpanel" aria-labelledby="tab-updates" hidden>
-    <h3>Automatic updates</h3>
+    {updates}
+    <h3>Board updates</h3>
     <p>Checks run on weekdays from 08:00 to 20:00 and when you return after posting.
     A full review runs weekly or after a long gap.</p>
     {choices("auto", (

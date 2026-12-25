@@ -19,6 +19,7 @@ import io_util
 import mcp_server
 import serve_asks
 import settings
+from workspace_store import Conflict
 
 ROOT = settings.REPO
 PORTABLE = ("chatgpt", "copy-brief")
@@ -200,24 +201,41 @@ def open_in_ai(body: dict) -> tuple[int, dict]:
         return 400, {"error": "Attach up to four images."}
     if any(not isinstance(body.get(k, ""), str) for k in ("ref", "question", "follow_up")):
         return 400, {"error": "Invalid card or question."}
+    # Today pins the card before asking for a local brief or desktop handoff.
+    # The older desk has no revision field and continues to read the latest board.
+    expected = body.get("deliveryRevision")
+    if "deliveryRevision" in body:
+        import workspace_app
+        if not expected or expected != workspace_app.delivery_revision():
+            return 409, {"error": "This ticket has changed. Review it again before sharing."}
+        if not body.get("ref", "").startswith(("item:", "ticket:")):
+            return 400, {"error": "Choose a job or ticket first."}
     portable = target in PORTABLE
     try:
         draft = mcp_server._parse_int_arg(body, "draft")
     except ValueError:
         return 400, {"error": "Invalid draft number."}
     try:
-        snapshot = mcp_server.B.load(track_base=False)
+        # Today already established a verified board revision. Reuse it for
+        # both preview and launch, never widening a stale focus to a full read.
+        owner = workspace_app.current_native_store() if expected else None
+        snapshot = (owner.handoff(body["ref"], draft, mode, portable) if owner is not None
+                    else mcp_server.B.load(track_base=False))
         ref, ticket, _ = mcp_server.resolve_focus(snapshot, body.get("ref"), draft)
         bundle = mcp_server.build_context_bundle(
             ref, draft_num=draft, snapshot=snapshot, portable=portable,
             outline=True, speaking=mode == "script", include_prep=mode in ("default", "script"),
             include_db=not portable and body.get("include_db") is True,
         )
+    except Conflict as exc:
+        return 409, {"error": str(exc)}
     except ValueError as exc:
         return 400, {"error": str(exc)}
     except (OSError, subprocess.SubprocessError):
         return 503, {"error": "Board unavailable. Try again shortly."}
 
+    if expected and expected != workspace_app.delivery_revision():
+        return 409, {"error": "The ticket changed while preparing the brief. Review the latest version."}
     task = body.get("question", "").strip() or (
         f"Check draft {draft} for accuracy, links and any newer replies. Wait for approval."
         if draft else TASKS[mode])

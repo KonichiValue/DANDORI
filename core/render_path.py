@@ -29,6 +29,8 @@ from render import (
     after_posting,
     ai_split_btn,
     apply_glossary,
+    step_label,
+    step_revision,
     ask_block,
     blocked_on,
     status_button,
@@ -611,10 +613,10 @@ def steps_list(r: dict) -> str:
         cls = "ds done" if when else "ds next" if first else "ds"
         first = first and bool(when)
         said = f"Step {k} done {esc(when[:10])}, press to put it back" if when else f"Mark step {k} done"
-        rendered_step = link_draft_refs(code(text), raw_id, live_nums)
+        rendered_step = link_draft_refs(code(step_label(r, k, text)), raw_id, live_nums)
         out.append(
             f'<li class="{cls}" data-step-k="{k}">'
-            f'<button type="button" class="ds-n" data-step-job="{n}" data-step="{k}" '
+            f'<button type="button" class="ds-n" data-step-job="{n}" data-step="{k}" data-step-revision="{step_revision(text)}" '
             f'aria-pressed="{"true" if when else "false"}" aria-label="{said}" title="{said}">'
             f'<span class="ds-k">{k}</span>'
             f'<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.5l2.5 2.5 4.5-5.5"/></svg>'

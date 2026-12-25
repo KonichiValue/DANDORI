@@ -79,6 +79,8 @@ def _quote(text: str) -> str:
 
 def send_notification(title: str, message: str, subtitle: str = "", sound: str = "Glass") -> bool:
     """Display a native macOS banner notification via osascript argv (no interpolation)."""
+    if sys.platform != "darwin":
+        return False
     clean_msg = _clean_applescript_text(message)
     clean_title = _clean_applescript_text(title)
     clean_sub = _clean_applescript_text(subtitle)
@@ -125,9 +127,11 @@ def _mark_done(key: str) -> bool:
 
 def _sweep_busy() -> bool:
     """Whether a refresh, prep, or post run is currently in flight."""
-    if REFRESH_LOCK.exists():
+    if os.name != "nt" and REFRESH_LOCK.exists():
         try:
             pid = int(REFRESH_LOCK.read_text(encoding="utf-8").split()[0])
+            if pid <= 0:
+                raise ValueError("Invalid process ID")
             os.kill(pid, 0)
             return True
         except (OSError, ValueError, IndexError):
@@ -269,7 +273,7 @@ def sync_reminders(quiet: bool = False) -> bool:
     """Push the jobs with a `remind` block to Apple Reminders using `remind.py`.
 
     Runs with none too, so a reminder whose job closed is cleared."""
-    if os.environ.get("DANDORI_NO_REMIND") == "1":
+    if sys.platform != "darwin" or os.environ.get("DANDORI_NO_REMIND") == "1":
         return False
     if not B.BOARD.exists():
         return False
@@ -288,7 +292,7 @@ def sync_reminders(quiet: bool = False) -> bool:
 
 def sync_reminders_bg() -> None:
     """Fire-and-forget Reminders sync so `tick.py` returns immediately."""
-    if os.environ.get("DANDORI_NO_REMIND") == "1" or not B.BOARD.exists():
+    if sys.platform != "darwin" or os.environ.get("DANDORI_NO_REMIND") == "1" or not B.BOARD.exists():
         return
     try:
         subprocess.Popen(

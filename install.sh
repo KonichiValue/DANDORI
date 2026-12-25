@@ -134,36 +134,9 @@ if [[ "$USER_PATH" != *":$BIN:"* ]]; then
   fi
 fi
 
-# Icon: drawn here rather than shipped as a binary blob in the repo.
-# Skip regenerating if packaging/icon.png is already newer than make_icon.py.
-if [[ ! -f "$DIR/packaging/icon.png" || "$DIR/packaging/make_icon.py" -nt "$DIR/packaging/icon.png" ]]; then
-  python3 "$DIR/packaging/make_icon.py" "$DIR/packaging/icon.png" >/dev/null
-fi
-
-if [[ "$(uname -s)" == Darwin ]] && command -v sips >/dev/null 2>&1; then
-  ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/dandori-icon.XXXXXX")"
-  trap 'rm -rf "$ICON_TMP"' EXIT INT TERM
-  ICONSET="$ICON_TMP/icon.iconset"
-  mkdir -p "$ICONSET"
-  for s in 16 32 64 128 256 512 1024; do
-    sips -z $s $s "$DIR/packaging/icon.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null 2>&1 || true
-  done
-  # Retina names macOS expects alongside the plain ones.
-  for s in 16 32 128 256 512; do
-    cp "$ICONSET/icon_$((s * 2))x$((s * 2)).png" "$ICONSET/icon_${s}x${s}@2x.png" 2>/dev/null || true
-  done
-  if command -v iconutil >/dev/null 2>&1; then
-    iconutil -c icns "$ICONSET" -o "$DIR/packaging/icon.icns" 2>/dev/null \
-      || print -r -- "could not build the icns, the app will use the generic icon"
-  fi
-  rm -rf "$ICON_TMP"
-  trap - EXIT INT TERM
-
-  # The two sizes the web manifest points at, so Chrome has an icon to give the
-  # installed app instead of falling back to its own logo.
-  for s in 192 512; do
-    sips -z $s $s "$DIR/packaging/icon.png" --out "$DIR/packaging/icon-$s.png" >/dev/null 2>&1 || true
-  done
+# Use the prebuilt white Dock tile. Preserve transparent in-app artwork.
+if [[ "$(uname -s)" == Darwin ]]; then
+  cp "$DIR/packaging/dock.icns" "$DIR/packaging/icon.icns"
 fi
 
 # osacompile rather than a hand-rolled bundle: LaunchServices refuses to open a

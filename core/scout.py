@@ -5,7 +5,8 @@ A full refresh runs Opus across ~37 tool calls and ~100k tokens even when
 nothing in Asana or Slack has moved. Separating *detection* from *reasoning*
 fixes both the wait and the cost without skipping a single source:
 
-1. This module runs Haiku 4.5 with read-only Asana and Slack MCP tools, no
+1. A reviewed DANDORI_SCOUT_MCP policy dispatches exact reads without a model.
+   Without this opt-in, the module runs Haiku 4.5 with read-only Asana and Slack MCP tools, no
    project prompt (`--setting-sources user`), no file/bash built-ins, and
    `compact.py` stripping noise. All independent checks go out in one parallel
    turn, and oversized responses saved to disk are parsed here in Python so the
@@ -54,6 +55,7 @@ sys.path.insert(0, str(ROOT))
 import audit  # noqa: E402
 import board as B  # noqa: E402
 import calendar_sync  # noqa: E402
+import connector_scout as direct  # noqa: E402
 import io_util  # noqa: E402
 import plugins  # noqa: E402
 import prioritize  # noqa: E402
@@ -611,6 +613,9 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
 
     # 6. Email: lightweight read-only Gmail search for client-domain emails (1 call).
     mcps = targets.configured_mcps()
+    servers = direct.policy()
+    if direct.scout_enabled(servers):
+        mcps.update(k for k, v in servers.items() if set(v["tools"]) - {"calendar_search_events"})
     gmail_q, _ = targets.email_query(gate_base, overlap_secs=overlap)
     if gmail_q and "google" in mcps:
         queries.append({
@@ -1700,7 +1705,139 @@ def _inputs() -> tuple:
         except OSError:
             return path, None
     return (settings.now().date(), sig(B.BOARD), sig(settings.CONFIG),
+            hashlib.sha256(os.getenv("DANDORI_SCOUT_MCP", "").encode()).digest(),
             sig(calendar_sync.STORE), sig(Path.home() / ".claude.json"))
+
+
+def direct_enabled() -> bool:
+    return direct.scout_enabled(direct.policy())
+
+
+def direct_calendar() -> bool:
+    return direct.calendar_enabled(direct.policy())
+
+
+def _claude_reads(kind, queries, timeout, on_proc):
+    """Existing CLI transport for workspaces without an approved direct mapping."""
+    import agent
+
+    hook_dir = Path(tempfile.mkdtemp(prefix="dandori-scout-"))
+    try:
+        needed_tools = sorted({q["tool"] for q in queries})
+        needed_servers = sorted({t.split("__")[1] for t in needed_tools if t.startswith("mcp__")})
+        cmd = [
+            kind.binary, "--print", "--model", model(),
+            "--effort", "low",
+            "--tools", "ToolSearch",
+            "--setting-sources", "user",
+            *agent.strict_mcp_flags(needed_servers),
+            "--settings", json.dumps({
+                "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
+                "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
+                "hooks": {
+                    "PostToolUse": [{
+                        "matcher": "mcp__.*",
+                        "hooks": [{
+                            "type": "command",
+                            "command": f"{settings.hook_command('scout')} --hook {shlex.quote(str(hook_dir))}",
+                            "timeout": 20,
+                        }],
+                    }],
+                },
+            }),
+            "--output-format", "stream-json", "--verbose",
+        ]
+        for t in needed_tools:
+            cmd += ["--allowedTools", t]
+
+        db = settings.database_mcp()
+        disallowed = [
+            "mcp__dandori__*", "mcp__incident_io__*", "mcp__miro__*", "mcp__glean*",
+            *((f"mcp__{db}__*",) if db else ()),
+            "mcp__asana__add_*", "mcp__asana__create*", "mcp__asana__update*",
+            "mcp__asana__delete*", "mcp__asana__*portfolio*", "mcp__asana__*agent*",
+            "mcp__asana__*preview*", "mcp__asana__get_teams", "mcp__asana__get_workspace*",
+            "mcp__asana__get_status_overview", "mcp__asana__get_task_stories",
+            "mcp__slack__slack_send*", "mcp__slack__slack_schedule*",
+            "mcp__slack__slack_create*", "mcp__slack__slack_update*",
+            "mcp__slack__slack_add*", "mcp__slack__slack_get_reactions",
+        ]
+        if "mcp__google__gmail_search_messages" in needed_tools:
+            disallowed += [
+                "mcp__google__calendar_*", "mcp__google__drive_*",
+                "mcp__google__sheets_*", "mcp__google__slides_*", "mcp__google__search_*",
+                "mcp__google__gmail_send*", "mcp__google__gmail_create*",
+                "mcp__google__gmail_delete*", "mcp__google__gmail_trash*",
+                "mcp__google__gmail_untrash*", "mcp__google__gmail_archive*",
+                "mcp__google__gmail_modify*", "mcp__google__gmail_rename*",
+                "mcp__google__gmail_set*", "mcp__google__gmail_get*",
+                "mcp__google__gmail_list*",
+            ]
+        else:
+            disallowed.append("mcp__google__*")
+        if "mcp__notion__notion-query-meeting-notes" in needed_tools:
+            disallowed += [
+                "mcp__notion__notion-create*", "mcp__notion__notion-update*",
+                "mcp__notion__notion-delete*", "mcp__notion__notion-restore*",
+                "mcp__notion__notion-move*", "mcp__notion__notion-duplicate*",
+                "mcp__notion__notion-upload*", "mcp__notion__notion-download*",
+                "mcp__notion__notion-convert*", "mcp__notion__notion-link-*",
+                "mcp__notion__notion-set-*", "mcp__notion__notion-resolve-*",
+                "mcp__notion__notion-calendar-*", "mcp__notion__notion-fetch",
+                "mcp__notion__notion-search", "mcp__notion__*session*",
+                "mcp__notion__*skill*", "mcp__notion__*agents*",
+                "mcp__notion__notion-list-*", "mcp__notion__notion-get-*",
+                "mcp__notion__notion-query-data-sources",
+                "mcp__notion__notion-query-multiple*",
+                "mcp__notion__notion-memory-*", "mcp__notion__notion-connector-*",
+                "mcp__notion__notion-complete-*", "mcp__notion__notion-view-*",
+            ]
+        else:
+            disallowed.append("mcp__notion__*")
+        if "mcp__asana__get_task" not in needed_tools:
+            disallowed.append("mcp__asana__get_task")
+        if "mcp__slack__slack_read_canvas" not in needed_tools:
+            disallowed.append("mcp__slack__slack_read_canvas")
+        for gone in disallowed:
+            cmd += ["--disallowedTools", gone]
+
+        prompt = call_prompt(queries)
+        proc = subprocess.Popen(
+            cmd,
+            cwd="/tmp",
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=kind.env(),
+        )
+        if on_proc:
+            on_proc(proc)
+        try:
+            stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+            return {"error": f"scout timed out after {timeout}s"}
+        finally:
+            if on_proc:
+                on_proc(None)
+
+        if proc.returncode != 0:
+            if agent.KEY_REFUSED_RE.search(f"{stdout}\n{stderr}"):
+                kind.forget_credential()
+            return {"error": f"scout exited {proc.returncode}: {(stderr or '')[-200:].strip()}"}
+
+        paired, stats = _parse_stream(stdout, queries, hook_dir=hook_dir)
+    finally:
+        shutil.rmtree(hook_dir, ignore_errors=True)
+    if not paired:
+        if agent.KEY_REFUSED_RE.search(f"{stdout}\n{stderr}"):
+            kind.forget_credential()
+        tail = (stderr or stdout)[-240:].strip()
+        return {"error": f"scout received no MCP results ({tail})"}
+
+    return paired, stats
 
 
 def check(
@@ -1734,15 +1871,22 @@ def check(
     started_iso = settings.now().isoformat(timespec="seconds")
 
     try:
-        kind = agent.pick("claude")
-        if kind is None or kind.name != "claude":
+        try:
+            servers = direct.policy()
+        except direct.ConnectorError as ex:
+            return {"error": str(ex)}
+        direct_reads = direct.scout_enabled(servers)
+        kind = None if direct_reads else agent.pick("claude")
+        if not direct_reads and (kind is None or kind.name != "claude"):
             return {"error": "Claude Code is not available"}
 
         if check_calendar and (calendar_sync.due() or calendar_sync.stale_for_sweep()):
-            calendar_sync.fetch()
+            calendar_result = calendar_sync.fetch()
+            if direct.calendar_enabled(servers) and calendar_result.get("error"):
+                return calendar_result
 
         inputs = _inputs()
-        if (always_write_delta and _recent and _recent[0] == inputs and not DELTA.exists()
+        if (always_write_delta and not direct_reads and _recent and _recent[0] == inputs and not DELTA.exists()
                 and 0 <= began - _recent[1] <= 120
                 and load_seen().get("verified_clean_at") == _recent[2]["started_at"]):
             io_util.ensure_private_dir(DELTA.parent)
@@ -1754,123 +1898,25 @@ def check(
         seen = _sync_seen_with_board(b, load_seen())
         queries, meta = build_queries(b, seen)
 
-        hook_dir = Path(tempfile.mkdtemp(prefix="dandori-scout-"))
-        try:
-            needed_tools = sorted({q["tool"] for q in queries})
-            needed_servers = sorted({t.split("__")[1] for t in needed_tools if t.startswith("mcp__")})
-            cmd = [
-                kind.binary, "--print", "--model", model(),
-                "--effort", "low",
-                "--tools", "ToolSearch",
-                "--setting-sources", "user",
-                *agent.strict_mcp_flags(needed_servers),
-                "--settings", json.dumps({
-                    "apiKeyHelper": "printenv ANTHROPIC_API_KEY",
-                    "env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"},
-                    "hooks": {
-                        "PostToolUse": [{
-                            "matcher": "mcp__.*",
-                            "hooks": [{
-                                "type": "command",
-                                "command": f"python3 {shlex.quote(str(settings.CORE / 'scout.py'))} --hook {shlex.quote(str(hook_dir))}",
-                                "timeout": 20,
-                            }],
-                        }],
-                    },
-                }),
-                "--output-format", "stream-json", "--verbose",
-            ]
-            for t in needed_tools:
-                cmd += ["--allowedTools", t]
-
-            db = settings.database_mcp()
-            disallowed = [
-                "mcp__dandori__*", "mcp__incident_io__*", "mcp__miro__*", "mcp__glean*",
-                *((f"mcp__{db}__*",) if db else ()),
-                "mcp__asana__add_*", "mcp__asana__create*", "mcp__asana__update*",
-                "mcp__asana__delete*", "mcp__asana__*portfolio*", "mcp__asana__*agent*",
-                "mcp__asana__*preview*", "mcp__asana__get_teams", "mcp__asana__get_workspace*",
-                "mcp__asana__get_status_overview", "mcp__asana__get_task_stories",
-                "mcp__slack__slack_send*", "mcp__slack__slack_schedule*",
-                "mcp__slack__slack_create*", "mcp__slack__slack_update*",
-                "mcp__slack__slack_add*", "mcp__slack__slack_get_reactions",
-            ]
-            if "mcp__google__gmail_search_messages" in needed_tools:
-                disallowed += [
-                    "mcp__google__calendar_*", "mcp__google__drive_*",
-                    "mcp__google__sheets_*", "mcp__google__slides_*", "mcp__google__search_*",
-                    "mcp__google__gmail_send*", "mcp__google__gmail_create*",
-                    "mcp__google__gmail_delete*", "mcp__google__gmail_trash*",
-                    "mcp__google__gmail_untrash*", "mcp__google__gmail_archive*",
-                    "mcp__google__gmail_modify*", "mcp__google__gmail_rename*",
-                    "mcp__google__gmail_set*", "mcp__google__gmail_get*",
-                    "mcp__google__gmail_list*",
-                ]
-            else:
-                disallowed.append("mcp__google__*")
-            if "mcp__notion__notion-query-meeting-notes" in needed_tools:
-                disallowed += [
-                    "mcp__notion__notion-create*", "mcp__notion__notion-update*",
-                    "mcp__notion__notion-delete*", "mcp__notion__notion-restore*",
-                    "mcp__notion__notion-move*", "mcp__notion__notion-duplicate*",
-                    "mcp__notion__notion-upload*", "mcp__notion__notion-download*",
-                    "mcp__notion__notion-convert*", "mcp__notion__notion-link-*",
-                    "mcp__notion__notion-set-*", "mcp__notion__notion-resolve-*",
-                    "mcp__notion__notion-calendar-*", "mcp__notion__notion-fetch",
-                    "mcp__notion__notion-search", "mcp__notion__*session*",
-                    "mcp__notion__*skill*", "mcp__notion__*agents*",
-                    "mcp__notion__notion-list-*", "mcp__notion__notion-get-*",
-                    "mcp__notion__notion-query-data-sources",
-                    "mcp__notion__notion-query-multiple*",
-                    "mcp__notion__notion-memory-*", "mcp__notion__notion-connector-*",
-                    "mcp__notion__notion-complete-*", "mcp__notion__notion-view-*",
-                ]
-            else:
-                disallowed.append("mcp__notion__*")
-            if "mcp__asana__get_task" not in needed_tools:
-                disallowed.append("mcp__asana__get_task")
-            if "mcp__slack__slack_read_canvas" not in needed_tools:
-                disallowed.append("mcp__slack__slack_read_canvas")
-            for gone in disallowed:
-                cmd += ["--disallowedTools", gone]
-
-            prompt = call_prompt(queries)
-            proc = subprocess.Popen(
-                cmd,
-                cwd="/tmp",
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=kind.env(),
-            )
-            if on_proc:
-                on_proc(proc)
+        if direct_reads:
             try:
-                stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=10)
-                return {"error": f"scout timed out after {timeout}s"}
-            finally:
-                if on_proc:
-                    on_proc(None)
-
-            if proc.returncode != 0:
-                if agent.KEY_REFUSED_RE.search(f"{stdout}\n{stderr}"):
-                    kind.forget_credential()
-                return {"error": f"scout exited {proc.returncode}: {(stderr or '')[-200:].strip()}"}
-
-            paired, stats = _parse_stream(stdout, queries, hook_dir=hook_dir)
-        finally:
-            shutil.rmtree(hook_dir, ignore_errors=True)
-        if not paired:
-            if agent.KEY_REFUSED_RE.search(f"{stdout}\n{stderr}"):
-                kind.forget_credential()
-            tail = (stderr or stdout)[-240:].strip()
-            return {"error": f"scout received no MCP results ({tail})"}
+                paired = direct.dispatch(servers, queries, timeout)
+                # All coverage checks still use the existing parser. A partial direct
+                # pass cannot create a paid retry job or advance any watermarks.
+                if [q for q, _ in paired] != queries:
+                    return {"error": "Direct read incomplete. Keeping the last verified checkpoint."}
+            except direct.ConnectorError as ex:
+                return {"error": str(ex), "retry_after": ex.retry_after}
+            stats = {"calls": len(paired), "usage": {"input_tokens": 0, "output_tokens": 0}}
+        else:
+            result = _claude_reads(kind, queries, timeout, on_proc)
+            if isinstance(result, dict):
+                return result
+            paired, stats = result
 
         complete = [(q, text) for q, text in paired if _complete_read(q, text)]
+        if direct_reads and len(complete) != len(queries):
+            return {"error": "Direct read incomplete. Keeping the last verified checkpoint."}
         covered = {q["tag"] for q, _ in complete}
         retries = [q for q in queries if q["tag"] not in covered]
         analysis = analyze_results(b, seen, meta, complete)
@@ -1893,7 +1939,8 @@ def check(
         seen["swept_slack_keys"] = pending["swept_slack"]
         seen["swept_canvas_hash"] = pending["swept_canvas"]
         seen["swept_email_ids"] = pending["swept_email"]
-        seen["last_stats"] = {"took_secs": took, **stats["usage"], "calls": stats["calls"]}
+        seen["last_stats"] = {"took_secs": took, **stats["usage"], "calls": stats["calls"],
+                              "transport": "direct" if direct_reads else "claude"}
 
         if not analysis["changed"]:
             seen.pop("pending_since", None)
@@ -1908,7 +1955,7 @@ def check(
                 )
             else:
                 DELTA.unlink(missing_ok=True)
-            if not always_write_delta and inputs == _inputs():
+            if not always_write_delta and not direct_reads and inputs == _inputs():
                 _recent = (inputs, began, analysis)
             _log_run("quiet", took, stats)
             return {
@@ -1974,6 +2021,7 @@ def check(
         return {
             "changed": True,
             "summary": summary,
+            "transport": "direct" if direct_reads else "claude",
             "retry_only": sorted({q["tool"].split("__")[1] for q in retries}) if retry_only else [],
             "delta_path": str(DELTA),
             "checked_at": analysis["checked_at"],

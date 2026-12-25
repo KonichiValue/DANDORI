@@ -533,10 +533,11 @@ any ticket that move the milestone; the page counts them for its progress bar.
 from __future__ import annotations
 
 import copy
-import fcntl
+import hashlib
 import json
 import os
 import re
+import sys
 import threading
 from collections import Counter
 from contextlib import contextmanager
@@ -549,9 +550,13 @@ ROOT = settings.REPO
 BOARD = settings.STATE_DIR / "board.json"
 LOCKFILE = settings.STATE_DIR / "board.lock"
 
-# What each loaded board looked like on disk, so save() can tell what this writer
-# changed from what somebody else wrote meanwhile. Keyed by the object, bounded
-# so read-only callers that forget `track_base=False` cannot grow it without end.
+# The compatibility cache is only for plain dictionaries supplied by callers.
+# A tracked load owns its snapshot until the writer releases the board, so a
+# long-running edit cannot lose its merge base when many other boards open.
+class _LoadedBoard(dict):
+    __slots__ = ("_base_text", "_existed")
+
+
 _BASES_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()
 _BASES: dict[int, tuple[dict, str]] = {}
@@ -578,6 +583,10 @@ def _int_id(val: object, default: int | None = None) -> int | None:
 
 
 def _remember(board: dict, text: str) -> None:
+    if isinstance(board, _LoadedBoard):
+        board._base_text = text
+        board._existed = True
+        return
     # The board object itself is held beside its text, so its id() cannot be
     # handed to a new dict while the entry is here and match the wrong base.
     with _BASES_LOCK:
@@ -590,15 +599,18 @@ def _remember(board: dict, text: str) -> None:
 
 def load(path: Path | None = None, track_base: bool = True) -> dict:
     path = path or BOARD
-    if not path.exists():
+    exists = path.exists()
+    if not exists:
         # Two writers can both be the first to add a ticket.
         board = {"version": 1, "checked_at": "", "next_id": 1, "tickets": []}
         text = json.dumps(board)
     else:
         text = path.read_text(encoding="utf-8")
         board = json.loads(text)
-    if track_base and path == BOARD:
-        _remember(board, text)
+    if track_base and path == BOARD and isinstance(board, dict):
+        board = _LoadedBoard(board)
+        board._base_text = text
+        board._existed = exists
     return board
 
 
@@ -606,22 +618,72 @@ def load(path: Path | None = None, track_base: bool = True) -> dict:
 def locked():
     """Hold `state/board.lock` for one read-merge-write.
 
-    An flock rather than a file that exists, so a writer that dies lets go of it
+    An OS lock rather than a file that exists, so a writer that dies lets go of it
     with its process and nothing ever has to decide a lock is stale. Held for the
     write only, which is milliseconds, never for a whole sweep: that is what lets
     an ask and a refresh run side by side.
     """
-    LOCKFILE.parent.mkdir(parents=True, exist_ok=True)
-    with _WRITE_LOCK:
-        with LOCKFILE.open("a") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+    with _WRITE_LOCK, io_util.file_lock(LOCKFILE):
+        yield
 
 
-def save(board: dict, path: Path | None = None) -> None:
+def _native_writer(path: Path):
+    """Only the desktop owner can merge its fixed, registered board."""
+    if (not getattr(sys, "_dandori_store", None) or path != BOARD
+            or path != settings.STATE_DIR / "board.json"):
+        return None
+    import workspace_app
+    owner = workspace_app.store()
+    if owner.path.with_name("board.json") != path or getattr(owner, "backend", None) != "rust":
+        raise ValueError("Reopen the current workspace before saving.")
+    return owner
+
+
+def _native_merge(owner, board: dict, base_text: str | None, signature: str | None) -> tuple[dict, str]:
+    """Run the three-way merge under the same lock used by command-line writers."""
+    guard = {}
+    # Send a second input only if another writer actually published a change.
+    # The worker reads the on-disk branch itself and checks its file identity.
+    base = None
+    if signature:
+        if BOARD.is_symlink() or BOARD.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError("The original board is unavailable for this save.")
+        if base_text is not None and BOARD.read_text(encoding="utf-8") != base_text:
+            base = base_text
+        if os.name == "nt":
+            with BOARD.open("rb") as handle:
+                guard["content_hash"] = hashlib.file_digest(handle, "sha256").hexdigest()
+    text = json.dumps(board, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    result = owner.merge_board(mine_text=text, base=base, signature=signature, stamp=now(),
+                               statuses=list(settings.asana_status_field().get("options") or {}), **guard)
+    # Never retry a write whose response was lost. Confirm that the published
+    # revision is still the same before accepting it as the next merge base.
+    if BOARD.is_symlink() or not BOARD.is_file() or BOARD.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("The board changed during the save. Review the latest version.")
+    raw = BOARD.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != result["hash"]:
+        raise ValueError("The board changed during the save. Review the latest version.")
+    saved = raw.decode("utf-8")
+    if base is not None:
+        return json.loads(saved), saved
+    # Keep the references held by the calling script after a direct save.
+    # Repairs only touch the four fields the native validator may normalize.
+    for t, j, name, value in result["fixes"]:
+        ticket = board["tickets"][t]
+        if j is None and name in ("events", "threads"):
+            ticket[name] = value
+        elif j is not None and name in ("prepared", "steps_done"):
+            item = ticket["items"][j]
+            if value is None:
+                item.pop(name, None)
+            else:
+                item[name] = value
+        else:
+            raise ValueError("Unexpected repair to the delivery board.")
+    return board, saved
+
+
+def _validate_before_save(board: dict) -> None:
     # The board is written by agents, so this is the only place a bad shape can be
     # stopped. Two items sharing a number makes "do 20" ambiguous; findings held as
     # dicts takes the whole page down with a TypeError halfway through a card.
@@ -636,40 +698,57 @@ def save(board: dict, path: Path | None = None) -> None:
             "board.next_id(board) rather than setting id by hand."
         )
 
+
+def save(board: dict, path: Path | None = None) -> None:
     path = path or BOARD
+    owner = _native_writer(path)
+    if owner is None:
+        _validate_before_save(board)
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked():
-        disk_text = path.read_text(encoding="utf-8") if path.exists() else ""
-        disk = json.loads(disk_text) if disk_text else None
-        with _BASES_LOCK:
-            entry = _BASES.get(id(board))
-        base_text = entry[1] if entry and entry[0] is board else None
-        merged = board
-        # Somebody wrote the board after this writer read it. Their change and
-        # this one both land; see the module docstring.
-        if disk is not None and base_text is not None and base_text != disk_text:
-            base_obj = json.loads(base_text)
-            mine = _without_replayed_jobs(base_obj, board, disk)
-            merged = merge(base_obj, mine, disk)
-            _reconcile_moved_items(base_obj, board, disk, merged)
-            _renumber_collisions(merged, disk)
-        if disk is not None:
-            vanished(disk, merged)
-            keep_earlier(disk, merged)
-        _check_additions(disk or {}, merged)
-        prune_ticked(merged)
-        problems = check(merged)
-        if problems:
-            raise ValueError(
-                "the board was not written, because merging it with what another "
-                "writer saved meanwhile would not render:\n  " + "\n  ".join(problems)
-            )
-        text = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
-        # Write to a unique sibling temp file at 0o600 and rename it into place.
-        # The rename is atomic on the same filesystem, so a crash, full disk, or
-        # concurrent writer in the same process never truncates or races on .tmp.
-        io_util.ensure_private_dir(path.parent)
-        io_util.atomic_write_text(path, text, mode=0o600)
+        if isinstance(board, _LoadedBoard):
+            base_text = board._base_text
+        else:
+            with _BASES_LOCK:
+                entry = _BASES.get(id(board))
+            base_text = entry[1] if entry and entry[0] is board else None
+        if owner is not None:
+            signature = owner._board_signature()
+            if signature is None and isinstance(board, _LoadedBoard) and board._existed:
+                raise ValueError("The board disappeared during the edit. Reopen the workspace.")
+            try:
+                merged, text = _native_merge(owner, board, base_text, signature)
+            except ValueError:
+                # Native validation covers both branches. Only pay for a second
+                # pass when it can explain a bad input to the caller in detail.
+                _validate_before_save(board)
+                raise
+        else:
+            disk_text = path.read_text(encoding="utf-8") if path.exists() else ""
+            disk = json.loads(disk_text) if disk_text else None
+            merged = board
+            # Somebody wrote the board after this writer read it. Their change and
+            # this one both land; see the module docstring.
+            if disk is not None and base_text is not None and base_text != disk_text:
+                base_obj = json.loads(base_text)
+                mine = _without_replayed_jobs(base_obj, board, disk)
+                merged = merge(base_obj, mine, disk)
+                _reconcile_moved_items(base_obj, board, disk, merged)
+                _renumber_collisions(merged, disk)
+            if disk is not None:
+                vanished(disk, merged)
+                keep_earlier(disk, merged)
+            _check_additions(disk or {}, merged)
+            prune_ticked(merged)
+            problems = check(merged)
+            if problems:
+                raise ValueError(
+                    "the board was not written, because merging it with what another "
+                    "writer saved meanwhile would not render:\n  " + "\n  ".join(problems)
+                )
+            text = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
+            io_util.ensure_private_dir(path.parent)
+            io_util.atomic_write_text(path, text, mode=0o600)
     # The caller goes on holding what is now on disk, so a second save from the
     # same writer merges against this one rather than undoing the other writer.
     if merged is not board:

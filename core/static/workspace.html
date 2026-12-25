@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="desk-key" content="__DESK_KEY__">
+<meta name="workspace-id" content="__WORKSPACE_ID__">
+<title>Today · DANDORI</title>
+<link rel="icon" href="/icon-192.png">
+<link rel="stylesheet" href="/workspace.css">
+<link rel="stylesheet" href="/workspace-themes.css">
+<link rel="stylesheet" id="themeArt">
+<link rel="stylesheet" href="/ticket.css">
+<script defer src="/ticket.js"></script>
+<script defer src="/workspace.js"></script>
+</head>
+<body>
+<header><nav><a class="logo" href="/workspace"><img alt="" src="/icon-192.png" width="36" height="36">DANDORI</a>
+<div id="modes" role="group" aria-label="View">
+<button id="workMode" aria-pressed="true">Today</button>
+<button id="weekMode" aria-pressed="false" hidden>Week</button>
+<button id="meetingMode" aria-pressed="false" hidden>Meeting scripts</button>
+<button id="milestoneMode" aria-pressed="false" hidden>Milestones</button></div>
+<a href="/desk" id="legacy" hidden>Full desk</a>
+<button id="health" title="Sync status" aria-controls="syncStatus" aria-expanded="false">Local workspace</button>
+<button id="settings" type="button" aria-label="Settings" title="Settings (,)"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.3"/><path d="M13.4 9.6a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg></button></nav></header>
+<div class="statusbar" id="syncStatus" hidden><div id="coverage"></div><section class="pulse" id="pulse" aria-label="Workspace overview">
+<button id="openJobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12M2 6l1.5 1.5L6 4M2 12l1.5 1.5L6 10M2 18l1.5 1.5L6 16"/></svg><span>Open items</span><b id="openCount">0</b></button>
+<button id="seeChanges"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3 -8 4 16 3 -8h5"/></svg><span>New updates</span><b id="newCount">0</b></button>
+<button id="meetings"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v5M16 3v5M3 11h18M8 16h4"/></svg><span id="meetingTitle">Meeting notes</span><b id="notesCount">0</b></button>
+</section><span id="lastChange" role="status" hidden></span><button id="checkBoard" hidden>Check for changes</button><button id="connections">Manage connections</button></div>
+<main>
+<div id="problem" hidden role="alert"></div>
+<section id="board" hidden>
+<div class="intro">
+<svg class="landscape" aria-hidden="true" viewBox="0 0 600 184" preserveAspectRatio="xMaxYMax slice">
+<circle cx="408" cy="94" r="67" fill="#ec5337"/>
+<g fill="none" stroke="currentColor" stroke-width="1.4" opacity=".34">
+<path d="M262 53h119m-82 8h55m60-25h85m-63 7h37"/>
+<path d="M505 65q10 -10 20 0q10 -10 20 0M484 74q7 -8 14 0q7 -8 14 0"/>
+</g>
+<path fill="#7cb6a7" d="M50 184 231 95q24 -11 43 0l125 52L563 84l37 5v95Z"/>
+<path fill="#438577" d="M110 184q89 -63 189 -41T522 119Q570 92 600 99v85Z"/>
+<path fill="#194b45" d="M245 184q105 -65 173 -48t182 -7v55Z"/>
+<g fill="none" stroke="#a3d3bd" stroke-width="1.2" opacity=".55">
+<path id="ridge" d="M276 183q86 -54 142 -39t182 -6"/>
+<use href="#ridge" y="7"/><use href="#ridge" y="14"/><use href="#ridge" y="21"/><use href="#ridge" y="28"/>
+</g>
+<g class="snow" fill="#fff"><circle cx="378" cy="62" r="3"/><circle cx="435" cy="86" r="4"/><circle cx="295" cy="114" r="3"/><circle cx="490" cy="91" r="3"/><circle cx="541" cy="36" r="4"/><circle cx="167" cy="129" r="4"/><circle cx="408" cy="110" r="3"/></g>
+</svg>
+<div class="greeting"><small id="date"></small><h1 id="viewTitle">Today</h1><p id="focus"></p></div>
+<input id="search" type="search" aria-label="Search jobs, tickets or sources" placeholder="Find a job or ticket">
+<button id="newTask" aria-expanded="false" aria-controls="capture">＋ New task</button>
+</div>
+
+<form id="capture" hidden><span aria-hidden="true">＋</span><input id="title" placeholder="Add a task…" aria-label="New local task" required maxlength="500"><button class="primary">Add</button></form>
+<div class="toolbar"><div id="tabs" aria-label="Filter tasks"></div>
+<button id="prep" hidden title="Use the delivery assistant to update meeting notes and scripts">Update scripts</button>
+<select id="kind" aria-label="Source type" hidden></select></div>
+<div class="columns" id="split">
+<section id="queue" aria-label="Results">
+<div class="line"><small id="count"></small><button class="plain" id="read" hidden>Mark updates as seen</button></div>
+<div id="items"></div>
+<div id="empty" hidden><img alt="" src="/icon-192.png" width="70" height="70">
+<h2 id="emptyTitle"></h2><p id="emptyBody"></p><button id="addSource">Choose connections</button></div>
+</section>
+<article id="detail" hidden tabindex="-1" aria-labelledby="headline">
+<div class="line"><small id="origin"></small><button class="plain" id="backToList">Back to list</button></div>
+<h2 id="headline"></h2><p id="when"></p><a id="link" target="_blank" rel="noopener noreferrer" hidden>View original ↗</a>
+<div id="detailTabs" role="group" aria-label="Ticket details" hidden></div>
+<pre id="evidence"></pre>
+<div id="ticket" hidden></div>
+<button id="jobBrief" class="plain" hidden>Prepare ticket brief</button>
+<section id="drafts" hidden aria-label="Delivery drafts"></section>
+<div id="outdated" hidden class="notice">New evidence is available. Your text is safe here. <button id="compare">See latest</button></div>
+<details id="savedPacket" hidden><summary>Earlier handoff · evidence changed</summary>
+<label>Your edited text from the previous version<textarea rows="6" readonly id="previousText"></textarea></label>
+<button id="discardPacket">Discard earlier text</button></details>
+<div id="workActions" hidden>
+<button id="completeJob" title="Close this job on the delivery board" class="primary">Mark done</button>
+<button id="assignJob" title="Record who you need a reply from">Waiting on…</button><button id="mineJob">Back to me</button>
+<details id="otherMoves"><summary>More actions</summary>
+<p>These actions only record what happened on your board.</p>
+<div class="line"><button id="sentJob">Already sent</button><button id="dropJob">Drop job</button></div></details>
+<form id="waitForm" hidden><input id="waitWho" aria-label="Waiting on" required maxlength="80" placeholder="Person or team"><button>Save</button></form></div>
+<details id="privateNote"><summary>Private notes</summary>
+<label>Private notes<textarea rows="5" id="note" maxlength="20000"></textarea></label>
+<p id="basis"></p><div class="line"><button id="saveNote" class="primary">Save note</button><button id="undo">Undo note</button><button id="done">Archive</button></div>
+</details>
+<details id="assistant" hidden><summary id="askTitle">Ask about this item</summary><label>Question<textarea rows="2" maxlength="3000" id="question"></textarea></label>
+<button id="preview">Review evidence</button>
+<div id="transfer" hidden><label>Preview<textarea rows="7" id="packet"></textarea></label><p class="muted">Only this item and your question are included. Check permissions and sensitive details before sharing.</p>
+<div class="line"><button id="copy">Copy for assistant</button><button id="ask" class="primary">Ask Claude Code</button></div>
+<pre id="answer" aria-live="polite"></pre></div></details>
+</article>
+<p id="hint">Choose a task to see its details.</p>
+</div></section>
+<dialog id="briefDialog" aria-labelledby="briefTitle">
+<div class="line"><h2 id="briefTitle">Review handoff</h2><button id="closeBrief">Close</button></div>
+<p id="briefScope"></p>
+<label>Review before sharing<textarea readonly id="briefText" rows="12"></textarea></label>
+<p id="briefNote" role="status"></p>
+<div class="line"><button id="copyBrief">Copy brief</button><button class="primary" id="openBrief" hidden></button></div>
+</dialog>
+<dialog id="preferences" aria-labelledby="prefsTitle">
+<div class="line"><img src="/icon-192.png" alt="" width="44" height="44"><small id="welcome">Workspace settings</small><button class="plain" id="dismiss">Close</button></div>
+<h2 id="prefsTitle">Make DANDORI yours</h2>
+<nav id="settingsLinks" aria-label="Workspace settings">
+<button id="goConnections" type="button">Connections</button>
+<button id="goSync" type="button">Sync and privacy</button>
+<button id="goUpdates" type="button">App updates</button>
+</nav>
+<p id="explain">Choose a starting point. You can change everything later.</p>
+<form id="profile">
+<div class="theme-choice"><label>Theme<select id="theme"><option value="desk" id="followDesk">Follow delivery desk</option><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option><option value="plain">Plain</option><option value="kraken">Kraken</option><option value="ukiyoe">Ukiyo-e</option><option value="ai">Ai 藍</option><option value="sakura">Sakura 桜</option><option value="christmas">Christmas</option><option value="koke">Koke 苔</option><option value="sumi">Sumi 墨</option><option value="yoru">Yoru 夜</option></select></label>
+<div class="intro theme-sample" aria-hidden="true"><span id="themeName"></span></div></div>
+<fieldset id="roles"><legend>What do you do?</legend>
+<label><input type="radio" name="role" value="cdl"><b>Delivery</b><span>Commitments &amp; replies</span></label>
+<label><input type="radio" name="role" value="ce"><b>Engineering</b><span>Issues &amp; reviews</span></label>
+<label><input type="radio" name="role" value="custom"><b>Custom</b><span>Start with tasks</span></label></fieldset>
+<div class="pair"><label>Your name <input id="name" maxlength="80" placeholder="Optional"></label>
+<label>Preferred assistant<select id="ai"><option value="off">No AI</option><option value="claude-code">Claude Code · Ask</option>
+<option value="claude-desktop">Claude Desktop</option><option value="chatgpt">ChatGPT</option><option value="codex">Codex</option><option value="grok-build">Grok Build</option><option value="cursor">Cursor</option></select></label></div>
+<p class="muted" id="aiHint">No messages are sent automatically.</p>
+<details id="more"><summary>Sync and privacy</summary>
+<div><label>Check connected sources<select id="interval"><option value="2">Every 2 minutes</option><option value="5">Every 5 minutes</option><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="0">Manually</option></select></label>
+</div>
+<label class="check"><input type="checkbox" id="home">Open Today on launch</label>
+<label class="check"><input type="checkbox" id="alerts">Notify me about new activity on Mac</label>
+<label class="check"><input type="checkbox" id="quiet">Mute notifications outside 08:00–20:00</label>
+<label class="check"><input type="checkbox" id="share">Allow connected assistants to read Today through MCP</label>
+<p class="muted">This includes source summaries in this workspace. Private notes stay local.</p>
+</details>
+<div class="line"><button id="save" class="primary">Save settings</button><button type="button" id="copyProfile">Copy preferences</button></div>
+<details><summary>Import preferences</summary><textarea id="preset" rows="3" placeholder="Paste a DANDORI profile here"></textarea><button type="button" id="apply">Preview preferences</button></details>
+</form>
+<hr><div class="line"><h3 id="connectionsTitle" tabindex="-1">Connections</h3><button id="connect">Add a source</button></div>
+<p id="recommend"></p><div id="accounts"></div>
+<section id="deliveryLinks" hidden>
+<div class="line"><h3>Delivery connections</h3><button id="checkLinks">Test connections</button></div>
+<p id="checkStatus" role="status"></p><a id="authLink" hidden target="_blank" rel="noopener noreferrer">Continue sign-in ↗</a>
+<div id="checks"></div></section>
+<a href="/setup" id="advanced">Set up the Asana and Slack delivery desk</a>
+<hr><div class="line"><h3 id="updatesTitle" tabindex="-1">App updates</h3><small id="version"></small></div>
+<p id="updateStatus" role="status"></p>
+<label id="autoBox" hidden class="check"><input type="checkbox" id="autoUpdates">Check automatically</label>
+<button hidden id="update">Check for updates</button>
+<hr><div class="line"><button id="backup">Back up locally</button><button id="quit" hidden>Quit DANDORI</button></div>
+<p class="muted">Local backups include private data. Use encrypted transfer when switching devices.</p>
+</dialog>
+<dialog id="connection" aria-labelledby="sourceTitle">
+<div class="line"><small>Settings / Connections</small><button class="plain" data-close>Close</button></div>
+<h2 id="sourceTitle">Add a source</h2>
+<p id="sourceIntro">Choose an approved account and preview the records before connecting.</p>
+<div id="noServers" hidden class="notice">Add your team’s approved OAuth profile to the connections folder, then choose Find new servers. Local tasks work without a connection.</div>
+<details><summary>Advanced server setup</summary><p>Set DANDORI_MCP_TEAM_ENDPOINT to the HTTPS address and DANDORI_MCP_TEAM_TOKEN to a scoped read-only credential in the launch environment. Replace TEAM with a unique account ID. For browser sign-in use DANDORI_MCP_TEAM_OAUTH with approved provider metadata. Restart the app after provisioning. Never paste credentials into a tool argument.</p></details>
+<p class="line"><button id="folder">Open connections folder</button><button id="reloadCatalog">Find new servers</button></p>
+<p id="directory"></p>
+<div id="provision">
+<label>Account<select id="server"></select></label><p id="endpoint"></p>
+<div class="line"><button id="signin" class="primary">Sign in</button><a id="authorize" target="_blank" rel="noopener noreferrer" hidden>Continue in your browser ↗</a></div>
+<p id="auth" role="status"></p>
+<div id="recommended" hidden><label>Team connection<select id="quick"></select></label>
+<p id="readScope"></p><button id="quickTest" class="primary">Preview records</button></div>
+<button id="discover">Find read tools</button>
+<div id="mapping" hidden>
+<div class="pair"><label>Service<select id="provider"></select></label><label>Read tool<select id="tool"></select></label></div>
+<label>Tool arguments · JSON<textarea rows="3" id="args" spellcheck="false" autocomplete="off">{}</textarea></label>
+<details><summary>Feature and field mapping</summary><label>Feature<select id="feature"></select></label>
+<label>Result fields<textarea id="fields" rows="9" spellcheck="false"></textarea></label><pre id="schema"></pre></details>
+<button id="test">Preview records</button>
+</div><div hidden id="approval" aria-labelledby="reviewScope" role="region"><h3 id="reviewScope" tabindex="-1"></h3>
+<p id="sample"></p><p class="muted">Only the selected scope is checked. Search results may omit records. Items remain until explicitly removed or disconnected.</p>
+<button class="primary" id="accept">Connect this source</button></div></div>
+</dialog>
+<div id="message" role="status" hidden></div>
+</main>
+</body></html>

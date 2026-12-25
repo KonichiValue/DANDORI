@@ -136,6 +136,8 @@ def _launchctl(*args: str) -> bool:
 
 
 def off(job: str, prefix: str = PREFIX) -> None:
+    if sys.platform != "darwin":
+        return
     uid = os.getuid()
     path = plist_path(job, prefix)
     _launchctl("bootout", f"gui/{uid}/{prefix}.{job}") or (
@@ -144,6 +146,8 @@ def off(job: str, prefix: str = PREFIX) -> None:
 
 
 def on(job: str) -> bool:
+    if sys.platform != "darwin":
+        return False
     settings.LOGS_DIR.mkdir(parents=True, exist_ok=True)
     AGENTS.mkdir(parents=True, exist_ok=True)
     for old in OLD_PREFIXES:
@@ -165,6 +169,8 @@ def on(job: str) -> bool:
 
 
 def loaded() -> set[str]:
+    if sys.platform != "darwin":
+        return set()
     try:
         out = subprocess.run(["launchctl", "list"], capture_output=True, text=True).stdout
     except OSError:

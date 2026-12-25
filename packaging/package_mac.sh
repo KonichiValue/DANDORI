@@ -39,34 +39,9 @@ print -r -- "=== Packaging $APP_NAME $VER_LABEL ==="
 print -r -- "1. Running pre-package checks (./core/check.py --quiet)..."
 python3 "$REPO/core/check.py" --quiet
 
-# 2. Build icons if needed.
-print -r -- "2. Building application icons..."
-if [[ ! -f "$REPO/packaging/icon.png" || "$REPO/packaging/make_icon.py" -nt "$REPO/packaging/icon.png" ]]; then
-  python3 "$REPO/packaging/make_icon.py" "$REPO/packaging/icon.png" >/dev/null
-fi
-ICONSET="$STAGE/icon.iconset"
-mkdir -p "$ICONSET"
-for s in 16 32 64 128 256 512 1024; do
-  sips -z $s $s "$REPO/packaging/icon.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null 2>&1
-done
-for s in 16 32 128 256 512; do
-  cp "$ICONSET/icon_$((s * 2))x$((s * 2)).png" "$ICONSET/icon_${s}x${s}@2x.png" 2>/dev/null || true
-done
-if ! iconutil -c icns "$ICONSET" -o "$REPO/packaging/icon.icns" 2>/dev/null; then
-  python3 - "$ICONSET" "$REPO/packaging/icon.icns" <<'PY'
-import struct, sys
-from pathlib import Path
-chunks = []
-for size, tag in [(16,b"icp4"),(32,b"icp5"),(64,b"icp6"),(128,b"ic07"),(256,b"ic08"),(512,b"ic09"),(1024,b"ic10")]:
-    raw = (Path(sys.argv[1]) / f"icon_{size}x{size}.png").read_bytes()
-    chunks.append(tag + struct.pack(">I", 8+len(raw)) + raw)
-data = b"".join(chunks)
-Path(sys.argv[2]).write_bytes(b"icns" + struct.pack(">I", 8+len(data)) + data)
-PY
-fi
-for s in 192 512; do
-  sips -z $s $s "$REPO/packaging/icon.png" --out "$REPO/packaging/icon-$s.png" >/dev/null 2>&1
-done
+# 2. Use the same multiresolution Dock artwork as the native build.
+print -r -- "2. Staging application icons..."
+cp "$REPO/packaging/dock.icns" "$REPO/packaging/icon.icns"
 
 # 3. Assemble the self-contained DANDORI.app bundle.
 print -r -- "3. Assembling standalone $APP_NAME.app..."

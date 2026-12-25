@@ -13,9 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core"))
 import check
 
-REQUIRED = {"core/desk_client.py", "tests/local_http.py", "core/static/christmas.css",
+REQUIRED = {"core/native_http.py", "core/native_runtime.py", "core/native_store.py", "core/desk_watch.py", "core/desk_client.py", "tests/local_http.py", "core/static/christmas.css",
+            "core/static/workspace.html", "core/static/workspace.js", "core/static/workspace.css",
+            "core/static/ticket.js", "core/static/ticket.css", "core/delivery_view.py",
             "core/settings.py", "core/serve.py", "install.sh", "bin/DANDORI",
-            "packaging/launch_dandori.sh", "packaging/stage_runtime.py"}
+            "packaging/launch_dandori.sh", "packaging/stage_runtime.py", "packaging/dandori.png"}
 GENERATED = ("packaging/icon.png", "packaging/icon.icns")
 
 
@@ -34,7 +36,7 @@ def stage(root: Path, destination: Path, version: str) -> None:
                 or path.name in {"config.json", "board.json", "asks.json", "profile.md", "settings.local.json"}
                 or {"state", "logs", "output", "tmp", "__pycache__"}.intersection(path.parts)):
             raise ValueError(f"Unexpected private or invalid path: {name!r}")
-        if path.parts[0] in {".github", ".gitignore", "clients", "cortex.yaml"}:
+        if path.parts[0] in {".github", ".gitignore", "clients", "cortex.yaml", "desktop"}:
             continue
         src = root / path
         if src.is_symlink():

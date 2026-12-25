@@ -1,0 +1,544 @@
+"""Offline workspace invariants. All records and grants are synthetic."""
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "core"))
+import connectors
+import settings
+import workspace_app as app
+from workspace_store import Conflict, DEFAULTS, Store, digest
+
+
+def result(title="New task", cursor="next", identifier="1"):
+    row = {"id": identifier, "title": title, "text": "Review public documentation."}
+    row["revision"] = digest(row)
+    return {"items": [row], "complete": True, "cursor": cursor}
+
+
+SERVER = {"id": "team", "endpoint": "https://example.org/mcp"}
+CFG = dict(SERVER, capabilities={"work": {"tool": "list_tasks", "schema_hash": "1"*64,
+            "items": "items", "fields": {"id":"id","title":"title"}}})
+
+
+class Workspace(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        for obj in [patch.multiple(settings, STATE_DIR=self.home/"state", CLIENT_DIR=self.home,
+                                   CONFIG=self.home/"config.json"), patch.dict(os.environ, {}, clear=True)]:
+            obj.start()
+            self.addCleanup(obj.stop)
+        self.s = app.store()
+        self.s.configure(dict(DEFAULTS, role="ce"), 0, 0)
+
+    def source(self):
+        self.s.connect(CFG, "work", "Work", result(), None, 0)
+        return self.s.snapshot()["sources"][0]
+
+    def test_automatic_batch_never_duplicates_a_running_check(self):
+        self.source()
+        with self.assertRaises(ValueError):
+            self.s.schedule(299, 4)
+        self.assertEqual(self.s.schedule(299, 3), ([], 300))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            attempts = list(pool.map(lambda _: self.s.schedule(300, 3), range(3)))
+        jobs = [job for batch, _ in attempts for job in batch]
+        self.assertEqual(len(jobs), 1)
+        self.assertTrue(all(due == 480 for _, due in attempts))
+        self.assertIsNone(self.s.claim(301, "team.work"))
+        self.s.finish(jobs[0], 320, result())
+        self.assertEqual(self.s.schedule(321, 2), ([], 620))
+        self.s.configure(dict(DEFAULTS, interval=0), 1, 330)
+        self.assertEqual(self.s.schedule(999, 3), ([], None))
+
+    def test_native_and_source_home_preference(self):
+        settings.CONFIG.write_text("{}")
+        self.assertTrue(app.home())
+        self.s.configure(dict(DEFAULTS, home=False), 1, 1)
+        self.assertEqual(app.home(), bool(getattr(sys, "_dandori_store", None)))
+        with Store(self.home/"state").open(write=True) as db:
+            db.execute("DELETE FROM prefs")
+        self.assertTrue(app.home())
+
+    def test_delivery_week_calendar_and_revision(self):
+        import calendar_sync
+        import render_week
+        from datetime import timedelta
+        (settings.STATE_DIR/"board.json").write_bytes((ROOT/"core/setup/sample-board.json").read_bytes())
+        revision = app.command({"action":"delivery"})["revision"]
+        query = dict(action="delivery", room="week", revision=revision)
+        monday = settings.today() - timedelta(days=settings.today().weekday())
+        calendar = {"events":[dict(date=monday.isoformat(), id="a", at="10:30",
+                                   title="Review", work=True, private="NEVER", join="https://example.org/join")]}
+        calendar.update({"from":monday.isoformat(), "to":(monday + timedelta(days=4)).isoformat(),
+                         "off_days":[monday.isoformat(), "2099-12-31"]})
+        notes = {"a":dict(state="unread", refs=["READ-GAP"], notes=dict(title="Notes", url="https://example.org/n"))}
+        with patch.object(calendar_sync, "load_raw", return_value=calendar), \
+             patch.object(calendar_sync, "minutes", return_value=notes), \
+             patch.object(render_week, "over", return_value=True):
+            week = app.command(query)
+            self.assertTrue(week["calendar"])
+            self.assertEqual(len(week["days"]), 5)
+            event, = week["days"][0]["events"]
+            self.assertEqual(event["read"], "unread")
+            self.assertEqual(event["refs"], ["READ-GAP"])
+            self.assertEqual(event["notes"], notes["a"]["notes"])
+            self.assertNotIn("join", event)
+            self.assertNotIn("NEVER", json.dumps(week))
+            self.assertEqual(week["offDays"], [monday.isoformat()])
+            next_week = app.command(dict(query, offset=1))
+            self.assertFalse(next_week["calendar"])
+            self.assertFalse(any(day["events"] for day in next_week["days"]))
+            self.assertEqual(app.dispatch(dict(query, offset=53))[0], 400)
+            self.assertEqual(app.dispatch(dict(query, revision="stale"))[0], 409)
+
+    def test_delivery_index_detail_and_scope(self):
+        import render
+        fixture = settings.STATE_DIR / "board.json"
+        self.assertIsNone(app.command({"action":"delivery"})["revision"])
+        data = json.loads((ROOT/"core/setup/sample-board.json").read_bytes())
+        data["tickets"].append({"id":"quiet", "ref":"QUIET", "title_en":"Quiet ticket",
+            "items":[], "prep":{"script":[{"lines":[{"ja_ruby":"{確認|かくにん}します"}]}]}})
+        data["script"]["for_date"] = "2099-01-01"
+        data["script"]["before_start"] = ["Check agenda", {"what":"Review items","private":"PRIVATE"}]
+        data["sessions"][0].update(agenda=[{"topic":"Update","owner":"Jordan"}],
+                                   timetable=[{"at":"11:30","what":"End","mine":True}], bring=["Notes"])
+        data["milestones"] = [{"id":"release","name":"Release","target":"2099-01-02",
+            "items":[3,8,8], "phases":[{"what":"Test","state":"now","items":[4]}],
+            "tickets":[{"ref":"QUIET"}]}]
+        data["prioritization"] = {"builds":[{"kt":"KT-00042", "ticket":"READ-GAP", "wave":"Wave 1",
+            "wave_end":"2099-01-01", "why":"PRIVATE"}, {"kt":"OTHER", "ticket":"QUIET", "wave":"OTHER-WAVE"}]}
+        t = data["tickets"][1]
+        t["prep"]["explainer"] = {"if_asked":[{"q":"When?", "a":"Tomorrow", "extra":"PRIVATE"}],
+                                  "facts":[{"label":"Scope","value":"Subset"}]}
+        t["events"] = [{"on":"2026-10-24","at":"11:00","what":"Older"},
+                       {"on":"2026-10-24","at":"12:00","what":"Newest","source_url":"https://example.org"}]
+        t["items"][1]["steps"] = ["確認", "Test"]
+        t["items"][1]["steps_done"] = {"確認":"2026-10-24 12:30"}
+        t["items"][1]["after"] = 3
+        t["items"][2]["after"] = 8
+        t["items"][2]["draft"] = {"target":"Review", "body_ruby":"{下書|したが}き", "extra":"PRIVATE"}
+        fixture.write_text(json.dumps(data))
+        index = app.command({"action":"delivery"})
+        state = app.command({"action":"state"})
+        self.assertEqual(index["revision"], state["deliveryRevision"])
+        self.assertEqual(index["board"], render.stamp(False))
+        self.assertEqual(len(index["tickets"]),len(data["tickets"]))
+        self.assertTrue(index["tickets"][-1]["has_script"])
+        self.assertEqual(index["script"]["before_start"], [{"what":"Check agenda"},{"what":"Review items"}])
+        self.assertEqual(index["sessions"][0]["agenda"][0]["topic"], "Update")
+        self.assertTrue(index["sessions"][0]["timetable"][0]["mine"])
+        self.assertEqual(index["sessions"][0]["bring"],["Notes"])
+        self.assertIn("dropped", [j["state"] for j in index["tickets"][0]["jobs"]])
+        ms = index["milestones"][0]
+        self.assertEqual((ms["done"], ms["total"], ms["items"]), (1, 2, ["3", "8"]))
+        def read(ref):
+            return app.command({"action":"delivery", "ref":ref, "revision":index["revision"]})["ticket"]
+        active = read("READ-GAP")
+        self.assertTrue(active["stale"])
+        self.assertEqual(active["events"][0]["what"], "Newest")
+        self.assertEqual(active["milestones"], ["release"])
+        self.assertEqual(active["prep"]["explainer"]["if_asked"][0]["a"], "Tomorrow")
+        self.assertEqual(active["builds"][0]["wave"], "Wave 1")
+        self.assertEqual(active["builds"][0]["wave_end"], "2099-01-01")
+        self.assertEqual(len(active["builds"]), 1)
+        self.assertEqual(active["jobs"][1]["steps"][0], dict(index=1,text="確認",done=True,
+                                                              revision=render.step_revision("確認")))
+        self.assertEqual(active["jobs"][1]["after"], "3")
+        self.assertEqual(active["jobs"][2]["after"], "")
+        quiet = read("QUIET")
+        self.assertEqual(quiet["prep"]["script"][0]["lines"][0]["ja_ruby"], "{確認|かくにん}します")
+        self.assertEqual(quiet["milestones"], ["release"])
+        for secret in ("PRIVATE","OTHER-WAVE","{確認|かくにん}します","{下書|したが}き"):
+            self.assertNotIn(secret, str(index)+str(active))
+        for secret in ("Newest","When?","Wave 1"):
+            self.assertNotIn(secret, str(index))
+        item = next(i for i in state["items"] if i["job"] == "5")
+        self.assertEqual(app.command({"action":"detail","id":item["id"]})["drafts"][0]["ruby"],"{下書|したが}き")
+        self.assertEqual(app.dispatch({"action":"delivery","ref":"missing"})[0],409)
+        self.assertEqual(app.dispatch({"action":"delivery","ref":[]})[0],400)
+        data["milestones"][0]["status"]="at-risk"
+        fixture.write_text(json.dumps(data))
+        with self.assertRaises(Conflict):
+            read("QUIET")
+        refresh = app.command({"action":"state","after":state["seq"]})
+        self.assertNotEqual(refresh["deliveryRevision"],index["revision"])
+        self.assertEqual(refresh["items"],[])
+        fixture.unlink()
+        self.assertEqual(app.dispatch({"action":"delivery"})[0],409)
+
+    def test_scoped_handoff_rechecks_board_before_return_or_launch(self):
+        import serve_ai
+        fixture = settings.STATE_DIR / "board.json"
+        fixture.write_bytes((ROOT/"core/setup/sample-board.json").read_bytes())
+        data = json.loads(fixture.read_bytes())
+        request = dict(ref="item:7", target="copy-brief", draft=1, deliveryRevision=app.delivery_revision())
+        with patch.object(serve_ai.mcp_server.B, "load", return_value=data), patch.object(serve_ai, "_launch") as launch:
+            code, brief = serve_ai.open_in_ai(request)
+            self.assertEqual(code, 200)
+            self.assertTrue(brief["portable"])
+            self.assertIn("TARIFF-BACKDATE", brief["brief"])
+            self.assertNotIn("REFUND-APPROVAL",brief["brief"])
+            self.assertEqual(serve_ai.open_in_ai(dict(request, ref="board"))[0], 400)
+            self.assertEqual(serve_ai.open_in_ai(dict(request, deliveryRevision="old"))[0], 409)
+            with patch.object(app, "delivery_revision", side_effect=[request["deliveryRevision"],"changed"]):
+                self.assertEqual(serve_ai.open_in_ai(dict(request, target="cursor"))[0], 409)
+            launch.assert_not_called()
+
+    def test_delivery_read_race_rejects_stale_stamp(self):
+        fixture = settings.STATE_DIR / "board.json"
+        fixture.write_bytes((ROOT / "core/setup/sample-board.json").read_bytes())
+        previous = app.command({"action":"delivery"})
+        original = self.s.ticket_view
+        def change(*args):
+            result=original(*args)
+            fixture.write_bytes(fixture.read_bytes()+b" ")
+            return result
+        with patch.object(self.s, "ticket_view", side_effect=change):
+            self.assertEqual(app.dispatch({"action":"delivery", "ref":"READ-GAP", "revision":previous["revision"]})[0],409)
+
+    def test_original_theme_catalog_and_inherited_changes(self):
+        import render_dialogs
+        from workspace_store import DESK_THEMES
+        self.assertEqual(tuple(k for k, _, _ in render_dialogs.THEMES), DESK_THEMES)
+        page = (ROOT/"core/static/workspace.html").read_text()
+        style = (ROOT/"core/static/workspace-themes.css").read_text()
+        rev = 1
+        for name in DESK_THEMES:
+            with self.subTest(name=name):
+                self.assertIn(f'<option value="{name}">', page)
+                self.assertIn(f"[data-theme={name}]", style)
+                self.s.configure(dict(DEFAULTS, theme=name), rev, rev)
+                rev += 1
+                self.assertEqual(self.s.snapshot()["prefs"]["theme"], name)
+        path = self.home/"state/prefs.json"
+        with patch.object(app,"legacy",return_value=True), \
+             patch("serve_agent.sync_status_info",return_value=("Checked", "ok")), \
+             patch.object(settings, "auto_sweep_mins",return_value=0):
+            with Store(self.home/"state").open(write=True) as db:
+                db.execute("DELETE FROM prefs")
+            path.write_text(json.dumps({"desk-theme":"christmas","other":"excluded"}))
+            first = app.command({"action":"state"})
+            self.assertEqual(first["deskTheme"], "christmas")
+            self.assertEqual(first["prefs"]["theme"], "desk")
+            self.assertNotIn("excluded", str(first))
+            for name,expected in (("yoru","yoru"),("unknown","plain")):
+                path.write_text(json.dumps({"desk-theme":name}))
+                current = app.command({"action":"state","after":first["seq"]})
+                self.assertTrue(current["same"])
+                self.assertEqual(current["deskTheme"],expected)
+
+    def test_health_on_unchanged_board(self):
+        import serve_agent
+        with patch.object(app, "legacy", return_value=True), \
+             patch.object(serve_agent, "sync_status_info", return_value=("Up to date", "ok")), \
+             patch.dict(serve_agent.job, {}, clear=True), \
+             patch.dict(serve_agent.cal, {"state": "idle"}), \
+             patch.dict(serve_agent.scout_state, {"state": "idle"}), \
+             patch.object(settings, "auto_sweep_mins", return_value=0):
+            after = self.s.snapshot()["seq"]
+            def check():
+                result = app.command({"action": "state", "after": after})
+                self.assertTrue(result["same"])
+                return result
+            serve_agent.set_job("failed", "Display failed")
+            self.assertTrue(check()["legacyWarning"])
+            self.assertIn("failed", check()["legacyCheck"])
+            serve_agent.set_job("needs_login")
+            self.assertIn("Sign in", check()["legacyCheck"])
+            serve_agent.set_job("failed", kind="ask")
+            self.assertFalse(check()["legacyWarning"])
+            serve_agent.scout_state["state"] = "waiting"
+            self.assertTrue(check()["legacyWarning"])
+            serve_agent.cal["state"] = "failed"
+            self.assertTrue(check()["calendarBehind"])
+
+    def test_meeting_receipt_matches_calendar_and_backoff(self):
+        from datetime import datetime, timedelta, timezone
+        import calendar_sync
+        import serve_agent
+        end = datetime(2026, 12, 24, 11, 0, tzinfo=timezone.utc)
+        checked = end + timedelta(seconds=40)
+        with patch.object(calendar_sync, "_awaiting_notes", return_value=[end]), \
+             patch.object(calendar_sync, "seen_at", return_value=checked.isoformat()), \
+             patch.object(app, "legacy", return_value=True), \
+             patch.object(serve_agent, "sync_status_info", return_value=("Checked", "ok")), \
+             patch.dict(serve_agent.cal, {"state":"idle", "limited_until":0, "retry_after":0}), \
+             patch.object(settings, "now", return_value=checked), \
+             patch.object(settings, "auto_sweep_mins", return_value=5):
+            def plan():
+                return app.command({"action":"state", "after":self.s.snapshot()["seq"]})["calendarPlan"]
+            receipt = plan()
+            self.assertEqual(receipt["waiting"], 1)
+            self.assertEqual(receipt["checked"], int(checked.timestamp()))
+            self.assertEqual(receipt["next"], int(end.timestamp()) + 120)
+            self.assertFalse(calendar_sync.due(end + timedelta(seconds=119)))
+            self.assertTrue(calendar_sync.due(end + timedelta(seconds=120)))
+            retry = int(end.timestamp()) + 900
+            serve_agent.cal.update(state="failed", limited_until=retry)
+            self.assertEqual(plan()["next"], retry)
+            self.assertTrue(plan()["failed"])
+            with patch.object(settings, "auto_sweep_mins", return_value=0):
+                self.assertIsNone(plan()["next"])
+            weekend = end + timedelta(days=2)
+            self.assertEqual(calendar_sync.check_plan(weekend)["next"],
+                             int((end + timedelta(days=4)).replace(hour=7).timestamp()))
+
+    def test_resume_after_restart_and_retry_deadline(self):
+        self.source()
+        self.assertIsNone(self.s.claim(299))
+        job = self.s.claim(300)
+        self.assertEqual(job["cursor"], "next")
+        reopened = Store(self.home/"state")
+        self.assertIsNone(reopened.claim(310))
+        reclaimed = reopened.claim(500)
+        self.assertEqual(0, self.s.finish(job, 501, result("stale")))
+        reopened.finish(reclaimed, 502, error=connectors.ConnectorError("rate_limit","Wait",80))
+        self.assertIsNone(self.s.claim(581,"team.work"))
+        j = self.s.claim(582,"team.work")
+        self.assertEqual(j["cursor"], "next")
+        self.assertEqual(j["checked"], 0)
+        self.assertEqual(self.s.detail(1)["title"], "New task")
+
+    def test_cannot_advance_partial_or_failed_page(self):
+        self.source()
+        j = self.s.claim(300)
+        self.s.finish(j, 302, dict(result("Incomplete", "skip"), complete=False))
+        again = self.s.claim(400)
+        self.assertEqual(again["cursor"], "next")
+        self.assertEqual(self.s.detail(1)["title"], "New task")
+        multi = result("Crash")
+        multi["items"].append({"id":"2"})
+        with self.assertRaises(KeyError):
+            self.s.finish(again, 404, multi)
+        self.assertEqual(self.s.detail(1)["title"], "New task")
+
+    def test_deleted_and_disconnected_preserve_notes(self):
+        src = self.source()
+        before = self.s.snapshot()
+        self.s.edit("note",dict(self.s.detail(1),note="Private"),1)
+        self.s.finish(self.s.claim(300),301,{"complete":True,"items":[{"deleted":True,"id":"1"}]})
+        self.assertEqual(self.s.detail(1)["source"],"local")
+        self.assertEqual(self.s.detail(1)["note"],"Private")
+        pending = self.s.claim(620)
+        self.s.remove(src["id"],src["generation"],621)
+        self.s.finish(pending,622,result("Late"))
+        self.assertNotIn("Late",str(self.s.snapshot(before["seq"])))
+        self.assertNotIn("Private",str(self.s.snapshot()["items"][0].get("note")))
+
+    def test_review_only_rendered_updates_and_protect_later_replies(self):
+        self.source()
+        batch = result("Changed")
+        batch["items"].extend(result(f"Reply {i}", identifier=str(i))["items"][0] for i in (2, 3))
+        self.s.finish(self.s.claim(300), 301, batch)
+        seq = self.s.snapshot()["seq"]
+        self.s.finish(self.s.claim(601), 602, result("Newer reply"))
+        with self.assertRaises(ValueError):
+            self.s.edit("review", {"through": seq, "ids": [2, False]}, 603)
+        self.assertEqual(self.s.snapshot(seq)["seen"], [])
+        app.command({"action": "review", "through": seq, "ids": [1, 2]})
+        self.assertEqual(self.s.snapshot(seq)["seen"], [2])
+        current = self.s.snapshot()
+        self.assertEqual({i["id"] for i in current["items"] if i["seen"] < i["seq"]}, {1, 3})
+        app.command({"action": "review", "through": seq, "ids": [1, 2]})
+        self.assertTrue(self.s.snapshot(current["seq"])["same"])
+
+    def test_read_and_edit_conflict(self):
+        self.source()
+        row = self.s.detail(1)
+        self.s.edit("note",dict(row,note="Saved only here"),5)
+        seq = self.s.snapshot()["seq"]
+        self.s.finish(self.s.claim(300),310,result("Reply received"))
+        with self.assertRaises(Conflict):
+            self.s.edit("note",dict(row,note="outdated"),315)
+        self.s.edit("read",{"through":seq},320)
+        delta = self.s.snapshot(seq)
+        self.assertEqual(len(delta["items"]),1)
+        self.assertTrue(delta["items"][0]["stale"])
+        self.assertNotIn(1,delta["seen"])
+        self.assertNotIn("Saved only here",str(delta))
+        self.assertEqual(self.s.detail(1)["note"],"Saved only here")
+
+    def test_duplicate_quiet_and_cursor_reset(self):
+        self.source()
+        j = self.s.claim(300)
+        before = self.s.snapshot()["seq"]
+        self.assertEqual(self.s.finish(j,310,result()),0)
+        self.assertEqual(self.s.snapshot(before)["items"],[])
+        self.assertTrue(self.s.snapshot(self.s.snapshot()["seq"])["same"])
+        self.s.finish(self.s.claim(620),621,error=connectors.ConnectorError("cursor","Expired"))
+        self.assertIsNone(self.s.claim(700)["cursor"])
+
+    def test_disabled_and_independent_capabilities(self):
+        self.source()
+        self.s.connect(dict(SERVER,capabilities={"chat":{}}),"chat","Teams",result("Reply"),None,10)
+        self.s.configure(dict(DEFAULTS,interval=0),1,50)
+        self.assertIsNone(self.s.claim(1200))
+        j = self.s.claim(1201,"team.work")
+        self.s.finish(j,1202,error=connectors.ConnectorError("permission","Denied"))
+        self.assertEqual([i["title"] for i in self.s.snapshot()["items"]],["Reply"])
+        self.assertEqual(self.s.claim(1205,"team.chat")["account"],"team")
+        with self.assertRaises(Conflict):
+            self.s.configure(DEFAULTS,1,1000)
+
+    def test_reset_from_a_newer_sequence_keeps_settings_available(self):
+        state = app.command({"action": "state", "after": 999})
+        self.assertTrue(state["reset"])
+        self.assertIn("presets", state)
+        self.assertIn("catalog", state)
+        self.assertNotIn("catalog", app.command({"action": "state", "after": state["seq"]}))
+
+    def test_page_claim_is_single_flight(self):
+        self.source()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            jobs = list(pool.map(self.s.claim,[400]*6))
+        self.assertEqual(sum(x is not None for x in jobs),1)
+
+    def test_draft_only_delta_is_private_and_invalidates_open_edit(self):
+        import board
+        data = json.loads((ROOT/"core/setup/sample-board.json").read_bytes())
+        job = next(j for _,j in board.items(data) if j.get("state","todo")=="todo"
+                   and any(board.unsent(d) for d in board.drafts(j)))
+        fixture = self.home/"state"/"board.json"
+        fixture.write_text(json.dumps(data))
+        self.s.shadow(fixture)
+        before = self.s.snapshot()
+        old = next(r for r in before["items"] if r["job"]==str(job["id"]))
+        draft = next(d for d in board.drafts(job) if board.unsent(d))
+        draft["body_en"] = "Updated private wording"
+        fixture.write_text(json.dumps(data))
+        delta = app.command({"action":"state","after":before["seq"]})
+        self.assertEqual(len(delta["items"]),1)
+        current = delta["items"][0]
+        self.assertNotEqual(old["revision"],current["revision"])
+        self.assertNotIn(draft["body_en"], str(delta))
+        self.assertNotIn("drafts", self.s.detail(old["id"]))
+        detail = app.command({"action":"detail","id":old["id"]})
+        self.assertEqual(detail["drafts"][0]["en"], draft["body_en"])
+        with self.assertRaises(Conflict):
+            self.s.edit("done",old,2)
+
+    def test_backup_and_shadow_fidelity(self):
+        raw = (ROOT/"core/setup/sample-board.json").read_bytes()
+        fixture = self.home/"state"/"board.json"
+        fixture.write_bytes(raw)
+        self.s.shadow(fixture)
+        seq = self.s.snapshot()["seq"]
+        self.s.shadow(fixture)
+        self.assertTrue(self.s.snapshot(seq)["same"])
+        target = self.home/"snapshot.db"
+        self.s.backup(target)
+        with sqlite3.connect(target) as copy:
+            self.assertEqual(raw,zlib.decompress(copy.execute("SELECT data FROM shadow").fetchone()[0]))
+        with self.assertRaises(FileExistsError):
+            self.s.backup(target)
+
+    def test_pause_for_different_account_invalidates_inflight_results(self):
+        self.source()
+        j = self.s.claim(300)
+        self.s.pause_account("team",301)
+        self.s.finish(j,302,result("Former account"))
+        self.assertIsNone(self.s.claim(600,"team.work"))
+        self.assertEqual(self.s.snapshot()["items"],[])
+        self.assertTrue(self.s.snapshot()["sources"][0]["blocked"])
+
+    def test_replay_across_roles(self):
+        # 60 independent receipt/duplicate/review cycles, with no model calls.
+        self.source()
+        for i in range(60):
+            with self.subTest(i=i):
+                now=900*(i+1)
+                self.s.configure(dict(DEFAULTS,role=("cdl","ce","custom")[i%3]),i+1,now)
+                next_result=result("Latest reply "+str(i),cursor=str(i))
+                j=self.s.claim(now)
+                self.assertEqual(self.s.finish(j,now,next_result),1)
+                self.assertEqual(self.s.finish(self.s.claim(now+400),now+401,next_result),0)
+                self.assertEqual(self.s.detail(1)["title"],"Latest reply "+str(i))
+                self.s.edit("read",dict(through=self.s.snapshot()["seq"]),now+410)
+                self.assertEqual(len(self.s.snapshot()["items"]),1)
+
+    def test_preview_accept_and_stale_replacement(self):
+        os.environ["DANDORI_MCP_TEAM_ENDPOINT"] = SERVER["endpoint"]
+        body = dict(account="team",feature="work",label="Tasks",binding=CFG["capabilities"]["work"])
+        with patch.object(app,"_fetch",return_value=result()):
+            d = app.command(dict(body,action="preview"))
+            self.assertFalse(self.s.snapshot()["sources"])
+            app.command(dict(action="connect",token=d["token"]))
+            self.assertEqual(app.dispatch(dict(action="connect",token=d["token"]))[0],409)
+        with patch.object(app,"_fetch",side_effect=[result(), result("Changed")]):
+            d = app.command(dict(body,action="preview"))
+            with self.assertRaises(Conflict):
+                app.command(dict(action="connect",token=d["token"]))
+        self.assertEqual(self.s.detail(1)["title"],"New task")
+
+    def test_packets_have_no_notes_and_no_hidden_calls(self):
+        self.s.edit("add",{"title":"Check https://example.org/secret"},1)
+        self.s.edit("note",dict(self.s.detail(1),note="do not share"),2)
+        payload = {"action":"packet","id":1,"revision":self.s.detail(1)["revision"],"question":"Help"}
+        self.assertEqual(app.dispatch(payload)[0],409)
+        self.s.configure(dict(DEFAULTS,ai="chatgpt"),1,5)
+        serialized = str(app.command(payload))
+        self.assertNotIn("do not share",serialized)
+        self.assertNotIn("/secret",serialized)
+        self.assertEqual(app.dispatch(dict(payload,action="ask",approved=True))[0],400)
+
+    def test_ai_scope_is_atomic_and_stale_consent_is_rejected(self):
+        self.source()
+        self.s.edit("note", dict(self.s.detail(1), note="Never include my private note"), 1)
+        self.s.configure(dict(DEFAULTS, ai="claude-code"), 1, 2)
+        rev, access, data = self.s.evidence(1)
+        self.assertEqual(set(access), {"ai","role"})
+        self.assertTrue(set(data).isdisjoint({"note","drafts","prior","url","config","cursor"}))
+        self.assertNotIn("Never include", str(data))
+        payload = dict(action="ask", id=1, revision=data["revision"], edit=data["edit"],
+                       question="What changed?", approved=True, profile=rev)
+        def revoke(*args):
+            self.s.configure(dict(DEFAULTS, ai="chatgpt"), rev, 3)
+            return "Answer generated after the target changed"
+        with patch("workspace_ai.summarize", side_effect=revoke) as client:
+            self.assertEqual(app.dispatch(dict(payload,profile=rev-1))[0],409)
+            client.assert_not_called()
+            self.assertEqual(app.dispatch(payload)[0],409)
+            client.assert_called_once()
+            self.assertEqual(app.dispatch(dict(payload, action="packet"))[0],409)
+
+    def test_cached_answer_invalidated_by_change(self):
+        self.source()
+        self.s.configure(dict(DEFAULTS,ai="claude-code"),1,0)
+        payload = {"action":"ask","id":1,"revision":self.s.detail(1)["revision"],
+                   "question":"Help","edit":0,"approved":True}
+        with patch("workspace_ai.summarize",return_value="Review") as call:
+            self.assertFalse(app.command(payload)["cached"])
+            self.assertTrue(app.command(payload)["cached"])
+            call.assert_called_once()
+            self.s.finish(self.s.claim(400),405,result("Revised"))
+            self.assertEqual(app.dispatch(payload)[0],409)
+
+    def test_local_oauth_profile_and_managed_policy(self):
+        public = dict(endpoint=SERVER["endpoint"],issuer="https://login.example.org",
+                      authorization_endpoint="https://login.example.org/authorize",
+                      token_endpoint="https://login.example.org/token",client_id="test",scope="tasks.read")
+        folder=self.home/"connections"
+        folder.mkdir()
+        (folder/"team.json").write_text(json.dumps(public))
+        self.assertTrue(app.catalog()["team"]["oauth"])
+        os.environ["DANDORI_MANAGED"]="1"
+        self.assertFalse(app.catalog())
+        os.environ["DANDORI_MCP_TEAM_ENDPOINT"]=SERVER["endpoint"]
+        os.environ["DANDORI_MCP_TEAM_TOKEN"]="fixture"
+        self.assertEqual(app.resolve_token("team","https://other.example.org/mcp"),"")
+        self.assertNotIn("fixture",str(app.command({"action":"state"})))
+
+
+if __name__=="__main__":
+    unittest.main()

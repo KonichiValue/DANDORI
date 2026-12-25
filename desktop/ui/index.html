@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DANDORI · Today</title>
+<link rel="stylesheet" href="desk.css"><link rel="stylesheet" href="themes.css"><script defer src="desk.js"></script></head>
+<body>
+<header><img alt="" src="daruma.png" width="36" height="36"><b>DANDORI</b>
+<span id="source">Read-only preview</span>
+<label for="theme">Theme</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option><option value="plain">Plain</option><option value="kraken">Kraken</option><option value="ukiyoe">Ukiyo-e</option><option value="ai">Ai 藍</option><option value="sakura">Sakura 桜</option><option value="christmas">Christmas</option><option value="koke">Koke 苔</option><option value="sumi">Sumi 墨</option><option value="yoru">Yoru 夜</option></select></header>
+<main>
+<section class="intro"><div><h1>Today</h1><p id="freshness">Opening the saved board…</p></div>
+<input type="search" id="search" placeholder="Find a job or ticket" aria-label="Search jobs"></section>
+<div id="notice" role="status" hidden></div>
+<nav aria-label="Job state"><button data-tab="open" aria-pressed="true">Open</button><button data-tab="todo">To do</button><button data-tab="waiting">Waiting</button><button data-tab="hold">On hold</button><button data-tab="closed">Closed</button></nav>
+<div class="columns"><section id="list" aria-label="Jobs"></section>
+<article><div id="detail"></div><p id="hint">Choose a job to see its details and drafts.</p></article></div>
+</main></body></html>

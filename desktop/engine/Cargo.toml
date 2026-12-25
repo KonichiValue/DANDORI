@@ -1,0 +1,36 @@
+[package]
+name = "dandori-store"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+base64 = "0.22.1"
+url = "2"
+subtle = "2.6"
+httparse = "1.10"
+zeroize = "1.9"
+serde = {version="1", features=["derive"]}
+hyper = {version="1", features=["http1","server"]}
+hyper-util = {version="0.1", features=["tokio"]}
+http-body-util = "0.1"
+tokio = {version="1", features=["rt-multi-thread","macros","net","time","io-util","sync","io-std"]}
+reqwest = {version="0.12", default-features=false, features=["rustls-tls-native-roots","blocking","json"]}
+regex = "1"
+rusqlite = { version = "0.44", features = ["bundled","backup"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
+flate2 = "1"
+time = { version = "0.3", features = ["parsing"] }
+getrandom = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_Security","Win32_System_JobObjects","Win32_System_Threading"] }
+
+[dev-dependencies]
+rcgen = { version="0.14", default-features=false, features=["crypto","ring"] }
+rustls = { version="0.23", default-features=false, features=["ring","std"] }
