@@ -1,0 +1,29 @@
+name: Verify signed DANDORI 2.0.4 assets
+on:
+  push:
+    branches: [verify/macos-2.0.4-14]
+permissions:
+  contents: read
+jobs:
+  gatekeeper:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Read only the two pinned GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/octet-stream' repos/KonichiValue/DANDORI/releases/assets/938898817 > app.zip
+          gh api -H 'Accept: application/octet-stream' repos/KonichiValue/DANDORI/releases/assets/938898819 > appcast.xml
+      - name: Check exact bytes, stapled ticket and Developer ID
+        run: |
+          shasum -a 256 -c - <<'SUMS'
+          efb3ed62fdf0b6207b1cdb5ed9f5e4539bf5e89343f4386b8c8f272fbad0d883  app.zip
+          832c6e11e3eb7a5eb8f0632d7c53a94c081510b154774f75836745715dfa5f74  appcast.xml
+          SUMS
+          ditto -x -k app.zip .
+          test "$(plutil -extract CFBundleVersion raw DANDORI.app/Contents/Info.plist)" = 14
+          test "$(plutil -extract CFBundleIdentifier raw DANDORI.app/Contents/Info.plist)" = app.dandori.native
+          codesign --verify --deep --strict --verbose=2 DANDORI.app
+          xcrun stapler validate DANDORI.app
+          spctl --assess --type execute --verbose=4 DANDORI.app
