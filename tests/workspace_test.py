@@ -195,6 +195,95 @@ class Workspace(unittest.TestCase):
                 self.assertEqual(serve_ai.open_in_ai(dict(request, target="cursor"))[0], 409)
             launch.assert_not_called()
 
+    def test_meeting_history_follows_verified_script_only(self):
+        from datetime import datetime, timedelta
+        import meeting_book
+        now = datetime(2026, 10, 5, 10, 45, tzinfo=settings.tz())
+        day = now.date().isoformat()
+        doc = dict(next_id=1, script=dict(for_date=day, at="10:30", built_at=day+"T08:00"),
+                   tickets=[dict(id=ref, ref=ref, title_en=ref, items=[], internal_ticket={"name": "Private"},
+                                 prep=dict(order=n, script=[dict(lines=[dict(en="Say "+ref)])]))
+                            for n, ref in [(2, "Second"), (1, "First")]],
+                   sessions=[dict(title="Review", date=day, at="10:30", minutes=30),
+                             dict(title="Later", date=day, at="13:00", agenda=[dict(topic="Discuss")])])
+        doc["tickets"][0]["last_activity"] = {"at": day+"T09:00"}
+        board = settings.STATE_DIR / "board.json"
+        def write(data):
+            board.write_text(json.dumps(data))
+            self.s.shadow(board)
+        def read(**extra):
+            return app.command(dict(action="meetings", revision=app.delivery_revision(), **extra))
+        write(doc)
+        with patch.object(settings, "now", return_value=now):
+            index = read()
+            self.assertNotIn("Say First", str(index))
+            self.assertEqual(len(index["meetings"]), 2)
+            row = next(r for r in index["meetings"] if r["kind"] == "main")
+            self.assertEqual((row["count"], row["review"]), (2, 1))
+            self.assertLess(index["now"], row["end"])
+            card = read(id=row["id"])["meeting"]
+            self.assertEqual([v["ref"] for v in card["lines"]], ["First", "Second"])
+            self.assertNotIn("Private", str(card))
+            self.assertNotIn("Later", str(card))
+            path = settings.STATE_DIR / "meeting-scripts.json"
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            self.assertNotIn(self.s.identity, path.read_text())
+            with self.assertRaises(Conflict):
+                meeting_book.read(self.s, {"revision":"old"}, index["revision"])
+        write(dict(tickets=[], next_id=1))
+        with patch.object(settings, "now", return_value=now+timedelta(hours=1)):
+            self.assertEqual([r["id"] for r in read()["meetings"]], [row["id"]])
+            self.assertEqual(read(id=row["id"])["meeting"], card)
+        with patch.object(settings, "now", return_value=now+timedelta(days=181)):
+            self.assertEqual(read()["meetings"], [])
+        doc["sessions"].append(dict(date=day, at="10:30", title="Concurrent"))
+        self.assertEqual(next(iter(meeting_book.project(doc, day).values()))["warning"], "Confirm meeting")
+
+    def test_saved_tabs_reject_unknown_or_repeated_keys(self):
+        order = ["Archive", "Upcoming", "All tickets"]
+        req = dict(action="tabOrder", group="meetings", order=order)
+        self.assertEqual(app.dispatch(req)[0], 200)
+        self.assertEqual(app.command(dict(action="state", after=0))["tabOrder"]["meetings"], order)
+        for invalid in (order[:-1], order[:1]*3, order+["other"], ["*", *order[1:]]):
+            self.assertEqual(app.dispatch(dict(req, order=invalid))[0], 400)
+        self.assertEqual(app._tab_order(self.s)["meetings"], order)
+
+    def test_preview_and_approved_handoff_are_scoped(self):
+        import serve_ai
+        day = "2026-10-05"
+        data = dict(next_id=2, script=dict(for_date=day, at="10:30"),
+                    tickets=[dict(id="B", ref="Books", prep=dict(script=[dict(lines=[dict(en="Ready")])]),
+                                  items=[dict(id=1,title="Excluded job")])],
+                    sessions=[dict(date=day, at="09:00", title="Other room"),
+                              dict(date=day, at="10:30", title="Library", notes=["Private"])])
+        (settings.STATE_DIR / "board.json").write_text(json.dumps(data))
+        request = dict(ref="ticket:Books", mode="script", deliveryRevision="current")
+        with patch.object(app, "delivery_revision", return_value="current"), \
+             patch.object(serve_ai.mcp_server.B, "load", return_value=data), \
+             patch.object(settings, "TMP_DIR", self.home/"tmp"), \
+             patch.object(serve_ai, "_launch", return_value=(True,"Launched",False)) as launch:
+            code, result = serve_ai.open_in_ai(dict(request, target="copy-brief"))
+            self.assertEqual(code, 200)
+            self.assertIn("Library", result["brief"])
+            self.assertIn("Ready", result["brief"])
+            for other in ("Private", "Excluded job", "Other room"):
+                self.assertNotIn(other, result["brief"])
+            launch.assert_not_called()
+            approved = "私のメモ · approved only"
+            for target in ("codex", "claude-code", "claude-desktop", "cursor"):
+                req = dict(request, target=target, reviewed=approved)
+                code, result = serve_ai.open_in_ai(req)
+                self.assertEqual(code, 200)
+                dest, pointer, session = launch.call_args.args
+                self.assertEqual((dest, session), (target, ""))
+                self.assertNotIn(approved, pointer)
+                self.assertEqual(Path(result["context_file"]).read_text(), approved)
+            launch.reset_mock()
+            for change, code in (({"reviewed":" "}, 400), ({"images":[{}]}, 400),
+                                 ({"deliveryRevision":"expired"}, 409), ({"ref":"ticket:gone"}, 400)):
+                self.assertEqual(serve_ai.open_in_ai(dict(req, **change))[0], code)
+            launch.assert_not_called()
+
     def test_delivery_read_race_rejects_stale_stamp(self):
         fixture = settings.STATE_DIR / "board.json"
         fixture.write_bytes((ROOT / "core/setup/sample-board.json").read_bytes())

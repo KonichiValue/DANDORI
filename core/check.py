@@ -670,7 +670,7 @@ def distribution_files(root: Path) -> list[str]:
         out = subprocess.run(
             ["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True, check=True
         ).stdout.rstrip("\0").split("\0")
-        for name in ("LICENSE", "core/delivery_view.py", "core/desk_watch.py", "core/native_store.py", "core/native_http.py", "core/native_runtime.py", "core/credential_store.py", "core/connectors.py", "core/connector_http.py",
+        for name in ("LICENSE", "core/meeting_book.py", "core/delivery_view.py", "core/desk_watch.py", "core/native_store.py", "core/native_http.py", "core/native_runtime.py", "core/credential_store.py", "core/connectors.py", "core/connector_http.py",
                      "core/connector_auth.py", "tests/connector_auth_test.py",
                      "packaging/windows_msix.py", "tests/windows_msix.py",
                      "core/workspace_transfer.py", "tests/workspace_transfer.py", "packaging/desktop.spec",

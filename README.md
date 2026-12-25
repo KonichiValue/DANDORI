@@ -4,11 +4,11 @@
 
 **A desktop workspace for the work between meetings.** Open Today to see what needs your attention, who owes you a reply and what to say on the next call. You can start with a single local task. Connect a delivery board when you need ticket history, prepared replies, bilingual scripts and milestones.
 
-**2.0.1 · Build 10**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.0.1/DANDORI-2.0.1-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.0.1)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
+**Stable download · 2.0.1 · Build 10**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.0.1/DANDORI-2.0.1-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.0.1)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-*The screenshots use the 2.0.1 interface with a fictional library book drive. Follow job #48 from the first draft to the morning meeting and the delivery milestone.*
+*This guide previews version 2.0.2 (build 11) on this branch. The stable download above still uses the earlier meeting list. Screenshots show a fictional library book drive. Follow job #48 from the first draft to the morning meeting and the delivery milestone.*
 
 [Install](#install) · [First launch](#first-launch) · [Today](#today) · [Meeting scripts](#meeting-scripts) · [Week](#week) · [Milestones](#milestones) · [Connections](#connections) · [AI and privacy](#ai-and-privacy) · [Updates and backups](#updates-and-backups) · [Troubleshooting](#troubleshooting)
 
@@ -26,7 +26,7 @@ The signed app includes its runtime. Local tasks work without a separate Python 
 
 ### Already running a delivery desk?
 
-If a registered Mac service owns your desk, the native window attaches to it. **Full desk** opens the existing delivery interface on the same board. You can move between the two views without copying your tickets.
+If a registered Mac service owns your desk, the native window attaches to it. **Settings → Connections → Open full delivery desk** opens the existing delivery interface on the same board. You can move between the two views without copying your tickets.
 
 - Save edits and make a backup before upgrading. Leave the registered checkout, client directory and service in place.
 - Opening a new window leaves the managed engine at its current version. To upgrade both, follow [Switch a managed Mac to the signed release](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release) with the matching source and signed app.
@@ -43,7 +43,7 @@ If a registered Mac service owns your desk, the native window attaches to it. **
 3. Open **Sync and privacy** to set the check interval, Mac notifications, quiet hours and assistant access. Leave sharing off unless you intend to let an assistant read Today.
 4. Select **Start using Today**, then **＋ New task**. Try “Confirm the pickup window”. Select it to add a private note and save it.
 
-A fresh workspace starts with Today. **Meeting scripts**, **Week**, **Milestones** and **Full desk** appear with a delivery board. If your team uses the Asana and Slack desk, go to **Settings → Set up the Asana and Slack delivery desk**. For individual sources, use [Connections](#connections).
+A fresh workspace starts with Today. **Meeting scripts**, **Week** and **Milestones** appear with a delivery board. If your team uses the Asana and Slack desk, go to **Settings → Set up the Asana and Slack delivery desk**. For individual sources, use [Connections](#connections).
 
 In **Settings → Theme**, preview Light, Dark, Plain, Kraken, Ukiyo-e, Ai 藍, Sakura 桜, Christmas, Koke 苔, Sumi 墨 or Yoru 夜. System follows the OS. On an existing desk, **Follow delivery desk** keeps its saved appearance. Select **Save settings** to keep a change.
 
@@ -80,28 +80,30 @@ In the example, job #48 has three steps. Check off the box count, read the drive
 
 **Mark done** closes the job on the delivery board. **Private notes → Archive** hides the item in Today and leaves the delivery job open. If a newer edit arrives while you’re writing, keep your draft, choose **See latest** and compare before saving. Use **Undo** when offered.
 
-Use **Full desk** for the original **My Work**, **What I Say**, detailed draft revision and delivery-specific controls. This is also where to check the wider context before sending a reply.
+Use **Settings → Connections → Open full delivery desk** for the original **My Work**, **What I Say**, detailed draft revision and delivery-specific controls. This is also where to check the wider context before sending a reply.
 
 ## Meeting scripts
 
-### Choose the meeting first
+### Pick a meeting
 
-![Meeting overview for a 10:30 library check-in, with speaking order, a changed ticket and a separate afternoon meeting.](.github/guide/agenda.png)
+![The Library check-in is selected. Four numbered tickets share one reading pane, with the first update highlighted.](.github/guide/meeting.png)
 
-Open **Meeting scripts → All tickets → Meeting overview**. Read the meeting name, date and time above **Speaking order**. In the example the pickup update belongs to the **10:30 Library check-in**. The 14:00 volunteer orientation appears separately under **Scheduled meetings**.
+Open **Meeting scripts → Upcoming**. Each prepared meeting has a card with its date, start time and the number of updates. Choose **Library check-in** at 10:30 to see the four tickets for that call. The 14:00 volunteer orientation has its own card. Search by meeting name, ticket reference or title.
 
-- **Ready** includes prepared tickets whose notes are current and match one scheduled meeting.
-- **Review changes** means activity has moved on since the notes were prepared. Read the timeline and use **Update scripts** if your delivery assistant is configured.
-- **Confirm meeting** means the saved date and time do not identify a single slot. Check the calendar before using the notes. A cancelled slot is labelled **Cancelled**. Both conditions keep the notes available under **All tickets** and out of **Ready**.
-- **Team huddle** holds internal blockers and requests. **Programme rollup** covers cross-team updates. **Meeting notes** links to the sources and talking points saved on the board. These entries appear when the corresponding material is available.
+- **Upcoming** includes meetings in progress. The list starts with the earliest meeting. The main script follows the prepared speaking order. Team huddles show internal blockers and requests, while programme rollups use the cross-team talking points.
+- **All tickets** includes tickets without a script. Open a ticket to check its timeline, actions and milestones. **Meeting notes** links to the saved sources when available.
+- **Archive** shows past meetings, newest first. A meeting moves here at its scheduled end. If there is no length, the desk uses the configured standup length or 30 minutes. Date-only entries move at the end of the day. The local workspace retains prepared copies for up to 180 days after the meeting. Older meetings may have source notes only.
 
-### Speak from the selected ticket
+Drag a tab or focus it and press **Option + ←** or **Option + →** on Mac. This works for the main views, Today filters, meeting filters and ticket tabs. DANDORI saves the order on this device. The speaking order stays the same.
 
-![The Books ticket shows the meeting time and Japanese lines with furigana, English translations and a follow-up question.](.github/guide/meeting.png)
+### During the call
 
-Open a ticket in speaking order. Choose **日本語**, **English** or **Both** when translations are available. Toggle **Furigana** for readings above the kanji. **Copy** takes the spoken lines from the selected section. Expand **If asked** for supporting detail without adding it to the opening update.
+Use **Next →** or select a numbered ticket to move the highlight. Choose **日本語**, **English** or **Both** when translations are available. **Furigana** toggles the readings above kanji. **Copy script** copies just that ticket’s spoken lines. In the example, the first sentence confirms that the library can take all 120 books. The next explains who will confirm the pickup time. **Questions & answers** stays folded until someone asks.
 
-For the library example, the first sentence confirms that all 120 books can be accepted. The second says who will confirm the pickup time. The audience already has the ticket title.
+![All tickets includes the Books script, the changed Posters ticket and two tickets that still need scripts.](.github/guide/agenda.png)
+
+- **Review changes** means activity has moved on since the script was prepared. Open **Ticket ↗ → Timeline**. Use **Update scripts** when the delivery assistant is configured. The earlier wording is folded in the meeting and copying is disabled until you have a current script.
+- **Confirm meeting** means the date and time do not identify a unique slot. Check the calendar before speaking. A cancelled slot is marked **Cancelled**. Neither allows one-click copying from the meeting.
 
 ## Week
 
@@ -151,9 +153,13 @@ A call can finish before its transcript arrives. If the notes are still pending,
 
 ## AI and privacy
 
+![A job brief ready to edit, with Codex selected as the destination.](.github/guide/handoff.png)
+
 - **Ask about an item.** Choose an assistant in Settings. On a supported record, enter a question and choose **Review evidence**. Check the text and source before copying or asking Claude Code. Private notes stay out of the item preview.
-- **Review a job, draft or script.** Use the AI action beside that work. Check for changes since the research was prepared. **Copy brief** gives you text you can edit before handing it to another assistant.
-- **Choose where the context goes.** ChatGPT opens for you to paste the reviewed brief. Claude Desktop, Codex, Cursor and Grok Build may use local project context. A desktop assistant may transmit material to its provider. Use an approved destination for the data involved.
+- **Work on this ticket.** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **No AI** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Review with AI** beside the draft.
+- **Choose the context.** Use **Selected job** for one task, **Whole ticket** for related open work, **Meeting script** for speaking lines or **Selected draft** for a specific reply. Only relevant choices are enabled. Review the text and remove anything unnecessary. If the board or preferences change, reopen the preview before sharing.
+- **Choose the destination.** Select **Grok Build / Cursor**, **Claude Desktop**, **Claude Code** or **Codex**, then use **Open in…**. DANDORI saves the reviewed text in a private local file and gives the app instructions to read it. If opening fails, copy the brief or the file instructions. For **ChatGPT**, copy the text, open ChatGPT and paste it into a new chat. Your choice here leaves the default assistant unchanged.
+- **Check access.** A desktop assistant may have access to other project files and may send data to its provider. Use an approved assistant. The local preview excludes private Today notes.
 - **Share Today through MCP only when needed.** Enable the option under **Sync and privacy** with an assistant selected. A supported client can use `python3 core/mcp_server.py --workspace-only` from the matching checkout. The read-only view includes source summaries and excludes private notes. Turn sharing off when finished.
 
 Drafts stay drafts until you post them in the intended service. **Mark as posted** records your action locally. A configured delivery workflow can separately update the Status field on assigned Asana tickets. Check your team’s settings before enabling that automation.
@@ -198,9 +204,9 @@ Close open dialogs first. Single-key shortcuts work outside text fields. Deliver
 | macOS blocks the app | Stop and record the warning and version. Confirm that the ZIP came from the release page and ask your administrator to check it. Keep macOS security settings enabled. |
 | A blank workspace instead of your usual tickets | Confirm which app and workspace you opened. Check that the existing service is available before setting up another desk. Avoid starting a second scheduler. |
 | Only Today is visible | Local tasks work before delivery setup. Check **Settings → Connections** and confirm that the intended delivery board is configured. |
-| An item is missing | Clear the search and source filter. Check **Open**, **Closed** and **Archived**. Look up the job number in Full desk. |
+| An item is missing | Clear the search and source filter. Check **Open**, **Closed** and **Archived**. Use **Settings → Connections → Open full delivery desk** to look up the job number. |
 | Several cards have the same colour | Read their status lines. If all are Waiting, all will be blue. Use **Open** to see mixed states when present. |
-| A script is missing from Ready | Open **All tickets** and check the slot, cancellation flag and latest ticket activity. |
+| A script is missing from Upcoming | Open **All tickets** and check the slot, cancellation flag and latest ticket activity. |
 | A source says changes are pending | Check the last verified time, finish any browser approval and retry **Check for changes**. An expired grant may require reconnecting the source. |
 | A save conflicts with another change | Preserve your text and reload the latest item before applying the edit. Check whether the earlier edit already landed. |
 | Restart is paused | Save drafts, finish any sign-in and let active checks finish. On a managed Mac, coordinate the service upgrade. |
