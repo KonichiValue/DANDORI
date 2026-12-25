@@ -28,6 +28,14 @@ pub(super) fn truthy(value: &Value) -> bool {
     }
 }
 
+pub(super) fn job_state(job: &Value) -> &str {
+    match job.get("state") {
+        Some(s) => s.as_str().unwrap_or(""),
+        None if truthy(&job["hold"]) => "hold",
+        None => "todo",
+    }
+}
+
 pub(super) fn job_id(job: &Value) -> Result<String> {
     match &job["id"] {
         Value::String(s) if !s.is_empty() => Ok(s.clone()),
@@ -88,10 +96,7 @@ pub(super) fn project(board: &Value) -> Result<(Vec<Value>, HashSet<String>)> {
             continue;
         };
         for job in items.as_array().ok_or(Error::Invalid(INVALID))? {
-            let state = job
-                .get("state")
-                .map_or(Some("todo"), Value::as_str)
-                .ok_or(Error::Invalid(INVALID))?;
+            let state = job_state(job);
             match state {
                 "todo" | "hold" | "waiting" => {}
                 "done" | "sent" | "dropped" => continue,
@@ -316,7 +321,7 @@ fn preview(board: &Value, remote: &str, revision: &str) -> Result<Value> {
             if job_id(job)? != remote {
                 continue;
             }
-            let state = job["state"].as_str().unwrap_or("todo");
+            let state = job_state(job);
             if !matches!(state, "todo" | "hold")
                 || summarize(ticket, job, remote, state)["revision"] != revision
             {

@@ -320,7 +320,10 @@ fn ticket(
     row["done"] = json!(jobs.iter().filter(|j| !open(text(&j["state"]))).count());
     row["jobs"] = Value::Array(jobs);
     if full {
-        row["asana"] = pick(asana, "status status_should assignee completed section due_on");
+        row["asana"] = pick(
+            asana,
+            "status status_should assignee completed section due_on",
+        );
         row["build_stage"] = json!(text(&t["internal_ticket"]["build"]["stage"]));
         row["closes_when"] = list(&t["closes_when"], "what who state note");
         row["terms"] = list(&t["terms"], "term say means source_url");
@@ -436,7 +439,7 @@ fn week(data: &Value, today: &str, offset: i64) -> Result<Value> {
         .collect();
     for t in rows(&data["tickets"]) {
         for j in rows(&t["items"]) {
-            let status = j["state"].as_str().unwrap_or("todo");
+            let status = projection::job_state(j);
             if !open(status) {
                 continue;
             }
@@ -453,7 +456,7 @@ fn week(data: &Value, today: &str, offset: i64) -> Result<Value> {
                 .map_err(|_| Error::Missing)?
             } else if status == "todo" || status == "hold" {
                 match text(&j["urgency"]).trim().to_ascii_lowercase().as_str() {
-                    "monitor" | "waiting" | "watch" => continue,
+                    "" | "monitor" | "waiting" | "watch" => continue,
                     "today" | "now" | "urgent" => today,
                     _ if n >= 4 => today,
                     _ => today.next_day().ok_or(Error::Missing)?,
@@ -566,10 +569,7 @@ fn project(data: &Value, selected: Option<&str>, today: &str) -> Result<Value> {
     let mut states = HashMap::new();
     for t in rows(&data["tickets"]) {
         for j in rows(&t["items"]) {
-            states.insert(
-                projection::job_id(j)?,
-                j["state"].as_str().unwrap_or("todo").to_owned(),
-            );
+            states.insert(projection::job_id(j)?, projection::job_state(j).to_owned());
         }
     }
     let meta = if projection::truthy(&data["script"]) {
@@ -932,7 +932,9 @@ mod tests {
             {"id":9,"state":"waiting","waits_on":{"chase_on":"2026-12-21"}},
             {"id":10,"urgency":"this-week"},
             {"id":11,"due_by":"2026-12-27"},
-            {"id":12,"state":"hold","hold":{"revisit":"2026-12-24"}},
+            {"id":12,"hold":{"revisit":"2026-12-24"}},
+            {"id":14,"hold":{"until":"Approval"}},
+            {"id":15},
             {"id":13,"state":"done","due_by":"2026-12-24"}
         ]}]});
         let page = week(&data, "2026-12-24", 0)?;
@@ -940,6 +942,7 @@ mod tests {
         assert_eq!(days[0]["date"], "2026-12-21");
         assert_eq!(days[3]["jobs"][0]["late"], true);
         assert_eq!(days[3]["jobs"][1]["id"], "12");
+        assert_eq!(days[4]["jobs"].as_array().unwrap().len(), 2);
         assert_eq!(days[4]["jobs"][0]["guess"], true);
         assert_eq!(days[4]["jobs"][1]["on"], "2026-12-27");
         assert_eq!(

@@ -223,13 +223,13 @@ def _week(data, today, offset):
     days = [{"date": (first + timedelta(days=n)).isoformat(), "jobs": []} for n in range(5)]
     for t in _rows(data.get("tickets")):
         for job in _rows(t.get("items")):
-            state = job.get("state") or "todo"
+            state = board.job_state(job)
             if state not in board.OPEN_STATES:
                 continue
             row = _job(job, {str(job["id"]): state}, False, today)
             real = row["action_date"]
             when = real or (render_week.dated({"urgency": job.get("urgency")}, {"state": state}, day)
-                            if state in ("todo", "hold") else "")
+                            if state in ("todo", "hold") and _text(job.get("urgency")).strip() else "")
             if not when:
                 continue
             plan = date.fromisoformat(when)
@@ -248,7 +248,7 @@ def project(data, ref, today, room=None, offset=0):
     if room is not None:
         return _room(data, room, today)
     tickets = _rows(data.get("tickets"))
-    states = {str(j["id"]): j.get("state") or "todo" for t in tickets for j in _rows(t.get("items"))}
+    states = {str(j["id"]): board.job_state(j) for t in tickets for j in _rows(t.get("items"))}
     meta = _obj(data.get("script") or data.get("standup"))
     script = _pick(meta, "for_date at built_at headline")
     script.setdefault("for_date", _text(meta.get("date")))

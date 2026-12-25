@@ -84,9 +84,10 @@ impl Board {
                     .or_else(|| item["id"].as_str()?.parse().ok())
                     .filter(|n| *n > 0 && *n < 1 << 53)
                     .ok_or("Invalid job number")?;
+                let held = item["hold"].as_object().is_some_and(|o| !o.is_empty());
                 let state = item
                     .get("state")
-                    .map_or(Some("todo"), Value::as_str)
+                    .map_or(Some(if held { "hold" } else { "todo" }), Value::as_str)
                     .ok_or("Invalid job state")?;
                 if !matches!(
                     state,
@@ -100,7 +101,7 @@ impl Board {
                     .map(|d| Draft {
                         target: text(d, "target"),
                         english: text(d, "body_en"),
-                        japanese: text(d, "body_ja"),
+                        japanese: preferred(d, d, "body_ruby", "body_ja"),
                         posted: ["posted", "sent"].iter().any(|k| {
                             !matches!(&d[*k], Value::Null | Value::Bool(false)) && d[*k] != ""
                         }),

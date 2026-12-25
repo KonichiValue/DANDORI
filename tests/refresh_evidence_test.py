@@ -31,11 +31,11 @@ class Evidence(unittest.TestCase):
     def test_chain_cycle_shared_and_closed(self):
         roots = [task("1", ["2"], ["4"]), task("5", ["2"])]
         rows = {"2": task("2", ["3"], ["6"]), "3": task("3", ["2"]),
-                "4": task("4", [], ["7"], True)}
+                "4": task("4", [], ["7"], True), "7": task("7", [], ["4"])}
         links, gaps = walk(roots, rows)
         self.assertEqual(gaps, 0)
         self.assertEqual(set(links), {"1:dependencies:2", "1:dependencies:3",
-                                     "1:dependents:4", "5:dependencies:2", "5:dependencies:3"})
+                                     "1:dependents:4", "1:dependents:7", "5:dependencies:2", "5:dependencies:3"})
         rows["3"]["modified_at"] = "2026-01-02"
         changes = scout._related_changes(walk(roots, rows)[0], links, {})
         self.assertEqual({r["root"] for r in changes}, {"1", "5"})

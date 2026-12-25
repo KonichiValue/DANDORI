@@ -83,7 +83,7 @@ def build_ui_board_snapshot(focus_ref: str = "", focus_draft: int = 0, *, snapsh
         for it in t.get("items", []):
             if not B.is_open(it):
                 continue
-            st = str(it.get("state") or "todo")
+            st = B.job_state(it)
             if st in ("todo", "hold"):
                 todo_total += 1
                 t_todo += 1
@@ -171,7 +171,7 @@ def _format_item_work_block(it: dict, t_ref: str, focus_draft: int = 0, *, porta
     Separated Sent-vs-Unsent drafts, prepared findings, and local evidence paths."""
     out: list[str] = []
     iid = it.get("id")
-    st = str(it.get("state") or "todo")
+    st = B.job_state(it)
     urg = str(it.get("urgency") or "")
     due = str(it.get("due_by") or "")
     meta_bits = [f"state=`{st}`"]
@@ -306,7 +306,7 @@ def _outline(b: dict) -> list[str]:
         if B.is_open(item):
             due = item.get("due_by") or (item.get("waits_on") or {}).get("chase_on") or item.get("urgency") or ""
             lines.append(f"- #{item['id']} · {ticket.get('ref') or ticket.get('id')} · "
-                         f"{item.get('state') or 'todo'} {due} · {item.get('title', '')}")
+                         f"{B.job_state(item)} {due} · {item.get('title', '')}")
     return lines
 
 

@@ -119,7 +119,7 @@ def _launch_in_terminal(tag: str, argv: list, prompt_text: str) -> None:
     path = settings.TMP_DIR / f"launch-{tag}-{secrets.token_hex(12)}.command"
     script = (
         '#!/bin/zsh -f\n/bin/rm -f -- "$0"\n'
-        f"cd {shlex.quote(str(ROOT))} || exit 1\n"
+        f"cd {shlex.quote(str(settings.agent_directory()))} || exit 1\n"
         "export DANDORI_PROMPT_SENT=1\n"
         f"exec {shlex.join([*argv, prompt_text])}\n"
     )
@@ -152,19 +152,19 @@ def _launch(target: str, prompt: str, key: str) -> tuple[bool, str, bool]:
         if app and _claude_links_blocked():
             _open("-a", app)
             return True, "Paste in Claude’s Code tab", True
-        route, params = "claude://code/new", {"folder": str(ROOT), "q": prompt}
+        route, params = "claude://code/new", {"folder": str(settings.agent_directory()), "q": prompt}
     elif target == "codex":
         app = _find_codex_app()
-        route, params = "codex://threads/new", {"path": str(ROOT), "prompt": prompt}
+        route, params = "codex://threads/new", {"path": str(settings.agent_directory()), "prompt": prompt}
     elif target == "cursor":
         app = ide.find()
         if app:
             scheme = ide.info(app)["scheme"]
-            _open("-a", app, str(ROOT))
+            _open("-a", app, str(settings.agent_directory()))
             if not _cursor_prompt_ok(prompt) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9.+-]*", scheme):
                 return True, "Paste into the workspace", True
             route = f"{scheme}://anysphere.cursor-deeplink/prompt"
-            params = {"workspace": ROOT.name, "mode": "agent", "text": prompt}
+            params = {"workspace": settings.agent_directory().name, "mode": "agent", "text": prompt}
     else:
         raise ValueError("Unknown desktop app.")
     if not app:

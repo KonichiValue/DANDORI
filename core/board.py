@@ -1360,7 +1360,7 @@ def check(board: dict) -> list[str]:
                     )
                 if (
                     k in readable
-                    and item.get("state", "todo") in OPEN_STATES
+                    and job_state(item) in OPEN_STATES
                     and unsent(draft)
                     and isinstance(v, str)
                 ):
@@ -1371,7 +1371,7 @@ def check(board: dict) -> list[str]:
                             f"{m_trunc.group(0)!r}. Write the full https://... URL with no '…' or '...'."
                         )
 
-        state = item.get("state", "todo")
+        state = job_state(item)
         if state not in OPEN_STATES + CLOSED_STATES:
             bad.append(
                 f"{where}: state is {state!r}, which no renderer knows. "
@@ -1759,8 +1759,13 @@ def set_state(item: dict, state: str, note: str = "", who: str = "") -> None:
     )
 
 
+def job_state(item: dict) -> str:
+    """Older jobs used a hold record before there was an explicit state."""
+    return item.get("state", "hold" if item.get("hold") else "todo")
+
+
 def is_open(item: dict) -> bool:
-    return item.get("state", "todo") in OPEN_STATES
+    return job_state(item) in OPEN_STATES
 
 
 def closed_today(item: dict) -> bool:

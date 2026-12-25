@@ -865,7 +865,7 @@ def mcp_server_holds() -> list[str]:
     return [f"mcp_server.py missing tools: {sorted(missing)}"] if missing else []
 
 
-CHECKS = (
+SOURCE_CHECKS = (
     ("Whose DANDORI this is", setup_state),
     ("Python parses", python_parses),
     ("JavaScript parses", javascript_parses),
@@ -880,12 +880,16 @@ CHECKS = (
     ("Security boundaries and safe I/O invariants hold", core_invariants_hold),
     ("Renderer XSS escaping and formatting invariants hold", render_security_holds),
     ("The local MCP bridge answers cleanly", mcp_server_holds),
+)
+BOARD_CHECKS = (
     ("The board is the shape the renderers expect", board_shape),
     ("Spoken lines carry their readings", furigana_present),
+    ("The board is up to date", board_freshness),
+)
+CHECKS = SOURCE_CHECKS + BOARD_CHECKS + (
     ("Every page renders", pages_render),
     ("A theme moves the paper, never the ink", themes_keep_the_text),
     ("The week shows the work the owner could start", week_shows_the_work),
-    ("The board is up to date", board_freshness),
 )
 
 # The board being stale is a thing for a refresh to fix, not a broken repo, so it
@@ -900,7 +904,7 @@ def main() -> int:
     args = ap.parse_args()
 
     result = Result()
-    for name, fn in CHECKS:
+    for name, fn in BOARD_CHECKS if getattr(sys, "frozen", False) else CHECKS:
         result.add(name, fn())
     for name, fn in plugins.board_checks():
         try:

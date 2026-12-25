@@ -481,7 +481,7 @@ class Store:
                     continue
                 row = {"id": str(job["id"]), "title": job.get("title") or ticket.get("title_en") or "Open job",
                        "text": job.get("where_it_stands") or ticket.get("where_it_stands") or "",
-                       "status": job.get("state") or "todo", "ref": ticket.get("ref") or "",
+                       "status": board.job_state(job), "ref": ticket.get("ref") or "",
                        "url": ticket.get("asana_url") or ""}
                 row["previous_projection"] = digest(row)
                 drafts = board.drafts(job)

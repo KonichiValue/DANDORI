@@ -403,7 +403,7 @@ def _apply_tick(tick_spec: object, default_item_id: str | None = None) -> bool:
         if note:
             args += ["-n", note]
     proc = subprocess.run(
-        args, cwd=str(settings.REPO), capture_output=True, text=True, check=False,
+        args, cwd=str(settings.agent_directory()), capture_output=True, text=True, check=False,
     )
     return proc.returncode == 0
 
@@ -456,7 +456,7 @@ def _call_llm(
         try:
             proc = subprocess.run(
                 cmd, input=stdin, text=True, capture_output=True,
-                cwd=str(settings.REPO), env=kind.env(), timeout=tool_timeout, check=False,
+                cwd=str(settings.agent_directory()), env=kind.env(), timeout=tool_timeout, check=False,
             )
         except subprocess.TimeoutExpired:
             return "", f"The model timed out after {tool_timeout}s."
@@ -1615,7 +1615,7 @@ def _run(body: dict) -> tuple[int, dict]:
         "prior": prior,
         "images": images,
         "model_id": model_id,
-        "sys_prompt": sys_prompt,
+        "sys_prompt": settings.worker_prompt(sys_prompt),
         "quote_block": quote_block,
         "baseline_problems": baseline_problems,
         "preview_only": preview_only,

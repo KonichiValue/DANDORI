@@ -382,7 +382,9 @@ def _linked_work(reads, excluded, fetch):
                     if gid != root:
                         edges[f"{root}:{direction}:{gid}"] = {
                             "modified_at": r["modified_at"], "completed": r["completed"]}
-                    if r["completed"] and gid != root:
+                    # A finished blocker is resolved, but the next downstream
+                    # task may still be waiting on work from this chain.
+                    if r["completed"] and gid != root and direction == "dependencies":
                         continue
                     links = r.get(direction)
                     if not isinstance(links, list):
@@ -1778,9 +1780,10 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
         if not ({n["url"] for n in e.get("notes") or []} & taken_urls)
     ]
 
+    morning = _hhmm_mins(settings.morning_sweep())
     brief_missing = (
         now.weekday() < 5
-        and now.hour >= 8
+        and now.hour * 60 + now.minute >= (min(morning, 480) if morning is not None else 480)
         and str((b.get("brief") or {}).get("for_date") or "") != today
     )
 

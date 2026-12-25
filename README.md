@@ -8,7 +8,7 @@
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-**In this source tree · 2.0.6 · Build 16**
+**In this source tree · 2.0.6 · Build 17**
 
 Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **↗ AI brief…** to review context for another assistant. Both follow ticket updates while you work. The download above stays on 2.0.4 until the next public release.
 

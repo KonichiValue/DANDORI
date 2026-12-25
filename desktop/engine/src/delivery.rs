@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 const INVALID: Error = Error::Invalid("Review the latest job before changing it.");
 
 fn log(job: &mut Value, at: &str, note: &str) {
-    let state = job["state"].as_str().unwrap_or("todo");
+    let state = crate::projection::job_state(job);
     let entry = json!({"at":at,"state":state,"note":note});
     job["history"]
         .as_array_mut()
@@ -91,7 +91,7 @@ fn step(
         "step {index} {verb}: {}",
         text.chars().take(80).collect::<String>()
     );
-    match job["state"].as_str().unwrap_or("todo") {
+    match crate::projection::job_state(job) {
         "todo" if !undo && complete && !unsent => move_to(job, "done", at, &note, "", ""),
         "done" if undo => move_to(job, "todo", at, &note, "", ""),
         _ => {
