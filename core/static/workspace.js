@@ -2266,11 +2266,13 @@
           ticketHeader(ticket,job);
           showChanges(info,ticket);
           $('ticketTools').hidden=!desk.board;
-          const other=(ticket.jobs||[]).reduce((sum,j)=>sum+(j!==job?j.draft_count||0:0),0);
+          // My Work opens a ticket without selecting a child job. On a specific
+          // job keep the request button available even if a sibling has a draft.
+          const other=job?0:(ticket.jobs||[]).reduce((sum,j)=>sum+(j.draft_count||0),0);
           const n=selected?.drafts?.length||other;
           $('jumpDraft').dataset.related=other?'yes':'no';
           $('jumpDraft').hidden=!n && job?.state!=='todo';
-          $('jumpDraft').textContent=n?(job.state==='hold'?'Review held draft':n===1?'View draft':'View drafts · '+n):'Request a draft…';
+          $('jumpDraft').textContent=n?(job?.state==='hold'?'Review held draft':n===1?'View draft':'View drafts · '+n):'Request a draft…';
         }});
       if(request===selectionRequest && verified===false){reportDetail(null);return;}
     }else ticketView.clear();

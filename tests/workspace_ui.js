@@ -721,6 +721,7 @@ async function ticketReplies(){
   }}});
   await settle();
   get('tabs').children.find(b=>b.textContent==='My Work').onclick();await settle();
+  assert.equal(get('jumpDraft').textContent,'View drafts · 2');
   const load=()=>ctrl.loadDrafts('Books',jobs,'guard');
   const replies=await load();
   assert.equal(replies.size,2);
