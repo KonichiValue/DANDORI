@@ -81,6 +81,19 @@ real update URLs before promoting the identical internal assets. A mismatch
 halts promotion. A retry can resume a matching draft and never overwrites
 the assets of a published release. Inspect any incomplete draft first.
 
+If the anonymous download check fails after publication, the publisher keeps
+the original signed ZIP and appcast in the private directory printed in the
+log. Set `ASSETS` to that directory. Use the matching checkout to retry just
+the checks without signing again or changing GitHub.
+
+```sh
+python3 desktop/release_mac.py "$WORK" --team "$TEAM" verify-public --assets "$ASSETS" --commit "$PUBLIC_SHA"
+```
+
+This compares local hashes with the latest release, checks the tag and build
+inputs, and fetches both public URLs without credentials. Only use files
+whose signatures were verified during preparation.
+
 ### Switch a managed Mac to the signed release
 
 Use the checkout registered with the existing LaunchAgent. Keep its working
