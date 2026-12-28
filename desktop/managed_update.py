@@ -225,7 +225,11 @@ def upgrade():
 
 if __name__ == "__main__":
     os.umask(0o077)
-    with io_util.file_lock(runtime.directory() / "upgrade.lock", blocking=False):
+    # launchctl may start us before the submitting process releases its lock.
+    # Wait for that handoff. An already handled request must never run again.
+    with io_util.file_lock(runtime.directory() / "upgrade.lock"):
+        if runtime._regular(runtime.directory() / "upgrade-status", 64) != b"starting":
+            sys.exit(0)
         try:
             upgrade()
         except Exception:

@@ -100,7 +100,7 @@ def verify_engine(exe):
     smoke(exe, quit_from_settings=True)
     check(exe)
     if sys.platform == "darwin":
-        subprocess.run([sys.executable, str(HERE / "verify_managed.py"), str(exe)],
+        subprocess.run([sys.executable, "-B", "-E", "-s", str(HERE / "verify_managed.py"), str(exe)],
                        timeout=60, check=True)
 
 
@@ -186,7 +186,15 @@ def assemble(binary, engine, dest, fixture, *, archive_team=None, sparkle_archiv
         sys.path.insert(0, str(ROOT / "core"))
         import native_runtime
         native_runtime.verify_description(installed, version)
-    verify_engine(exe)
+    if archive_team:
+        # Exercise the shipped verifier with only the resources future updates
+        # will have. Never write bytecode inside the sealed app.
+        subprocess.run([sys.executable, "-B", "-E", "-s", "-c",
+                        "import package, sys; from pathlib import Path; package.verify_engine(Path(sys.argv[1]))",
+                        str(exe.resolve())], cwd=app / managed_payload.FOLDER / "desktop", check=True, timeout=240)
+        subprocess.run(["codesign", "--verify", "--strict", "--deep", str(app)], check=True)
+    else:
+        verify_engine(exe)
     if archive_team and public_key is None:
         # Ad hoc signatures have no shared Developer ID. Test with the normal
         # development signature, then harden the archive for Xcode signing.

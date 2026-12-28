@@ -11,7 +11,7 @@ HELPERS = {
         "install_verified.py", "verify_signed.py", "verify_managed.py", "check_owner.py",
         "package.py", "tauri.conf.json", "sparkle.py", "managed_update.py", "managed_payload.py",
     )
-} | {"packaging/desktop.py"}
+} | {"packaging/desktop.py", "packaging/icon-192.png", "packaging/icon-512.png"}
 
 
 def allowed(name):
