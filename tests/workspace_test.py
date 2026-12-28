@@ -177,6 +177,37 @@ class Workspace(unittest.TestCase):
             self.assertEqual(app.dispatch(dict(query, offset=53))[0], 400)
             self.assertEqual(app.dispatch(dict(query, revision="stale"))[0], 409)
 
+    def test_find_ticket_without_open_jobs(self):
+        fixture = settings.STATE_DIR / "board.json"
+        data = {"next_id": 1, "tickets": [{"ref": "Books", "id": "1234567890123456", "items": [],
+                 "title_ja": "【返却】本の返却について", "internal_ticket": {
+                    "url": "https://app.asana.com/1/1234567890123456/task/2222222222222222",
+                    "build": {"kt": "DEV-4400", "engineer": "Alex Example"}},
+                 "events": [{"who": "Riley", "what": "Available for testing",
+                             "source_url": "https://example.slack.com/archives/D11111111/p1700000000000000"}],
+                 "private": "excludedtoken"}]}
+        fixture.write_text(json.dumps(data))
+        self.s.shadow(fixture)
+        rev = app.delivery_revision()
+        def find(q):
+            return app.dispatch(dict(action="findTickets", query=q, revision=rev))
+        for query in ("ＡＬＥＸ", "dev–4400", "2222222222222222", "Riley testing",
+                      "https://app.asana.com/1/1111111111111111/project/4444444444444444/task/1234567890123456?focus=true",
+                      "【返却】本の返却について??",
+                      "https://team.slack.com/archives/D11111111/p1700000000000000?thread_ts=100"):
+            status, result = find(query)
+            self.assertEqual(status, 200)
+            self.assertEqual(list(result["matches"]), ["Books"], query)
+            self.assertNotIn("Available", str(result))
+        for query in ("excludedtoken", "4444444444444444", "Alex missing", "??"):
+            self.assertFalse(find(query)[1]["matches"])
+        self.assertEqual(find("x"*2049)[0], 400)
+        fixture.write_text(json.dumps({"next_id": 1, "tickets": []}))
+        self.assertEqual(find("Riley")[0], 409)
+        self.s.shadow(fixture)
+        rev = app.delivery_revision()
+        self.assertFalse(find("Riley")[1]["matches"])
+
     def test_delivery_index_detail_and_scope(self):
         import render
         fixture = settings.STATE_DIR / "board.json"

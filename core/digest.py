@@ -1014,19 +1014,25 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
         or delta.get("notion_meeting_notes")
         or delta.get("email_messages")
     )
-    # "The ticket above" often follows an acknowledgement without a link.
-    # Recover the preceding context once per channel, not once per reply.
+    # A deployment or testing offer can refer back across several scans.
+    # Read only the bounded DM context for unresolved work references.
     lookbacks = {}
     for msg in delta.get("slack_messages", []):
-        if not re.search(r"(?i)\b(?:above|earlier|that ticket|the ticket|previous)\b|上記|先ほど", msg["text"]):
+        if not msg.get("candidates"):
             continue
-        for candidate in msg.get("candidates", []):
-            lookbacks[msg["channel_id"], candidate["second"]] = candidate["ticket"]
+        channel = msg["channel_id"]
+        if not re.fullmatch(r"D[A-Z0-9]+", channel):
+            continue
+        stamp = int(float(msg["ts"]))
+        end, refs = lookbacks.setdefault(channel, (stamp, set()))
+        refs.update(c["ticket"] for c in msg["candidates"])
+        lookbacks[channel] = (max(end, stamp), refs)
     if has_fetch or lookbacks:
         _out("  TO FETCH IN ONE PARALLEL TURN:")
-        for (channel, stamp), ref in lookbacks.items():
-            _out(f"    - slack_read_channel channel_id={channel} oldest={int(stamp)-300} "
-                 f"latest={int(stamp)+1} to verify the earlier task link for possible match {ref}. "
+        for channel, (end, refs) in lookbacks.items():
+            _out(f"    - slack_read_channel channel_id={channel} oldest={end-7*86400} "
+                 f"latest={end+1} limit=25 to verify the earlier task link for possible match "
+                 f"{', '.join(sorted(refs))}. Find the original link and check for a topic change. "
                  "Use only ticket-related evidence. Do not infer ownership by channel.")
         for q in retries:
             _out(f"    - RETRY {q['tag']}: {q['tool']} {json.dumps(q['args'], ensure_ascii=False)}")
@@ -1126,6 +1132,10 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
                 _out(f"    Possible context ONLY: {anchor['ticket']} ({anchor['gid']}) "
                      f"{anchor['internal']} via {anchor['url']}. Check the actual prior link and "
                      "nearby top-level messages before attributing a reply. Cite each exact permalink.")
+            if m.get("candidates"):
+                _out("    Check who owes the next action. A confirmed deployment may need a TEST job "
+                     "even with zero open jobs. For a pending question or offer, update or create "
+                     "one reply draft. Do not duplicate work or send anything.")
             txt = str(m.get("text") or "")
             _expand_from_text(txt)
             _out(

@@ -165,13 +165,13 @@ button.item{display:block;width:100%;padding:15px 20px;margin:0;background:trans
 #detailTabs button[aria-pressed=true],#detailTabs button[aria-selected=true]{color:var(--accent);border-bottom-color:var(--accent)}
 #evidence{margin:15px 0;color:var(--muted)}
 #drafts{margin-top:18px}
-#drafts details{margin:0;padding:13px 0;border-top:1px solid var(--line)}
-#drafts summary{font-size:14px;line-height:1.48}
-#drafts small{display:block;margin:14px 0 4px}
-#drafts pre{margin:12px 0;line-height:1.65}
-#drafts pre[lang=ja]{line-height:2.05;line-break:strict}
-#drafts .line button{font-size:13px;padding:6px 10px}
-#drafts a{font-size:14px}
+:is(#drafts,.job-drafts) details{margin:0;padding:13px 0;border-top:1px solid var(--line)}
+:is(#drafts,.job-drafts) summary{font-size:14px;line-height:1.48}
+:is(#drafts,.job-drafts) small{display:block;margin:14px 0 4px}
+:is(#drafts,.job-drafts) pre{margin:12px 0;line-height:1.65}
+:is(#drafts,.job-drafts) pre[lang=ja]{line-height:2.05;line-break:strict}
+:is(#drafts,.job-drafts) .line button{font-size:13px;padding:6px 10px}
+:is(#drafts,.job-drafts) a{font-size:14px}
 #workActions,#waitForm{gap:7px;margin:14px 0}
 #workActions button,#waitForm button{font-size:13px;padding:7px 11px}
 #waitForm{width:100%;margin:0}
@@ -409,10 +409,10 @@ button[data-sort-group]{-webkit-user-select:none;user-select:none}
 #changeSummary p {color:var(--fg);margin:5px 0}
 #changeSummary button {margin:5px 0 0;padding:2px 0;background:transparent;border:none;color:var(--accent)}
 #changeSummary a {margin-right:12px;font-size:13px}
-#drafts .draftDestination {margin-top:6px}
-#drafts .line {gap:7px}
-#drafts details details {border:0;padding:4px 0}
-#drafts details details summary {font-size:13px;color:var(--muted);margin-bottom:6px}
+:is(#drafts,.job-drafts) .draftDestination {margin-top:6px}
+:is(#drafts,.job-drafts) .line {gap:7px}
+:is(#drafts,.job-drafts) details details {border:0;padding:4px 0}
+:is(#drafts,.job-drafts) details details summary {font-size:13px;color:var(--muted);margin-bottom:6px}
 
 /* A conversation stays here. A brief goes to another tool after review. */
 #ticketTools :is(#reviseTicket,#jobBrief){
@@ -440,3 +440,18 @@ button[data-sort-group]{-webkit-user-select:none;user-select:none}
 }
 #reviewAccess{display:flex;align-items:center;gap:7px;font-size:14px;margin:9px 0}
 #reviewAccess input{width:auto;accent-color:var(--accent)}
+
+
+/* Keep each message with its own action. Status also appears in words. */
+#ticket .tk-action{padding:14px 16px;margin:12px 0;border:1px solid var(--line);
+  border-inline-start:4px solid var(--accent);border-radius:12px;background:var(--paper)}
+#ticket .tk-action[data-state=hold]{border-inline-start-color:var(--warn)}
+#ticket .tk-action[data-state=waiting]{border-inline-start-color:var(--focus)}
+#ticket .tk-action>.tk-go{font-weight:650;font-size:16px}
+#ticket .tk-action .tk-section{margin:12px 0 0}
+#ticket .tk-action .tk-section h3{font-size:14px;margin-bottom:6px}
+#ticket :is(#drafts,.job-drafts)>details{background:color-mix(in srgb,var(--tint) 42%,var(--paper));
+  padding:12px 14px;margin:10px 0;border:1px solid var(--line);border-radius:10px}
+#ticket :is(#drafts,.job-drafts)>details>summary{font-weight:620;color:var(--accent)}
+#ticket :is(#drafts,.job-drafts) pre{white-space:pre-wrap;overflow-wrap:anywhere}
+#ticket .tk-action[data-state=hold] .job-drafts>details{background:var(--alert)}

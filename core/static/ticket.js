@@ -163,7 +163,7 @@
     }
   }
 
-  window.DandoriTicket = function({root,api,flash,selectJob,selectTicket,move,drafts,onHandoff}) {
+  window.DandoriTicket = function({root,api,flash,selectJob,selectTicket,move,drafts,onHandoff,loadDrafts,renderDrafts}) {
     const positions=new Map(), focused=new Set();
     let currentIndex, indexRequest, detailRequest, sequence=0, identity='', signature='';
     let language='both', readings=true;
@@ -260,7 +260,7 @@
       line(part,milestone.notes);
       link(part,milestone.source_url || milestone.asana_url,'View milestone');
     }
-    function checklist(part,job) {
+    function checklist(part,job,scope) {
       const steps = rows(job.steps);
       if (!steps.length) return;
       const box = section(part,'Checklist');
@@ -276,7 +276,9 @@
           const was = !input.checked;
           input.disabled = true;
           try {
-            const saved = await move(text(job.id),'step',{step:step.index,stepRevision:step.revision,off:was});
+            const args = [text(job.id),'step',{step:step.index,stepRevision:step.revision,off:was}];
+            if(scope)args.push(scope);
+            const saved = await move(...args);
             if (saved===false) input.checked = was;
           } catch(e) {
             input.checked = was;
@@ -287,7 +289,7 @@
         box.append(label);
       }
     }
-    function overview(parent,ticket,job) {
+    function overview(parent,ticket,job,replies,revision) {
       const jobs = rows(ticket.jobs);
       const short = job?.where_it_stands || ticket.where_it_stands || ticket.prep?.gist;
       line(parent,short,'tk-intro');
@@ -318,6 +320,34 @@
           if (short!==ticket.where_it_stands) line(info,ticket.where_it_stands);
         }
       }
+      const related = jobs.filter(j=>j!==job);
+      const active = related.filter(j=>['todo','waiting','hold'].includes(j.state));
+      const past = related.filter(j=>!active.includes(j));
+      if(active.length){
+        const actions=section(parent,job?'Also on this ticket':'Next actions');
+        for(const j of active.sort((a,b)=>Number(!!b.action_today)-Number(!!a.action_today))){
+          const row=el('section','tk-action');
+          row.dataset.state=j.state;
+          const scope={ticket:ticket.ref,job:text(j.id),revision};
+          jobLink(row,j.id,'#'+j.id+' · '+j.title);
+          meta(row,state(j.state),due('Due',j.due_by),j.waits_on?.who && 'Waiting on '+j.waits_on.who,
+            due('Follow up',j.waits_on?.chase_on),j.after && 'After #'+j.after);
+          if(j.state==='hold')line(row,join([j.hold?.why,j.hold?.until,due('Revisit',j.hold?.revisit)])||'On hold','tk-alert');
+          if(j.where_it_stands && j.where_it_stands!==short)line(row,j.where_it_stands);
+          if(j.link && j.link!==ticket.asana_url)link(row,j.link,j.where||'Job source');
+          if(j.draft_count){
+            const messages=replies.get(scope.job);
+            if(messages?.length && renderDrafts){
+              const target=el('div','job-drafts');
+              renderDrafts(messages,target,scope,j.state);
+              row.append(target);
+            }else line(row,'Open job #'+j.id+' to review its latest draft.','tk-meta');
+          }
+          checklist(row,j,scope);
+          if(j.done_when)line(row,'Done when · '+j.done_when,'tk-meta');
+          actions.append(row);
+        }
+      }
       const milestones = rows(ticket.milestones);
       const open = section(parent,'Ticket progress');
       progress(open,ticket.done,ticket.total,'jobs closed');
@@ -327,10 +357,9 @@
         line(row,c.what);
         line(row,c.note,'tk-meta');
       });
-      const related = jobs.filter(j=>j!==job);
-      if (related.length) {
-        const list = job ? fold(open,'Other jobs · '+related.length,'related') : open;
-        for (const j of related) {
+      if (past.length) {
+        const list = fold(open,'Past jobs · '+past.length,'related');
+        for (const j of past) {
           const row = el('div','tk-entry');
           jobLink(row,j.id,'#'+j.id+' · '+j.title);
           row.dataset.state=j.state;
@@ -824,6 +853,11 @@
         if (currentIndex!==data) throw Error(changed);
         const job = ticket && rows(ticket.jobs).find(j=>text(j.id)===jobId);
         if (!day && brief===undefined && !milestone && (jobId && !job || !ticket && mode!=='meeting')) throw Error(changed);
+        const siblings = mode==='overview' && ticket ? rows(ticket.jobs).filter(j=>j!==job &&
+          ['todo','hold'].includes(j.state) && j.draft_count) : [];
+        const replies = siblings.length && loadDrafts ?
+          await loadDrafts(ticket.ref,siblings,data.revision) : new Map();
+        if(run!==sequence || currentIndex!==data)return false;
         if (ticket) options.onTicket?.(ticket,job);
         const linked = data.milestones.filter(m=>milestone ? milestone===m.id : rows(ticket?.milestones).includes(m.id));
         if (milestone && !linked.length) throw Error('This milestone is no longer on the board.');
@@ -840,7 +874,7 @@
           visible = [ticket.events,job?.history,ticket.asana_url];
         } else if (mode==='milestones' || milestone) {
           visible = [linked,ticket?.builds,ticket?.asana_url];
-        } else visible = [ticket,linked];
+        } else visible = [ticket,linked,data.revision,Array.from(replies.keys())];
         const next = JSON.stringify(visible);
         if (next===signature) {
           root.hidden = false;
@@ -859,7 +893,7 @@
           if (!linked.length) line(pane,'No milestone linked to this ticket.','tk-meta');
           if (ticket) wave(pane,ticket.builds);
         } else if (mode==='timeline') timeline(pane,ticket,job);
-        else overview(pane,ticket,job);
+        else overview(pane,ticket,job,replies,data.revision);
         if (ticket && !options.onTicket) link(pane,ticket.asana_url,'View ticket');
         const step = document.activeElement?.dataset?.step;
         if (same) {

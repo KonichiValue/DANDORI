@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime
 
 import connector_auth
@@ -366,6 +367,70 @@ def _calendar_week(owner, result, signature):
         raise Conflict("Calendar changed. Checking again automatically.")
 
 
+def _find_text(value):
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    # Different Asana project paths can point at the same task. Keep the task,
+    # never the shared workspace/project ID or URL query parameters.
+    text = re.sub(r"https?://app\.asana\.com/(?:[^\s?#]*/)?(?:task/)?(\d{8,})(?:/f)?(?:[?#][^\s]*)?(?=\s|$)",
+                  r" \1 ", text)
+    text = re.sub(r"https?://[\w.-]+\.slack\.com/archives/\w+/p(\d+)[^\s]*", r" \1 ", text)
+    text = re.sub(r"\b([a-z]{2,10})[‐‑‒–—−-]\s*(?=\d)", r"\1", text)
+    return " ".join(re.findall(r"\w+", text))
+
+
+def _find_index(data):
+    """Build once per board revision. Keep evidence local and omit draft bodies."""
+    builds = {}
+    for build in (data.get("prioritization") or {}).get("builds") or []:
+        builds.setdefault(build.get("ticket"), []).append(build)
+
+    def fields(rows, names):
+        return _find_text(" ".join(str(row[k]) for row in rows if isinstance(row, dict)
+                                   for k in names.split() if isinstance(row.get(k), (str, int))))
+
+    for t in data.get("tickets") or []:
+        ref = t.get("ref")
+        if not ref:
+            continue
+        internal = t.get("internal_ticket") or {}
+        groups = [
+            ("Ticket", fields([t], "ref id title_en title_ja asana_url")),
+            ("Build", fields([internal, internal.get("build"), *builds.get(ref, [])],
+                             "name kt gid url engineer squad wave stage waiting_on")),
+            ("Assignee", fields([t.get("asana")], "assignee")),
+            ("Status", fields([t], "where_it_stands")),
+            ("Job", fields(t.get("items") or [], "title where_it_stands link")),
+            ("Timeline", fields(t.get("events") or [], "who what so_what source_url")),
+            ("Source", fields(t.get("threads") or [], "label last_from url gist")),
+        ]
+        yield ref, groups
+
+
+def _find_tickets(s, body):
+    query = body.get("query")
+    if not isinstance(query, str) or len(query) > 2048:
+        raise ValueError("Enter a shorter ticket search.")
+    terms = _find_text(query).split()
+    sig = s._board_signature()
+    day = settings.today().isoformat()
+    rev = _delivery_revision(s, sig, day)
+    if not rev or body.get("revision") != rev or not s.verified():
+        raise Conflict("Ticket list changed. Refreshing search.")
+    cached = getattr(s, "_find_cache", None)
+    if not cached or cached[0] != rev:
+        import board
+        data = board.load(s.path.parent / "board.json", track_base=False)
+        cached = rev, list(_find_index(data))
+    hits = {}
+    for ref, groups in cached[1]:
+        if terms and all(any(term in text for _, text in groups) for term in terms):
+            hits[ref] = next(label for label, text in groups if terms[0] in text)
+    if sig != s._board_signature() or s.path.parent != settings.STATE_DIR:
+        raise Conflict("Ticket list changed. Refreshing search.")
+    s._find_cache = cached
+    return {"revision": rev, "matches": hits}
+
+
 def _delivery(s, body):
     import render
     ref = body.get("ref")
@@ -462,6 +527,8 @@ def command(body, desktop=False):
         return {"order": _tab_order(s, body)}
     if action == "meetings":
         return meeting_book.read(s, body, delivery_revision())
+    if action == "findTickets":
+        return _find_tickets(s, body)
     if action == "delivery":
         return _delivery(s, body)
     native = getattr(s, "backend", None) == "rust"

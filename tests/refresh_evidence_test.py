@@ -83,6 +83,26 @@ class Evidence(unittest.TestCase):
             self.assertEqual(result[0]["candidates"][0]["ticket"], "Books")
             self.assertTrue(result[0]["url"].endswith("/p1700010000123456"))
 
+    def test_dm_offer_recovers_earlier_link_even_without_open_jobs(self):
+        import digest
+        channel = "D123456789"
+        url = "https://example.slack.com/archives/" + channel + "/p1700000000000000"
+        board = {"tickets": [dict(ref="Books", id="123", items=[], events=[dict(source_url=url)])]}
+        anchors = scout._dm_anchors(board, datetime.fromtimestamp(1700440000, timezone.utc))
+        body = "\n".join(f"=== Message from Alex at 10:00 ===\nMessage TS: {stamp}.000000\n> {msg}"
+                         for stamp, msg in [(1700432000, "Deployed on prod and test"),
+                                            (1700433000, "Do you need support testing it?")])
+        messages = [dict(m, source="linked_dm:demo") for m in scout._parse_channel_messages(body, channel)]
+        result = scout._contextual_messages(messages, anchors)
+        with patch.object(digest, "_lines", []):
+            expanded = digest._delta_plan(board, dict(changed=True, slack_messages=result))
+            output = "\n".join(digest._lines)
+        self.assertIn("Books", expanded)
+        self.assertEqual(output.count("slack_read_channel channel_id=" + channel), 1)
+        self.assertIn("latest=1700433001", output)
+        self.assertIn("zero open jobs", output)
+        self.assertIn("one reply draft", output)
+
     def test_receipt_hides_drafts(self):
         def snapshot(status, draft):
             b = dict(tickets=[dict(ref="Book", asana=dict(status=status),

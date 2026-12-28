@@ -32,6 +32,18 @@ identifier. A shared DM alone is insufficient. Keep ambiguous updates for review
 Record each material decision with its exact permalink, speaker and time in
 events. Keep private context out of customer-facing drafts.
 
+For a deployment, a verification request or an offer of testing help, follow
+the original task link through the conversation, including across earlier scans.
+When the match is clear, reconcile the summary, build owner, waiting text,
+next step and speaking lines even if every prior job is closed. Keep the source
+status separate from reported deployment and actual verification. When a check
+is owed, create or update one actionable verification job with evidence needed
+and a safe test environment. When a reply is owed, draft an answer to the
+latest question in the same conversation. Keep verification open independently
+of sending the reply. Check for later owner replies, existing jobs, edits and
+holds first. Never request a deployment, flag change or production test by
+default. If evidence conflicts, keep the match pending for review.
+
 ## Stop rather than improvise
 
 You need the Asana and Slack tools to do this at all. If they are missing, or
@@ -91,7 +103,7 @@ post-call Gemini/Notion meeting notes, and wrote only what moved to
 2. **Turn 2: fetch only `TO FETCH IN ONE PARALLEL TURN`.** Do **not** re-run the
    Asana census, the Slack thread reads, or the Slack searches already printed
    verbatim in `DELTA FINDINGS`. Only call `get_task_stories`, `get_task`,
-   `drive_read_file`, `notion-fetch`, or `gmail_get_message` on the specific
+   `drive_read_file`, `notion-fetch`, `slack_read_channel`, or `gmail_get_message` on the specific
    items listed under `TO FETCH` (plus a `slack_read_thread` only if a new Slack
    search hit links to a thread whose surrounding replies you need). Complete
    every RETRY and partial read, including pagination and follow-up reads it
@@ -129,6 +141,8 @@ post-call Gemini/Notion meeting notes, and wrote only what moved to
      `decisions` / `pushback` only for an onsite or weekly review that uses them;
      place `order` in the room's priority order, e.g. `Top Priority -> Priority -> New -> Other`,
      and include `explainer` on newly added tickets).
+   - Use `script: [{heading, heading_en, lines: [{ja_ruby, en}]}]` and stamp
+     `built_at` after reviewing the latest event. Flat script blocks lose their lines.
    - If an open item for a newly added ticket card was temporarily created on
      another ticket before the card existed, re-home it onto its own ticket card
      with `"items": {"<N>": {"ticket": "<ref>"}}` (its item number never changes).
