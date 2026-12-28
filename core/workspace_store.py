@@ -565,6 +565,7 @@ class Store:
                     data["drafts"] = [
                         dict(number=n, target=d.get("target"), link=d.get("link"), language=d.get("language"),
                              en=d.get("body_en") or d.get("body"),
+                             **({"step":d["step"]} if type(d.get("step")) is int and 0 < d["step"] <= len(job.get("steps") or []) else {}),
                              ja=d.get("body_ja"), **({"ruby": d["body_ruby"]} if d.get("body_ruby") else {}))
                         for n, d in enumerate(board.drafts(job), 1) if board.unsent(d)
                     ]

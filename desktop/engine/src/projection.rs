@@ -339,6 +339,12 @@ fn preview(board: &Value, remote: &str, revision: &str) -> Result<Value> {
                         "number":n+1, "target":draft["target"], "link":draft["link"],
                         "language":draft["language"], "en":body, "ja":draft["body_ja"]
                     });
+                    if let Some(step) = draft["step"].as_u64() {
+                        let count = job["steps"].as_array().map_or(0, |s| s.len());
+                        if step > 0 && step <= count as u64 {
+                            row["step"] = json!(step);
+                        }
+                    }
                     if truthy(&draft["body_ruby"]) {
                         row["ruby"] = draft["body_ruby"].clone();
                     }
@@ -490,6 +496,8 @@ mod tests {
         let mut source = example();
         source["tickets"][0]["items"][0]["drafts"][1]["link"] = json!("https://example.org/reply");
         source["tickets"][0]["items"][0]["drafts"][1]["language"] = json!("ja");
+        source["tickets"][0]["items"][0]["steps"] = json!(["Review", "Send"]);
+        source["tickets"][0]["items"][0]["drafts"][1]["step"] = json!(2);
         let req = request("a", None, &source);
         shadow(&db, &req)?;
         assert_eq!(unpack(&db)?, req["raw"].as_str().unwrap().as_bytes());
@@ -506,7 +514,7 @@ mod tests {
         let item = detail(&db, &json!({"item":1,"with_drafts":true,"signature":"a"}))?;
         assert_eq!(
             item["drafts"],
-            json!([{"number":2,"target":"A","link":"https://example.org/reply","language":"ja","en":"Please check.","ja":"確認ください。"}])
+            json!([{"number":2,"step":2,"target":"A","link":"https://example.org/reply","language":"ja","en":"Please check.","ja":"確認ください。"}])
         );
         let waiting = detail(&db, &json!({"item":2,"with_drafts":true,"signature":"a"}))?;
         assert!(waiting.get("drafts").is_none());

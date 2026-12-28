@@ -190,6 +190,12 @@ dialog{max-height:90dvh;width:min(640px,94vw);border:1px solid var(--line);backg
   overscroll-behavior:contain;overflow-wrap:anywhere;scrollbar-width:thin}
 dialog::backdrop{background:#111c206b}
 dialog h2{font-size:26px}
+#preferences{padding-top:0;scroll-padding-top:86px}
+#prefBar{position:sticky;top:0;z-index:3;background:var(--paper);padding:12px 0;
+  border-bottom:1px solid var(--line);justify-content:flex-end;flex-wrap:wrap}
+#prefBar #welcome{margin-right:auto}
+#prefState{font-weight:650;color:var(--accent)}
+@media(max-width:540px){#prefBar #welcome{display:none}#prefState{margin-right:auto}}
 #settingsLinks{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 18px}
 #settingsLinks button{color:var(--accent);font-size:13px;padding:7px 11px}
 #connectionsTitle,#updatesTitle,#more{scroll-margin-block-start:18px}
@@ -455,3 +461,10 @@ button[data-sort-group]{-webkit-user-select:none;user-select:none}
 #ticket :is(#drafts,.job-drafts)>details>summary{font-weight:620;color:var(--accent)}
 #ticket :is(#drafts,.job-drafts) pre{white-space:pre-wrap;overflow-wrap:anywhere}
 #ticket .tk-action[data-state=hold] .job-drafts>details{background:var(--alert)}
+
+#ticket .tk-step-card{padding:10px 12px;margin:8px 0;border-inline-start:3px solid var(--line)}
+#ticket .tk-next{background:color-mix(in srgb,var(--tint) 60%,var(--paper));border-color:var(--accent);border-radius:0 12px 12px 0}
+#ticket .tk-kicker{font-size:13px;font-weight:700;color:var(--accent);margin:0 0 6px}
+#ticket .tk-step-links{display:flex;flex-wrap:wrap;gap:7px;margin:6px 0 0 25px}
+#ticket .tk-step-links button{font-size:13px;padding:6px 10px;white-space:normal;text-align:left}
+#ticket .tk-progress-note{font-size:14px;border-left:3px solid var(--line);padding-left:12px}

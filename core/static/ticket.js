@@ -163,7 +163,7 @@
     }
   }
 
-  window.DandoriTicket = function({root,api,flash,selectJob,selectTicket,move,drafts,onHandoff,loadDrafts,renderDrafts}) {
+  window.DandoriTicket = function({root,api,flash,selectJob,selectTicket,move,drafts,onHandoff,loadDrafts,renderDrafts,askStep}) {
     const positions=new Map(), focused=new Set();
     let currentIndex, indexRequest, detailRequest, sequence=0, identity='', signature='';
     let language='both', readings=true;
@@ -260,12 +260,18 @@
       line(part,milestone.notes);
       link(part,milestone.source_url || milestone.asana_url,'View milestone');
     }
-    function checklist(part,job,scope) {
+    function checklist(part,job,scope,messages,actionScope=scope) {
       const steps = rows(job.steps);
       if (!steps.length) return;
       const box = section(part,'Checklist');
       progress(box,job.done,job.total,'steps complete');
+      const entries=Array.from(messages?.children||[]).filter(e=>e.dataset?.number);
+      const next=job.state==='todo'&&!job.after?steps.find(s=>!s.done):null;
+      const mentioned=s=>/\b(draft|reply|post|send|message|comment)\b/i.test(s.text);
+      const unique=steps.filter(s=>!s.done&&mentioned(s)).length===1;
       for (const step of steps) {
+        const card=el('div','tk-step-card'+(step===next?' tk-next':''));
+        if(step===next)line(card,'Up next · Step '+step.index,'tk-kicker');
         const label = el('label','tk-step');
         const input = el('input');
         input.type = 'checkbox';
@@ -286,7 +292,25 @@
           } finally { input.disabled = false; }
         };
         label.append(input,el('span','',step.text));
-        box.append(label);
+        card.append(label);
+        if(!step.done&&job.state==='todo'){
+          const actions=el('div','tk-step-links');
+          const nums=Array.from(String(step.text).matchAll(/\bdraft\s+#?(\d+)\b/gi),m=>m[1]);
+          const matches=entries.filter(e=>e.dataset.step?e.dataset.step===String(step.index):
+            nums.length?nums.includes(e.dataset.number):unique&&mentioned(step)&&entries.length===1);
+          for(const entry of matches){
+            const summary=entry.querySelector('summary');
+            actions.append(button('Review '+summary.textContent.replace(/^Step \d+ · /,''),()=>{
+              entry.open=true;
+              summary.focus({preventScroll:true});
+              entry.scrollIntoView({block:'nearest'});
+            }));
+          }
+          if(!matches.length&&mentioned(step))line(card,entries.length?'Check the recipients above. No draft is linked to this step.':'No saved draft for this step.','tk-meta');
+          if(askStep&&actionScope)actions.append(button(matches.length?'Ask about this step':'Ask DANDORI to prepare',()=>askStep(actionScope,step)));
+          if(actions.children.length)card.append(actions);
+        }
+        box.append(card);
       }
     }
     function overview(parent,ticket,job,replies,revision) {
@@ -294,6 +318,7 @@
       const short = job?.where_it_stands || ticket.where_it_stands || ticket.prep?.gist;
       line(parent,short,'tk-intro');
       // Keep a single live draft editor and all controller-owned handlers.
+      if(job?.progress_note && job.progress_note!==short)line(parent,job.progress_note,'tk-progress-note');
       if (drafts) parent.append(drafts);
       if (job) {
         const waits = job.waits_on || {};
@@ -311,11 +336,10 @@
           meta(parent,state(job.state),text(job.closed_at).replace('T',' '),job.state_note);
         }
         if (job.link && job.link!==ticket.asana_url) link(parent,job.link,job.where || 'Job source');
-        checklist(parent,job);
+        checklist(parent,job,null,drafts,{ticket:ticket.ref,job:text(job.id),revision});
         if (job.done_when) line(parent,'Done when · '+job.done_when,'tk-meta');
-        if (job.progress_note || job.why || (short && ticket.where_it_stands && short!==ticket.where_it_stands)) {
+        if (job.why || (short && ticket.where_it_stands && short!==ticket.where_it_stands)) {
           const info = fold(parent,'Job context','context');
-          line(info,job.progress_note);
           line(info,job.why);
           if (short!==ticket.where_it_stands) line(info,ticket.where_it_stands);
         }
@@ -334,16 +358,18 @@
             due('Follow up',j.waits_on?.chase_on),j.after && 'After #'+j.after);
           if(j.state==='hold')line(row,join([j.hold?.why,j.hold?.until,due('Revisit',j.hold?.revisit)])||'On hold','tk-alert');
           if(j.where_it_stands && j.where_it_stands!==short)line(row,j.where_it_stands);
+          if(j.progress_note&&j.progress_note!==j.where_it_stands)line(row,j.progress_note,'tk-progress-note');
           if(j.link && j.link!==ticket.asana_url)link(row,j.link,j.where||'Job source');
+          let target;
           if(j.draft_count){
             const messages=replies.get(scope.job);
             if(messages?.length && renderDrafts){
-              const target=el('div','job-drafts');
+              target=el('div','job-drafts');
               renderDrafts(messages,target,scope,j.state);
               row.append(target);
             }else line(row,'Open job #'+j.id+' to review its latest draft.','tk-meta');
           }
-          checklist(row,j,scope);
+          checklist(row,j,scope,target);
           if(j.done_when)line(row,'Done when · '+j.done_when,'tk-meta');
           actions.append(row);
         }
@@ -874,7 +900,7 @@
           visible = [ticket.events,job?.history,ticket.asana_url];
         } else if (mode==='milestones' || milestone) {
           visible = [linked,ticket?.builds,ticket?.asana_url];
-        } else visible = [ticket,linked,data.revision,Array.from(replies.keys())];
+        } else visible = [jobId,ticket,linked,data.revision,Array.from(replies.keys())];
         const next = JSON.stringify(visible);
         if (next===signature) {
           root.hidden = false;

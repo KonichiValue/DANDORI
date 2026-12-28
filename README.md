@@ -67,7 +67,13 @@ The coloured text above each title gives the job number, ticket and status. The 
 
 Use **Updates** to see unread changes. **Mark … shown as seen** applies to the visible results, up to 500 at once. It leaves hidden items and later replies unread. Search for a ticket title, a source or a job number such as `#48`. An exact number rises to the top.
 
-### Find a ticket or reply · 2.0.7 source build
+### Working from a ticket · 2.0.8 source build
+
+The first available step is marked **Up next**. A linked reply has a **Review Draft** button with its number and destination. Click it to open the matching message. If several replies could match, review their recipients or use **Ask DANDORI to prepare** on the step. This opens a question for review. It cannot send a reply or mark a step done.
+
+**Save settings** stays at the top while you scroll. Theme changes preview immediately. Click Save to keep your preferences or Discard to cancel. If a database session is active but the bridge fails, choose **Delivery connections → Reconnect** on that bridge. The app retries the configured server separately from the browser login.
+
+### Find a ticket or reply
 
 In **Today**, search by a person’s name, an engineering key, the original Japanese title, or a few words from an update. You can also paste a Slack message link or an Asana task link. A different project path for the same Asana task still works. The match label shows why a ticket surfaced. Search checks the local board, including tickets outside the current queue. It cannot find a message the board has never collected.
 
@@ -202,7 +208,7 @@ Keep client folders, connector credentials, screenshots of live work, exports an
 | Situation | How to handle it |
 | --- | --- |
 | Signed standalone Mac app | In **Settings → App updates**, enable **Check automatically** or choose **Check for updates**. Review the release and save any open drafts before restarting. |
-| Registered Mac service | The update notice tells you when a release is available. Use the [managed upgrade procedure](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release) so the app and service agree on the build. |
+| Registered Mac service | On compatible signed builds from 2.0.8, use **Settings → App updates → Update and restart** when a release is offered. This verifies the signed download and matching background service, waits for edits and sync, and restarts the registered service. Older builds, changes to local service code and layout migrations require the [managed upgrade procedure](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release). |
 | Development or preview build | Check the mode shown in Settings. A build without a signed feed requires manual replacement. |
 | Local recovery | Choose **Settings → Back up locally**. Keep the backup private. A recovery copy and a portable export serve different purposes. |
 

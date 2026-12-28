@@ -33,6 +33,16 @@ fn action(path: &str) -> Option<i32> {
 }
 
 pub fn control(handle: &AppHandle, path: &str) -> bool {
+    if path == "/_updates/finish-managed" {
+        let h = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            // Only a managed window with a verified Sparkle offer can yield.
+            if unsafe { ddn_control(0) } & 48 == 48 {
+                h.exit(0);
+            }
+        });
+        return true;
+    }
     let Some(id) = action(path) else { return false };
     let h = handle.clone();
     let _ = handle.run_on_main_thread(move || {

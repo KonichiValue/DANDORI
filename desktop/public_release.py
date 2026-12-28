@@ -26,6 +26,7 @@ from PyInstaller.archive.readers import CArchiveReader
 
 import package
 import sparkle
+import managed_payload
 import verify_signed
 import check
 import native_runtime
@@ -98,6 +99,10 @@ class Privacy:
     def check_resource(relative, data):
         # A new file with an innocent name can contain a complete snapshot
         # without matching a single configured contact or token.
+        if relative.is_relative_to(managed_payload.FOLDER):
+            name = relative.relative_to(managed_payload.FOLDER).as_posix()
+            require(managed_payload.source(package.ROOT, name) == data, "Unexpected service resource.")
+            return
         resources = ENGINE.parents[1] / "Resources"
         if relative.is_relative_to(resources / "core") or relative.is_relative_to(resources / "packaging"):
             source = package.ROOT / relative.relative_to(resources)
@@ -157,6 +162,9 @@ def metadata(app):
     require("DandoriLocalTest" not in info, "Test builds must never be released.")
     require(all(type(info.get(k)) is type(v) and info[k] == v for k, v in expected.items()),
             "Unexpected native app build or update policy.")
+    for name in managed_payload.inventory(package.ROOT):
+        require(managed_payload.source(app / managed_payload.FOLDER, name) ==
+                managed_payload.source(package.ROOT, name), "Managed service files differ.")
     notice = app / "Contents/Resources/LICENSE"
     require(not notice.is_symlink() and notice.is_file()
             and notice.read_bytes() == (package.ROOT / "LICENSE").read_bytes(),

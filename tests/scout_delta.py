@@ -314,6 +314,25 @@ def run_tests() -> list[str]:
                 quiet_paired[3][0], json.dumps({"messages": reply, "pagination_info": page})))
         expect("clipped Slack replies need another read", not scout._complete_read(
             quiet_paired[3][0], json.dumps({"messages": reply.replace("(1)", "(2)")})))
+        # A recent reply on a very old parent can be the only link left
+        # when an owner posts a draft. Do not lose a reply in the same minute.
+        watched = copy.deepcopy(b)
+        root = "1780000000.000000"
+        tag = "thread:C00000077:" + root
+        watched["tickets"][0]["events"].append({
+            "on":"2026-11-11","at":"08:31","who":"You","what":"Proceed?",
+            "source_url":"https://example.slack.com/archives/C00000077/p1794353460000000?thread_ts=" + root})
+        with mock.patch.object(settings, "now", return_value=now_afternoon):
+            plan, hints = scout.build_queries(watched, seen)
+        request = next(q for q in plan if q["tag"] == tag)
+        expect("recent reply anchors an old thread", request["args"]["oldest"]=="1794353460.000000")
+        answer = reply.replace("1794353460.000000", "1794353461.000001").replace("Thanks","Already issued")
+        tail = [(request,json.dumps({"messages":answer}))]
+        found = scout.analyze_results(watched,seen,hints,quiet_paired+tail,now=now_pre_room)
+        expect("same-minute confirmation reaches review", any("Already issued" in r["messages"] for r in found["slack_replies"]))
+        reviewed = {**seen,"swept_slack_keys":["C00000077:1794353461.000001"]}
+        expect("confirmation does not reappear after review", not scout.analyze_results(
+            watched,reviewed,hints,quiet_paired+tail,now=now_pre_room)["slack_replies"])
         res_quiet = scout.analyze_results(b, seen, meta, quiet_paired, now=now_pre_room)
         expect("quiet run reports changed=False", res_quiet["changed"] is False, str(res_quiet))
 

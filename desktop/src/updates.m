@@ -31,7 +31,7 @@ static id<DDNController> controller;
         self.upgradeFound = YES;
         NSAlert *alert = [NSAlert new];
         alert.messageText = @"DANDORI has an update";
-        alert.informativeText = @"This desk has a separate background service. Upgrade the app and service together to keep your workspace connected.";
+        alert.informativeText = @"Open Settings → App updates and choose Update and restart. DANDORI checks the signed release and updates your app and background service together.";
         [alert addButtonWithTitle:@"View release"];
         [alert addButtonWithTitle:@"Later"];
         [alert beginSheetModalForWindow:NSApp.mainWindow completionHandler:^(NSModalResponse result) {

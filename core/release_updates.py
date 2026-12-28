@@ -138,8 +138,45 @@ def status():
     return info
 
 
+def managed(action):
+    """Only the registered native service may start its fixed, independent updater."""
+    import os
+    import subprocess
+    import native_runtime
+    import settings
+    import io_util
+    if sys.platform != "darwin" or getattr(sys, "frozen", False) or not getattr(sys, "_dandori_store", None):
+        raise ValueError("Managed updates require the registered Mac service.")
+    root = native_runtime.directory()
+    record = root / "upgrade-status"
+    try:
+        phase = ""
+        if record.exists() and time.time() - record.stat().st_mtime < 1200:
+            phase = native_runtime._regular(record, 64).decode("ascii")
+        if action == "managedStatus":
+            return {"phase": phase, "idle": phase == "ready" and can_stop()}
+        if not can_stop():
+            raise ValueError("Save edits and finish running checks before installing.")
+        script = settings.REPO / "desktop/managed_update.py"
+        if script.resolve(strict=True) != script or root.resolve(strict=True) != root:
+            raise ValueError("Check the managed installation.")
+        # The installer must survive the restart of the service that requested it.
+        # Never forward client settings, credentials or a path from the request.
+        with io_util.file_lock(root / "upgrade.lock", blocking=False):
+            io_util.atomic_write_text(record, "starting")
+            subprocess.run(["/bin/launchctl", "submit", "-l", "app.dandori.upgrade." + str(os.getpid()),
+                            "--", sys.executable, "-I", "-B", str(script)], timeout=10, check=True,
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           env={"HOME":str(Path.home()), "PATH":"/usr/bin:/bin:/usr/sbin:/sbin"})
+        return {"phase":"starting"}
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Unable to start the managed updater. Check for another installation.") from exc
+
+
 def command(body):
     action = body.get("action")
+    if action in ("managedStart", "managedStatus") and set(body) == {"action"}:
+        return managed(action)
     if action == "editor":
         editor(body.get("tab"), body.get("dirty"), body.get("version"))
         return {"ok": True}

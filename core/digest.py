@@ -1117,6 +1117,10 @@ def _delta_plan(b: dict, delta: dict) -> set[str]:
     if delta.get("slack_replies"):
         _out(f"  * NEW SLACK THREAD REPLIES ({len(delta['slack_replies'])}; see TO FETCH for partial reads):")
         for r in delta["slack_replies"]:
+            refs = r.get("candidate_refs") or []
+            expand.update(refs)
+            if refs:
+                _out("    Match by request, batch or issue ID before linking. Possible tickets: " + ", ".join(refs))
             if r.get("ticket"):
                 expand.add(str(r["ticket"]))
             _expand_from_text(str(r.get("messages") or ""))

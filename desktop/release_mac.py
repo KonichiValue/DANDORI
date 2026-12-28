@@ -161,7 +161,8 @@ def inputs():
                   if n.startswith("core/") or n in {"packaging/desktop.py", "packaging/desktop.spec",
                       "packaging/build_desktop.py", "packaging/dock.icns", "packaging/dandori.png",
                       "packaging/icon-192.png", "packaging/icon-512.png"})
-    names = sorted(set(names))
+    import managed_payload
+    names = sorted(set(names) | managed_payload.HELPERS)
     require(all(not (package.ROOT / n).is_symlink() and (package.ROOT / n).resolve(strict=True)
                 == package.ROOT / n for n in names), "Indirect build input.")
     blobs = subprocess.check_output(["git", "hash-object", "--no-filters", "--", *names], cwd=package.ROOT,

@@ -168,6 +168,21 @@ Banned outright, because each one is a detour a real sweep has taken:
 - **No `./core/tick.py --rebuild` from a run.** The page redraws itself from the board
   on every load, and serve.py redraws `desk.md` when the run ends.
 
+## Match replies before proposing work
+
+For every touched conversation, reconcile the actual request, owner replies,
+result and latest acknowledgment in chronological order. In a shared thread
+match by request permalink, batch, document or explicit issue link. A shared
+keyword, person or filename alone cannot establish a project link. Keep a
+standalone operational exception separate when no link is established.
+Read any missing or truncated tail before asking for an answer. If the owner
+already sent the reply, retire that draft and check off its step. When the
+recipient confirms resolution, close the relevant job and clear its chase.
+Do not close the parent issue on the strength of a batch acknowledgment.
+Keep an unresolved exception visible, with the exact remaining question.
+Give each outgoing draft an explicit one-based step number and name the
+recipient, channel and action in that step. Never refer to a missing draft.
+
 ## What the board is
 
 The active client's `state/board.json` is the only durable file, and `core/board.py` documents its shape.

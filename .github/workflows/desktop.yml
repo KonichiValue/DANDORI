@@ -78,6 +78,8 @@ jobs:
           python tests/refresh_evidence_test.py
           python tests/windows_msix.py
           python tests/release_updates_test.py
+          python tests/managed_update_test.py
+          python tests/scout_delta.py
       - name: Verify managed Mac installation and rollback in disposable homes
         if: runner.os == 'macOS'
         run: |

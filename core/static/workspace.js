@@ -198,7 +198,10 @@
   let selectionRequest=0, loaded='', moving=false;
   let detailTimer, detailFailures=0, detailDue=false;
   const compact=matchMedia('(max-width: 760px)');
-  const ticketView=window.DandoriTicket({root:$('ticket'),drafts:$('drafts'),loadDrafts,renderDrafts:showDrafts,api,flash,selectJob,selectTicket,move,onHandoff:(ref,rev,kind)=>prepareBrief(0,ref,rev,kind)});
+  const ticketView=window.DandoriTicket({root:$('ticket'),drafts:$('drafts'),loadDrafts,renderDrafts:showDrafts,askStep:(scope,step)=>{
+    checkJob(scope);
+    return openRevision(scope,null,'Review step '+step.index+' against the latest evidence. If this is already resolved, explain why. Otherwise prepare what I need to complete the step, including any paste-ready reply. Do not post or change external data.');
+  },api,flash,selectJob,selectTicket,move,onHandoff:(ref,rev,kind)=>prepareBrief(0,ref,rev,kind)});
   const workTabs=['Open','My Work','Briefing','Due today','To do','Waiting','On hold','Closed','Updates','Drafts','Archived'];
   let tabOrders={},savingOrder=false;
   function arrange(bar,group,entries){
@@ -976,7 +979,7 @@
   }
   $('roles').onchange=suggest;
   function profile() {
-    return {name:$('name').value.trim(),role:role(),interval:Number($('interval').value),ai:$('ai').value,
+    return {name:($('name').value||'').trim(),role:role(),interval:Number($('interval').value),ai:$('ai').value,
       theme:$('theme').value,home:$('home').checked,alerts:$('alerts').checked,quiet:$('quiet').checked,share:$('share').checked};
   }
   function aiHint(){
@@ -1071,13 +1074,34 @@
     }
   }
   $('checkLinks').onclick=()=>checkDelivery('').catch(e=>flash(e.message));
+  let initialPrefs='';
+  function pendingPrefs(){
+    return !!(initialPrefs && $('preferences').open && initialPrefs!==JSON.stringify(profile()));
+  }
+  function previewPrefs(){
+    const changed=pendingPrefs();
+    $('prefState').textContent=changed?'Unsaved changes':'';
+    $('dismiss').textContent=changed?'Discard':'Close';
+    editState();
+  }
+  $('profile').oninput=$('profile').onchange=previewPrefs;
+  function closePrefs(e){
+    e?.preventDefault();
+    if($('save').disabled)return;
+    if(!pendingPrefs()||confirm('Discard unsaved settings?'))$('preferences').close();
+  }
+  $('preferences').oncancel=closePrefs;
   function settings(){
+    if(pendingPrefs())return;
     if(!state) return;
     revision=state.rev;
     $('followDesk').disabled=!state.legacy;
     $('followDesk').hidden=!state.legacy;
     fillProfile(state.rev?state.prefs:{...state.prefs,home:true,role:state.legacy?'cdl':'custom'});
     const onboarding=!state.rev&&!state.legacy;
+    initialPrefs=JSON.stringify(profile());
+    $('prefState').textContent='';
+    $('dismiss').textContent='Close';
     $('prefsTitle').textContent=onboarding?'Make DANDORI yours':'Workspace settings';
     $('welcome').textContent=onboarding?'Welcome':'DANDORI';
     $('explain').hidden=!onboarding;
@@ -1102,7 +1126,16 @@
     run($('save'),async()=>{
       const prefs=profile();if(!state.legacy)prefs.home=true;
       if(prefs.share&&prefs.ai==='off')throw Error('Select an assistant or disable MCP sharing.');
-      await api('prefs',{prefs,rev:revision});state.prefs.theme=prefs.theme;$('preferences').close();await refresh();flash('Workspace saved.');
+      $('prefState').textContent='Saving…';
+      $('profile').inert=true;
+      try{
+        await api('prefs',{prefs,rev:revision});
+      }catch(error){
+        $('prefState').textContent='Not saved';
+        throw error;
+      }finally{$('profile').inert=false;}
+      initialPrefs='';
+      state.prefs.theme=prefs.theme;$('preferences').close();await refresh();flash('Workspace saved.');
     });
   };
   $('prep').onclick=async()=>{
@@ -1177,8 +1210,8 @@
   document.addEventListener('click',event=>{
     if(!$('syncStatus').hidden && !event.target.closest('#syncStatus,#health'))syncPanel(false);
   });
-  on('dismiss',()=>$('preferences').close());
-  $('preferences').onclose=()=>{stopConnections();theme();if(location.hash)history.replaceState(null,'','/workspace');};
+  $('dismiss').onclick=closePrefs;
+  $('preferences').onclose=()=>{initialPrefs='';stopConnections();theme();editState();if(location.hash)history.replaceState(null,'','/workspace');};
   on('copyProfile',async()=>{
     const {role,theme,interval,ai,quiet}=profile();
     await navigator.clipboard.writeText(JSON.stringify({version:1,role,theme:theme==='desk'?state.deskTheme:theme,interval,ai,quiet}));flash('Preferences copied without accounts or keys.');
@@ -1188,7 +1221,7 @@
     if(p.version!==1 || !['ce','custom','cdl'].includes(p.role) || ![0,2,5,15,30].includes(p.interval) || typeof p.quiet!=='boolean'
        || !['theme','ai'].every(id=>Array.from($(id).options).some(o=>o.value===p[id])))throw Error('Use a valid DANDORI profile.');
     fillProfile({...profile(),role:p.role,ai:p.ai,theme:p.theme,interval:p.interval,quiet:p.quiet});theme();
-    flash('Preview applied. Review the options before saving.');
+    previewPrefs();flash('Preview applied. Review the options before saving.');
   });
   on('backup',async()=>flash('Local backup saved at '+(await api('backup')).path));
   const updateApi=(action,extra={})=>api(action,extra,'/api/updates');
@@ -1199,18 +1232,50 @@
     // and trust key are fixed in the bundle and never come from this page.
     location.assign('/_updates/'+action);
   }
+  let managedBusy=false;
+  async function runManaged(){
+    if(managedBusy || pendingPrefs() || unsaved() || revisionDirty() || briefDirty() || dirty || $('title').value.trim())
+      throw Error('Save your work before updating.');
+    const progress=$('managedProgress');
+    progress.hidden=false;
+    managedBusy=true;
+    const phases={starting:'Starting the updater…',downloading:'Downloading the signed release…',
+      verifying:'Checking Apple notarization and testing the new app…',waiting:'Waiting for sync and edits to finish…',
+      ready:'Preparing to restart…',installing:'Updating the app and service together…',installed:'Update installed.'};
+    try{
+      progress.textContent=phases.starting;
+      await updateApi('managedStart');
+      for(let n=0;n<600;n++){
+        await new Promise(resolve=>setTimeout(resolve,1500));
+        const {phase,idle}=await updateApi('managedStatus');
+        if(!Object.hasOwn(phases,phase)||phase==='starting'&&n>20)throw Error('The managed update stopped. Check the release and local changes before retrying.');
+        progress.textContent=phases[phase];
+        if(phase==='installed')return;
+        if(phase==='ready'&&idle&&!busy&&!lastEdit&&!pendingPrefs()&&!dirty){
+          nativeAction('finish-managed');
+          return;
+        }
+      }
+      throw Error('The update is taking longer than expected. Check the installed version.');
+    }catch(e){
+      progress.textContent=e.message;
+      throw e;
+    }finally{managedBusy=false;}
+  }
+  on('managedInstall',runManaged);
   function drawUpdatePanel(u) {
     clearTimeout(updateTimer);
     $('version').textContent=u.version;
     $('autoBox').hidden=$('update').hidden=u.mode!=='sparkle';
     $('autoUpdates').checked=!!u.automatic;
     $('update').disabled=!u.ready;
+    $('managedInstall').hidden=!(nativeUpdater && u.mode==='sparkle' && u.attached && u.found);
     $('updateStatus').textContent=({
       windows:'Windows manages background updates when installed through App Installer. Finish your work and reopen the app to use a new version.',
       manual:'This build has no signed update feed. Install the next verified package manually. Your workspace is stored separately.',
       unavailable:'The update service is unavailable. Reopen the app and try again.',
       sparkle:u.waiting?'Restart paused. Save open drafts and finish current work.':
-        u.attached?(u.found?'A release is available. Update the app and background service together.':'Checks for signed releases. This desk has a separately managed background service.'):
+        u.attached?(u.found?'A release is available. Update the app and background service together. Save edits first.':'Checks for signed releases. This desk has a separately managed background service.'):
         u.ready?'Review release notes and choose when to restart.':'Checking for a release or waiting for your decision…'
     })[u.mode];
     if(u.mode==='sparkle' && $('preferences').open)updateTimer=setTimeout(()=>updatePanel().catch(e=>flash(e.message)),4000);
@@ -1234,7 +1299,7 @@
         automatic:f&4,waiting:f&8,attached:f&16,found:f&32});
     });
     addEventListener('dandori-update-ready',async()=>{
-      if(stoppingForUpdate||!state?.desktop||busy||revisionDirty()||briefDirty()||unsaved()||$('title').value.trim()||dirty)return;
+      if(stoppingForUpdate||!state?.desktop||busy||pendingPrefs()||revisionDirty()||briefDirty()||unsaved()||$('title').value.trim()||dirty)return;
       stoppingForUpdate=true;
       try{
         await api('quit',{},'/api/desktop/quit',false);
@@ -2061,9 +2126,11 @@
     section.hidden=!drafts.length || pane!=='overview';
     section.replaceChildren(...drafts.map((d,i)=>{
       const entry=el('details','');
+      entry.dataset.number=String(d.number);
+      if(Number.isSafeInteger(d.step)&&d.step>0)entry.dataset.step=String(d.step);
       entry.open=location.hash.startsWith('#job-'+job+'-draft-')?
         location.hash.endsWith('-draft-'+d.number):i===0;
-      entry.append(el('summary','Draft '+d.number+(d.target?' · '+d.target:'')));
+      entry.append(el('summary',(entry.dataset.step?'Step '+d.step+' · ':'')+'Draft '+d.number+(d.target?' · '+d.target:'')));
       const held=status==='hold';
       if(held)entry.append(el('strong','On hold · Review only. Wait until the hold clears.'));
       const destination=el('div','','draftDestination');
@@ -2382,7 +2449,7 @@
     if(!response?.ok && version===editRevision)editRetry=setTimeout(()=>sendEdit(version,editing),1500);
   }
   function editState(forceClear=false) {
-    const editing=!forceClear && !!($('title').value.trim() || unsaved() || revisionDirty() || briefDirty());
+    const editing=!forceClear && !!(pendingPrefs() || $('title').value.trim() || unsaved() || revisionDirty() || briefDirty());
     if(editing===lastEdit)return;
     lastEdit=editing;
     clearTimeout(editRetry);

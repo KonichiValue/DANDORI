@@ -33,6 +33,8 @@ class Node {
   setAttribute(k,v) {this.attributes[k]=v;}
   removeAttribute(k) {delete this.attributes[k];}
   focus() {document.activeElement=this;}
+  querySelector(tag){return this.querySelectorAll(tag)[0];}
+  scrollIntoView(){}
   querySelectorAll(tag) {
     const result=[];
     for (const child of this.children) {
@@ -49,6 +51,11 @@ const window={navigator:{clipboard:{writeText:value=>copies.push(value)}}};
 vm.runInNewContext(source,{window,document,URL});
 const root=new Node('div'), drafts=new Node('section'), detail=new Node('article');
 drafts.textContent='Private draft';
+const targetDraft=new Node('details'), summary=new Node('summary');
+summary.textContent='Step 1 · Draft 2 · Driver';
+targetDraft.dataset={number:'2',step:'1'};
+targetDraft.append(summary);
+drafts.append(targetDraft);
 detail.append(root,drafts);
 const step={text:'Review <script>',index:1,done:false,revision:'s-1'};
 const job={id:'13',title:'Reply',where_it_stands:'Pending approval',done:0,total:1,state:'todo',after:'12',
@@ -106,6 +113,9 @@ async function run() {
   assert.equal(ui.japanese('{メモ|めも}').textContent,'メモ');
   assert.equal(await ui.show(initial),true);
   assert.match(root.textContent,/Pending approval/);
+  await click('Review Draft 2 · Driver');
+  assert.equal(targetDraft.open,true);
+  assert.equal(document.activeElement,summary);
   assert.ok(root.contains(drafts));
   assert.ok(root.textContent.indexOf('Private draft')<root.textContent.indexOf('Checklist'));
   assert.match(root.textContent,/Wave 4/);

@@ -318,7 +318,7 @@ def install(app, team):
         return backup
 
 
-def cutover(owner, root, target, candidate, team, build, old, previous):
+def cutover(owner, root, target, candidate, team, build, old, previous, *, restore_files=None):
     armed = exchanged = False
     try:
         require(receipt(root) == previous)
@@ -343,6 +343,8 @@ def cutover(owner, root, target, candidate, team, build, old, previous):
             if armed:
                 restore_receipt(root, previous, staged)
         finally:
+            if restore_files:
+                restore_files()
             if exchanged:
                 swap(target, candidate)
         if exchanged:

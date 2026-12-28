@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 # Increase for each distributed Mac build, including prerelease -> final.
 # A semantic release number alone can go backwards at that transition.
-MAC_BUILD = "18"
+MAC_BUILD = "19"
 
 
 def smoke(engine, *, quit_from_settings=False):
@@ -146,7 +146,8 @@ def assemble(binary, engine, dest, fixture, *, archive_team=None, sparkle_archiv
                     CFBundleShortVersionString=match[1], CFBundleVersion=MAC_BUILD,
                     NSHighResolutionCapable=True, NSAppTransportSecurity=dict(NSAllowsLocalNetworking=True))
         if archive_team:
-            import sparkle
+            import sparkle, managed_payload
+            managed_payload.embed(ROOT, app)
             info.update(sparkle.embed(contents, sparkle_archive, public_key))
             if public_key is not None:
                 info["DandoriLocalTest"] = True
@@ -214,6 +215,15 @@ def main():
     parser.add_argument("--archive-team", help="Prepare a local Mac archive, without submitting it")
     parser.add_argument("--sparkle-archive",type=Path,help="Approved Sparkle release tar.xz")
     args=parser.parse_args()
+    if args.archive_team:
+        # Rust embeds source locations in panic paths, including Cargo's cache.
+        # Remap at compile time and keep the final private-path scan mandatory.
+        remaps = [f"--remap-path-prefix={p}=/dandori/{label}" for p,label in
+                  ((Path.home(),"home"), (ROOT,"source"))]
+        previous = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
+        if previous is None:
+            previous = "\x1f".join(os.environ.get("RUSTFLAGS", "").split())
+        os.environ["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(([previous] if previous else []) + remaps)
     target=Path(os.environ.get("CARGO_TARGET_DIR", HERE/"target")).resolve()
     build=["cargo","build","--locked","--target-dir",str(target)]
     store_build=build.copy()

@@ -782,12 +782,16 @@ def connection_rows(deep: bool) -> list[dict]:
         state = states.get(name, "missing") if states is not None else "unknown"
         ok = state == "connected"
         action = ""
-        if not ok and cred and state != "unknown":
-            if name in connection_targets() or state == "missing":
-                action = "Connect" if state == "missing" else "Reconnect"
+        is_db = name == agent.DB and name not in connection_targets()
+        if is_db and not ok and cred and kind.database_connected():
+            ok, state = True, "connected"
+        if not ok and cred and (is_db or state != "unknown"):
+            action = "Connect" if state == "missing" else "Reconnect"
         said = {"connected": "Connected.", "needs-auth": "Approval required.",
                 "missing": "Not configured.", "unknown": "Could not verify.",
                 "failed": "Connection failed."}.get(state, "Unavailable.")
+        if is_db and not ok and cred:
+            said = "Database bridge unavailable. Reconnect to check the session and retry the bridge."
         add(name.title() if name in connection_targets() else name,
             None if state == "unknown" else ok, said, name, action)
 
@@ -823,10 +827,24 @@ def connect_target(target: str) -> None:
                 if not kind.credential_quiet():
                     report("failed", "Sign in to the model first.")
                     return
+                if target == agent.DB and target not in connection_targets():
+                    report("signing_in", "Checking the database session…")
+                    if refresh_db_state()["state"] != "ok":
+                        report("signing_in", "Approve database access in your browser…")
+                        start_db_login()
+                        if refresh_db_state()["state"] != "ok":
+                            report("failed", "Database sign-in is incomplete. Log in under Database session and retry.")
+                            return
+                    report("signing_in", "Reconnecting the read-only database bridge…")
                 state = kind.mcp_states().get(target)
                 if state is None:
                     _ensure_mcp_servers_added(kind, [target])
                     state = kind.mcp_states().get(target)
+                if target == agent.DB and target not in connection_targets() and state != "connected":
+                    if not kind.database_connected():
+                        report("failed", "Session valid, but the database bridge is unavailable. Check the VPN and the database command in delivery setup, then retry.")
+                        return
+                    state = "connected"
                 if state != "connected":
                     if state is None or target not in connection_targets():
                         report("failed", "Could not connect. Check the setup for this service.")

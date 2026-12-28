@@ -681,6 +681,30 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
             if la and la > lasts.get(k, ""):
                 lasts[k] = la
 
+    # A reply may be the only record of a pending decision. The thread root
+    # can be years older than the question. Track the reply's exact timestamp
+    # separately so an answer in the same minute is still visible.
+    event_links: dict[str, list[str]] = {}
+    anchors: dict[tuple[str, str], str] = {}
+    participants: dict[tuple[str, str], set[str]] = {}
+    for t in b.get("tickets") or []:
+        if not any(B.is_open(i) for i in t.get("items") or []):
+            continue
+        ref = str(t.get("ref") or "")
+        for event in t.get("events") or []:
+            url = str(event.get("source_url") or "")
+            key = _slack_ts(url)
+            if not key or not THREAD_TS_RE.search(url):
+                continue
+            ts = _slack_msg_key(url).partition(":")[2]
+            if not ts or float(ts) < float(key[1]):
+                continue
+            if datetime.fromtimestamp(float(ts), tz=settings.tz()).date() < cut:
+                continue
+            event_links.setdefault(ref, []).append(url)
+            participants.setdefault(key, set()).add(ref)
+            anchors[key] = min(anchors.get(key, ts), ts)
+
     seen_threads: set[tuple[str, str]] = set()
     old_channels: set[str] = set()
     checked_urls: list[str] = []
@@ -694,6 +718,7 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
             continue
         ref = str(t.get("ref") or "")
         links = [str(th.get("url") or "") for th in t.get("threads") or []]
+        links.extend(event_links.get(ref, []))
         for i in open_items:
             if i.get("link"):
                 links.append(str(i["link"]))
@@ -725,10 +750,14 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
             except (ValueError, OSError):
                 fallback_day = settings.today()
             last_day = audit.as_date(last_str) or fallback_day
-            if last_day < cut:
+            if last_day < cut and key not in anchors:
                 old_channels.add(key[0])
                 continue
-            oldest = _slack_oldest(last_str)
+            # Since a minute-only stamp isn't proof that we saw the whole
+            # minute, overlap the previous read and deduplicate exact IDs.
+            oldest = _slack_oldest(last_str, past_minute=False)
+            if key in anchors:
+                oldest = min(oldest, anchors[key]) if oldest else anchors[key]
             t_args: dict = {"channel_id": key[0], "message_ts": key[1], "response_format": "detailed"}
             if oldest:
                 t_args["oldest"] = oldest
@@ -736,6 +765,11 @@ def build_queries(b: dict, seen: dict) -> tuple[list[dict], dict]:
             queries.append({"tag": tag, "tool": "mcp__slack__slack_read_thread", "args": t_args})
             checked_urls.append(url)
             thread_meta[tag] = {"ticket": ref, "channel_id": key[0], "message_ts": key[1], "url": url, "last_at": last_str}
+            if key in anchors:
+                refs = sorted(participants[key] | {ref})
+                thread_meta[tag]["candidate_refs"] = refs
+                if len(refs) > 1:
+                    thread_meta[tag]["ticket"] = ""
 
     # Always monitor the CDL / prioritization lead channel (`prioritization.channel_id`),
     # because the lead assigns investigations and posts cycle updates there between rounds.
@@ -1606,7 +1640,11 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
                 and "=== THREAD REPLIES (0 total) ===" not in msg_text
             ):
                 tmeta = meta["thread_meta"].get(tag, {})
-                ts_hits = re.findall(r"Message TS:\s*(\d+\.\d+)", msg_text)
+                ts_hits = re.findall(r"(?m)^Message TS:\s*(\d+\.\d+)", msg_text)
+                if ts_hits and q_meta.get("args", {}).get("oldest"):
+                    ts_hits = [ts for ts in ts_hits if float(ts) > float(q_meta["args"]["oldest"])]
+                    if not ts_hits:
+                        continue
                 keys = [f"{tmeta.get('channel_id')}:{ts}" for ts in ts_hits]
                 if keys and all(k in swept_slack for k in keys):
                     continue
@@ -1800,6 +1838,7 @@ def analyze_results(b: dict, seen: dict, meta: dict, paired: list[tuple[dict, st
         if x.get("ticket"):
             touched_refs.add(str(x["ticket"]))
     for x in slack_replies:
+        touched_refs.update(x.get("candidate_refs") or [])
         if x.get("ticket"):
             touched_refs.add(str(x["ticket"]))
     for x in canvas_changes:

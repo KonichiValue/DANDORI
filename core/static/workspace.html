@@ -142,7 +142,10 @@
 <div class="line"><button id="refreshBrief" hidden>Load latest</button><button id="copyBrief">Copy brief</button><button class="primary" id="openBrief" hidden></button></div>
 </dialog>
 <dialog id="preferences" aria-labelledby="prefsTitle">
-<div class="line"><img src="/icon-192.png" alt="" width="44" height="44"><small id="welcome">Workspace settings</small><button class="plain" id="dismiss">Close</button></div>
+<div id="prefBar" class="line"><small id="welcome">Workspace settings</small>
+<small id="prefState" role="status"></small>
+<button type="button" class="plain" id="dismiss">Close</button>
+<button type="submit" form="profile" id="save" class="primary">Save settings</button></div>
 <h2 id="prefsTitle">Make DANDORI yours</h2>
 <nav id="settingsLinks" aria-label="Workspace settings">
 <button id="goConnections" type="button">Connections</button>
@@ -171,7 +174,7 @@
 <label class="check"><input type="checkbox" id="share">Allow connected assistants to read Today through MCP</label>
 <p class="muted">This includes source summaries in this workspace. Private notes stay local.</p>
 </details>
-<div class="line"><button id="save" class="primary">Save settings</button><button type="button" id="copyProfile">Copy preferences</button></div>
+<div class="line"><button type="button" id="copyProfile">Copy preferences</button></div>
 <details><summary>Import preferences</summary><textarea id="preset" rows="3" placeholder="Paste a DANDORI profile here"></textarea><button type="button" id="apply">Preview preferences</button></details>
 </form>
 <hr><div class="line"><h3 id="connectionsTitle" tabindex="-1">Connections</h3><button id="connect">Add a source</button></div>
@@ -187,6 +190,8 @@
 <p id="updateStatus" role="status"></p>
 <label id="autoBox" hidden class="check"><input type="checkbox" id="autoUpdates">Check automatically</label>
 <button hidden id="update">Check for updates</button>
+<button hidden id="managedInstall" class="primary">Update and restart</button>
+<p id="managedProgress" role="status" hidden></p>
 <hr><div class="line"><button id="backup">Back up locally</button><button id="quit" hidden>Quit DANDORI</button></div>
 <p class="muted">Local backups include private data. Use encrypted transfer when switching devices.</p>
 </dialog>

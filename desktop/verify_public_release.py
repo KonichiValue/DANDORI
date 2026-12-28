@@ -27,6 +27,7 @@ class PublicRelease(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.app = self.root / "DANDORI.app"
+        release.managed_payload.embed(release.package.ROOT, self.app)
         self.output = self.root / "assets"
         self.team = "AAAAAAAAAA"
         self.identity = self.enterContext(mock.patch.object(release.verify_signed, "verify"))

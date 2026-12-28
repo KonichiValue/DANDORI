@@ -277,7 +277,9 @@ async function nativeUpdates(){
   get('autoUpdates').checked=true;
   get('autoUpdates').onchange();
   assert.deepEqual(signals.slice(1),['/_updates/check','/_updates/disable','/_updates/enable']);
+  assert.equal(get('managedInstall').hidden,true);
   report(55);
+  assert.equal(get('managedInstall').hidden,false);
   assert.match(get('updateStatus').textContent,/background service together/);
   report(9);
   assert.match(get('updateStatus').textContent,/Restart paused/);
@@ -442,6 +444,12 @@ async function connectionCheck(){
   assert.equal(get('save').textContent,'Save settings');
   assert.equal(get('prefsTitle').textContent,'Workspace settings');
   assert.equal(role.value,'cdl');
+  assert.match(html,/form="profile" id="save"/);
+  get('name').value='A name';get('profile').oninput();
+  assert.equal(get('prefState').textContent,'Unsaved changes');
+  assert.equal(get('dismiss').textContent,'Discard');
+  get('name').value='';get('profile').oninput();
+  assert.equal(get('dismiss').textContent,'Close');
   const jumps=[];
   for(const id of ['connectionsTitle','more','updatesTitle'])get(id).scrollIntoView=()=>jumps.push(id);
   for(const id of ['goConnections','goSync','goUpdates'])get(id).onclick();
@@ -711,7 +719,7 @@ async function ticketReplies(){
     const a=JSON.parse(request.body);
     if(url==='/api/tick'){writes.push(a);return reply({said:'Recorded'});}
     if(a.action==='detail')return reply({...items[a.id-1],ref:mismatch?'Other':'Books',
-      note:'',drafts:[{number:1,en:'Reply for '+a.id}]});
+      note:'',drafts:[{number:1,step:2,en:'Reply for '+a.id}]});
     return reply({...snapshot(),items,legacy:true,deliveryRevision:'guard'});
   },{window:{innerWidth:900,DandoriTicket:opts=>{
     ctrl=opts;
@@ -733,6 +741,7 @@ async function ticketReplies(){
     return label=>flatten(section).find(n=>n.textContent===label);
   }
   const held=controls(jobs[1]);
+  assert.ok(held('Step 2 · Draft 1'));
   assert.ok(held('Reply for 2'));
   assert.equal(held('Mark as posted'),undefined);
   controls(jobs[0],'old')('Mark as posted').onclick();await settle();

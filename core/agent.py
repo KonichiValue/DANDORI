@@ -715,6 +715,21 @@ class Claude(Kind):
             self._keychain_set(self._keychain_account(conf), secret)
         return secret
 
+    def database_connected(self) -> bool:
+        """A single probe gives the local proxy time to start after a cold launch."""
+        if not DB or DB.startswith("-"):
+            return False
+        try:
+            out = subprocess.run([self.binary, "mcp", "get", DB], capture_output=True,
+                                 text=True, timeout=45, stdin=subprocess.DEVNULL,
+                                 env=self._base_env(), cwd=ROOT)
+            # get may print private configuration. Only inspect its status line.
+            return out.returncode == 0 and bool(re.search(
+                r"(?im)^[ \t]*Status:[ \t]*[✓✔]?[ \t]*connected[ \t]*$",
+                ANSI.sub("", out.stdout)))
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def mcp_states(self) -> dict[str, str]:
         """Every configured MCP server, and whether it is usable right now.
 
