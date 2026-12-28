@@ -252,6 +252,30 @@ async function run() {
   assert.ok(root.contains(drafts));
   ui.clear();
   assert.equal(drafts.parent,detail);
+  const seen=[];
+  const embedded=window.DandoriTicket({api,root,selectJob:id=>events.push(id),
+    loadDrafts:async(ref,siblings,revision)=>{
+      assert.equal(ref,'T1');assert.equal(revision,version);
+      assert.deepEqual(Array.from(siblings,j=>j.id),['13']);
+      return new Map([['13',[{number:2,en:'Reply for the library'}]]]);
+    },
+    renderDrafts:(messages,box,scope,status)=>{
+      assert.equal(scope.ticket,'T1');assert.equal(scope.job,'13');assert.equal(status,'todo');
+      seen.push(scope);box.textContent=messages[0].en;
+    },move:(...args)=>events.push(args)});
+  job.draft_count=1;
+  ticket.jobs[1].draft_count=1; // Closed job must stay out of the pending drafts.
+  await embedded.show({ref:'T1',revision:version});
+  assert.match(root.textContent,/Next actions.*Reply for the library.*Checklist.*Past jobs/s);
+  assert.equal(seen.length,1);
+  const relatedStep=all('input')[0];
+  relatedStep.checked=true;
+  await relatedStep.onchange();
+  assert.equal(events.pop()[3],seen[0]);
+  await embedded.show({ref:'T1',revision:version,mode:'meeting'});
+  assert.doesNotMatch(root.textContent,/Reply for the library/);
+  assert.equal(seen.length,1);
+  embedded.clear();
   console.log('Ticket workspace passed · progress, step conflict, ruby, scoped copy, meetings, milestones, links, late replies');
 }
 run().catch(e=>{console.error(e);process.exitCode=1;});

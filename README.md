@@ -67,6 +67,12 @@ The coloured text above each title gives the job number, ticket and status. The 
 
 Use **Updates** to see unread changes. **Mark … shown as seen** applies to the visible results, up to 500 at once. It leaves hidden items and later replies unread. Search for a ticket title, a source or a job number such as `#48`. An exact number rises to the top.
 
+### Find a ticket or reply · 2.0.7 source build
+
+In **Today**, search by a person’s name, an engineering key, the original Japanese title, or a few words from an update. You can also paste a Slack message link or an Asana task link. A different project path for the same Asana task still works. The match label shows why a ticket surfaced. Search checks the local board, including tickets outside the current queue. It cannot find a message the board has never collected.
+
+Choose **My Work** and open a ticket to see **Next actions**. Each open job keeps its instructions, due date, checklist and saved replies together. If you start from a job, **Also on this ticket** shows the other open jobs. Past jobs stay collapsed. The **Drafts** filter is a shortcut across tickets. You can edit a reply on its ticket and record it there after sending. A hold keeps the reply available for review.
+
 ### Follow a ticket without losing your place
 
 Select a job in the left column. Its ticket opens on the right with four tabs.

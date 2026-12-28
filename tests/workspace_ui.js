@@ -675,7 +675,79 @@ async function reviewInPlace(){
   console.log('Unified editor passed · old job links, save, undo, approval and editor protection');
 }
 
+async function ticketLookup(){
+  const tickets=[{ref:'Other',jobs:[]},{ref:'Books',jobs:[],title_en:'Library book drive'}];
+  let finish;
+  const {advance}=syntheticTab(async(url,req)=>{
+    const body=JSON.parse(req.body);
+    if(body.action==='findTickets'){
+      if(body.query==='old')return new Promise(resolve=>finish=()=>resolve(reply({revision:'test',matches:{Other:'Job'}})));
+      return reply({revision:'test',matches:{Other:'Timeline',Books:'Build'}});
+    }
+    return reply({...snapshot(),legacy:true,deliveryRevision:'test'});
+  },{window:{innerWidth:900,DandoriTicket:()=>({
+    clear(){},show:async()=>true,index:async revision=>({revision,tickets})
+  })}});
+  await settle();
+  const search=get('search');
+  search.value='old';search.oninput();const pending=advance(140);
+  search.value='DEV-4400';search.oninput();await advance(140);await settle();
+  finish();await pending;await settle();
+  assert.equal(get('count').textContent,'2 results');
+  assert.match(get('items').children[0].children[0].textContent,/Books.*Build match/);
+  assert.equal(get('read').hidden,true);
+  search.value='';search.oninput();await settle();
+  assert.equal(get('count').textContent,'0 results');
+  console.log('Ticket search passed · quiet tickets, build priority and late responses');
+}
+
+async function ticketReplies(){
+  const jobs=['todo','hold'].map((state,i)=>({id:String(i+12),state,title:'Action '+i,draft_count:1}));
+  const tickets=[{ref:'Books',title_en:'Library',jobs}];
+  const items=jobs.map((j,i)=>({...item,id:i+1,source:'desk',job:j.id,status:j.state,draft_count:1}));
+  let ctrl,mismatch=false;
+  const writes=[];
+  syntheticTab(async(url,request)=>{
+    const a=JSON.parse(request.body);
+    if(url==='/api/tick'){writes.push(a);return reply({said:'Recorded'});}
+    if(a.action==='detail')return reply({...items[a.id-1],ref:mismatch?'Other':'Books',
+      note:'',drafts:[{number:1,en:'Reply for '+a.id}]});
+    return reply({...snapshot(),items,legacy:true,deliveryRevision:'guard'});
+  },{window:{innerWidth:900,DandoriTicket:opts=>{
+    ctrl=opts;
+    return {clear(){},link(){},
+      show:async({onTicket})=>{onTicket(tickets[0],undefined);return true;},
+      index:async revision=>({revision,board:'stamp',tickets})};
+  }}});
+  await settle();
+  get('tabs').children.find(b=>b.textContent==='My Work').onclick();await settle();
+  assert.equal(get('jumpDraft').textContent,'View drafts · 2');
+  const load=()=>ctrl.loadDrafts('Books',jobs,'guard');
+  const replies=await load();
+  assert.equal(replies.size,2);
+  mismatch=true;assert.equal((await load()).size,0);mismatch=false;
+  function controls(j,revision='guard'){
+    const section=el();
+    ctrl.renderDrafts(replies.get(j.id),section,{ticket:'Books',job:j.id,revision},j.state);
+    const flatten=n=>[n,...(n.children||[]).flatMap(flatten)];
+    return label=>flatten(section).find(n=>n.textContent===label);
+  }
+  const held=controls(jobs[1]);
+  assert.ok(held('Reply for 2'));
+  assert.equal(held('Mark as posted'),undefined);
+  controls(jobs[0],'old')('Mark as posted').onclick();await settle();
+  assert.equal(writes.length,0);
+  controls(jobs[0])('Mark as posted').onclick();await settle();
+  assert.equal(writes.length,1);
+  const [saved]=writes;
+  assert.equal(saved.n,'12');assert.equal(saved.verb,'posted');
+  assert.equal(saved.draft,1);assert.equal(saved.deliveryRevision,'guard');
+  console.log('Ticket replies passed · job identity, holds and stale revisions');
+}
+
 async function openCards(){
+  await ticketReplies();
+  await ticketLookup();
   await reviewInPlace();
   await handoffPreview();
   const states=['todo','waiting','hold'];

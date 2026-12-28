@@ -39,7 +39,7 @@
   class RevisionChanged extends Error {}
   class Unreachable extends Error {}
   async function api(action, input={}, url='/api/workspace', retry=true, abort=new AbortController()) {
-    const boardRead=['state','delivery','detail','meetings'].includes(action);
+    const boardRead=['state','delivery','detail','meetings','findTickets'].includes(action);
     const read=boardRead || action==='activity' || action==='status' || action==='catalog';
     const limit = setTimeout(() => abort.abort(), read ? 12000 : action==='watch' ? 26000 : ['revise','asana'].includes(action) ? 300000 : 110000);
     try {
@@ -198,7 +198,7 @@
   let selectionRequest=0, loaded='', moving=false;
   let detailTimer, detailFailures=0, detailDue=false;
   const compact=matchMedia('(max-width: 760px)');
-  const ticketView=window.DandoriTicket({root:$('ticket'),drafts:$('drafts'),api,flash,selectJob,selectTicket,move,onHandoff:(ref,rev,kind)=>prepareBrief(0,ref,rev,kind)});
+  const ticketView=window.DandoriTicket({root:$('ticket'),drafts:$('drafts'),loadDrafts,renderDrafts:showDrafts,api,flash,selectJob,selectTicket,move,onHandoff:(ref,rev,kind)=>prepareBrief(0,ref,rev,kind)});
   const workTabs=['Open','My Work','Briefing','Due today','To do','Waiting','On hold','Closed','Updates','Drafts','Archived'];
   let tabOrders={},savingOrder=false;
   function arrange(bar,group,entries){
@@ -292,7 +292,7 @@
         return {key:'slot-'+m.id,slot:m.id,archive,title:m.title,
           tone:archive?'past':m.warning?'review':live?'live':m.kind,
           meta:[targetDate(m.date),m.at],sub:[status,count,!archive&&m.review?m.review+' to review':''],
-          search:(m.topics||[]).flatMap(t=>[t.ref,t.title_en,t.title_ja])};
+          refs:(m.topics||[]).map(t=>t.ref),search:(m.topics||[]).flatMap(t=>[t.ref,t.title_en,t.title_ja])};
       });
   }
   const jobs=new Map();
@@ -535,8 +535,9 @@
           if(!closed(job)&&(!primary||rank(job)<rank(primary)))primary=job;
         if(t.completed&&!primary)continue;
         const change=state.changeLabels?.[t.ref];
+        const drafts=t.jobs.reduce((n,j)=>n+(j.draft_count||0),0);
         rows.push({key:'work-ticket-'+t.ref,ref:t.ref,title:t.title_en||t.title_ja||t.ref,task:primary,
-          meta:[t.ref,primary?jobStates[primary.state]:'Tracking',t.status],
+          meta:[t.ref,primary?jobStates[primary.state]:'Tracking',t.status,drafts?drafts+(drafts===1?' draft':' drafts'):''],
           sub:[change,primary?.action_today?'Due today':'',primary?.title,progress(t)],
           search:[t.title_ja,t.priority,...t.jobs.map(j=>jobNumber(j.id)+' '+j.title)],
           rank:primary?.action_today?0:change?1:primary?rank(primary)+1:5,order:t.order??Infinity});
@@ -601,6 +602,59 @@
   }
   for(const name of Object.keys(modes))on(name+'Mode',()=>setMode(name));
   $('kind').onchange=()=>{sourceFilter=$('kind').value;$('board').classList.remove('has-detail');render(true);};
+  // Local text results stay immediate. Ask for matching refs only after typing pauses.
+  let lookup=null;
+  function findTickets(q,rows){
+    const enabled=q && desk?.tickets?.length && (mode==='work'||mode==='meeting') &&
+      !/^#?\d{1,7}$/.test(q) && q.length<=2048;
+    if(lookup && (!enabled || lookup.query!==q || lookup.revision!==desk.revision)){
+      clearTimeout(lookup.timer);lookup.abort.abort();lookup=null;
+    }
+    if(!q)return rows;
+    if(enabled && !lookup){
+      const request=lookup={query:q,revision:desk.revision,abort:new AbortController(),pending:true,
+        hits:new Map(),timer:0,failed:false};
+      request.timer=setTimeout(async()=>{
+        try{
+          const result=await api('findTickets',{query:q,revision:request.revision},'/api/workspace',true,request.abort);
+          if(request!==lookup)return;
+          if(result.revision!==request.revision)throw new RevisionChanged();
+          request.hits=new Map(Object.entries(result.matches));
+        }catch(e){
+          if(request!==lookup)return;
+          request.failed=true;
+        }
+        if(request===lookup){request.pending=false;render();}
+      },140);
+    }
+    const hits=lookup?.hits;
+    const matches=[];
+    const visible=new Set();
+    for(const r of rows){
+      const local=[r.title,...r.meta,...r.sub,...r.search,...(updateInfo(r.item,r.ref)?.lines||[])]
+        .join(' ').normalize('NFKC').toLowerCase().includes(q);
+      const reason=hits?.get(r.ref) || (r.refs?.some(ref=>hits?.has(ref))?'Meeting ticket':'');
+      if(!local && !reason)continue;
+      matches.push(local?r:{...r,meta:[...r.meta,reason+' match']});
+      visible.add(r.ref);
+    }
+    // Include quiet and filtered-out tickets as read-only overview rows. Never
+    // add unrelated jobs to the selection used by Mark shown as seen.
+    if(mode==='work' && hits?.size && !sourceFilter){
+      for(const t of desk.tickets){
+        if(visible.has(t.ref)||!hits.has(t.ref))continue;
+        matches.push({key:'found-'+t.ref,ref:t.ref,title:t.title_en||t.title_ja||t.ref,
+          meta:[t.ref,t.completed?'Completed ticket':'Ticket',hits.get(t.ref)+' match'],
+          sub:[t.status,t.title_ja,progress(t)],search:[]});
+      }
+    }
+    if(hits?.size && mode==='work'){
+      const rank=r=>({Ticket:0,Build:1,Assignee:1,Status:2,Job:2,Timeline:3,Source:3})[hits.get(r.ref)]??2;
+      matches.sort((a,b)=>rank(a)-rank(b));
+    }
+    return matches;
+  }
+
   function render(userAction=false){
     if(!state)return;
     if(!userAction && (scrolling || window.getSelection?.()?.isCollapsed===false)){dirty=true;return;}
@@ -616,7 +670,7 @@
     $('board').dataset.mode=mode;
     $('viewTitle').textContent=modes[mode];
     $('prep').hidden=mode!=='meeting'||!state.legacy;
-    $('search').placeholder=mode==='meeting'?'Find a meeting or ticket':mode==='milestone'?'Find a milestone':'Find a job or ticket';
+    $('search').placeholder=mode==='meeting'?'Find a meeting or ticket':mode==='milestone'?'Find a milestone':desk?.tickets?.length?'Ticket, person, keyword or link':'Find a job or ticket';
     if(mode==='week'){
       // Wait for the matching week before reconciling the selected day.
       if(weekPage && weekPage.revision!==desk.revision)return;
@@ -632,7 +686,7 @@
     if(mode==='work'&&filter==='Due today'){
       rows.sort((a,b)=>(a.task.action_date||state.today).localeCompare(b.task.action_date||state.today));
     }
-    shown=q?rows.filter(r=>[r.title,...r.meta,...r.sub,...r.search,...(updateInfo(r.item,r.ref)?.lines||[])].join(' ').normalize('NFKC').toLowerCase().includes(q)):rows;
+    shown=findTickets(q,rows);
     if(/^#?[0-9]+$/.test(q)){
       const exact=shown.findIndex(r=>r.job===q.replace('#',''));
       if(exact>0)shown.unshift(...shown.splice(exact,1));
@@ -643,6 +697,8 @@
     $('read').textContent=pending.length>500?'Mark first 500 as seen':'Mark '+pending.length+' shown as seen';
     $('count').textContent=shown.length+(shown.length===1?' result':' results');
     if(meetingList)$('count').textContent=shown.length+(shown.length===1?' meeting':' meetings');
+    if(lookup?.pending)$('count').textContent+=' · Searching tickets…';
+    if(lookup?.failed)$('count').textContent+=' · Ticket search unavailable';
     const list=$('items'),queue=$('queue');
     const box=queue.getBoundingClientRect();
     const anchor=document.elementFromPoint(box.left+24,box.top+57)?.closest('.item');
@@ -1582,7 +1638,7 @@
     if(length>100000)$('briefNote').textContent='Shorten the brief or choose a smaller context. Limit 100,000 characters.';
     checkBrief();
   }
-  async function prepareBrief(draft=0,ticketRef='',revision='',kind='main'){
+  async function prepareBrief(draft=0,ticketRef='',revision='',kind='main',draftJob=''){
     const row=shown.find(r=>r.key===cursor);
     if(!row||boundRevision!==desk?.revision||!boundRevision||
        (ticketRef?revision!==boundRevision||!row.slot||row.archive||!desk.tickets.some(t=>t.ref===ticketRef):
@@ -1596,7 +1652,7 @@
     for(const o of $('handoffScope').options)o.disabled=o.value==='draft'?!draft:o.value==='job'?!row.job:o.value==='script'&&kind!=='main';
     $('handoffScope').value=initial;
     $('briefGoal').value='';
-    brief={ticket:ref,job:row.job,number:draft,profile:state.rev,deliveryRevision:boundRevision};
+    brief={ticket:ref,job:draftJob||row.job,number:draft,profile:state.rev,deliveryRevision:boundRevision};
     $('briefTitle').textContent='AI brief · '+ref;
     $('briefScope').textContent='Choose what to ask another assistant. Private Today notes stay here.';
     $('briefDialog').showModal();
@@ -1889,10 +1945,12 @@
   on('reviseTicket',()=>openRevision(activeTicket()));
   on('jumpDraft',async()=>{
     const slot=activeTicket();
-    if(selected?.drafts?.length){
+    if(selected?.drafts?.length || $('jumpDraft').dataset.related==='yes'){
       await switchTab('overview');
-      if(cursor!=='job-'+slot.job || $('drafts').hidden)return;
-      const entry=$('drafts').querySelector('details[open]')||$('drafts').querySelector('details');
+      if(activeTicket().ticket!==slot.ticket || boundRevision!==slot.revision)return;
+      const block=$('drafts').hidden?$('ticket').querySelector('.job-drafts'):$('drafts');
+      if(!block){flash('Open the linked job to review its draft.');return;}
+      const entry=block.querySelector('details[open]')||block.querySelector('details');
       if(entry){entry.open=true;entry.querySelector('summary').focus();entry.scrollIntoView({block:'nearest'});}
     }else{
       await openRevision(slot,null,'Check the latest evidence and any holds. If I owe a reply, give me just the paste-ready message in the recipient’s language. Otherwise explain why I should wait. Do not post anything.');
@@ -1974,15 +2032,39 @@
     await revisionRequest(session,{clear_history:true});
     if(session===editor)await readTurns();
   });
-  function showDrafts(drafts=[]){
-    const section=$('drafts');
+  // Use the existing per-job reader. Only the selected ticket can request
+  // messages, and only approved display fields leave this function.
+  async function loadDrafts(ref,siblings,revision){
+    const byJob=new Map(Array.from(records.values()).filter(r=>r.source==='desk').map(r=>[String(r.job),r]));
+    const replies=new Map();
+    for(const j of siblings){
+      const id=String(j.id), item=byJob.get(id);
+      if(!item || !item.draft_count || jobs.get(id)?.ticket.ref!==ref)continue;
+      try{
+        const data=await api('detail',{id:item.id});
+        if(desk?.revision!==revision || records.get(item.id)?.revision!==item.revision)break;
+        if(data.id===item.id && data.source==='desk' && data.revision===item.revision &&
+           data.ref===ref && data.edit===item.edit && data.status===j.state && data.drafts?.length===j.draft_count)replies.set(id,data.drafts);
+      }catch{ /* The job link stays usable if a sibling refresh races this request. */ }
+    }
+    return replies;
+  }
+  function checkJob(scope){
+    const active=activeTicket(),pair=jobs.get(String(scope.job));
+    if(pane!=='overview'||active.ticket!==scope.ticket||active.revision!==scope.revision||
+       state.deliveryRevision!==scope.revision||pair?.ticket.ref!==scope.ticket||closed(pair.job))
+      throw Error('This job has changed. Review the latest ticket first.');
+    return pair.job;
+  }
+  function showDrafts(drafts=[],section=$('drafts'),scope=null,status=selected?.status){
+    const job=scope?.job||selected?.job;
     section.hidden=!drafts.length || pane!=='overview';
     section.replaceChildren(...drafts.map((d,i)=>{
       const entry=el('details','');
-      entry.open=location.hash.startsWith('#job-'+selected.job+'-draft-')?
+      entry.open=location.hash.startsWith('#job-'+job+'-draft-')?
         location.hash.endsWith('-draft-'+d.number):i===0;
       entry.append(el('summary','Draft '+d.number+(d.target?' · '+d.target:'')));
-      const held=selected.status==='hold';
+      const held=status==='hold';
       if(held)entry.append(el('strong','On hold · Review only. Wait until the hold clears.'));
       const destination=el('div','','draftDestination');
       const link=ticketView.link(destination,d.link,'Open destination');
@@ -2001,27 +2083,30 @@
         const translation=lang!==versions[0][0];
         const label=(lang==='ja'?'日本語':'English')+(translation?' translation':'');
         line.append(el('small',label),button(translation?'Copy translation':'Copy message',async()=>{
+          if(scope)checkJob(scope);
           await navigator.clipboard.writeText(lang==='ja'?ticketView.plain(body):body);
           flash(held?'Copied for review. This job is on hold.':'Copied. Nothing was posted.');
         }));
         entry.append(line,text);
       }
-      const job=selected.job;
       if(desk?.revision){
         const actions=el('div','','line');
-        const slot=()=>({...activeTicket(),number:d.number});
+        const slot=()=>{
+          if(scope)checkJob(scope);
+          return {...(scope||activeTicket()),number:d.number};
+        };
         if(d.ja||d.ruby||d.en)actions.append(button('Edit draft',()=>openRevision(slot(),d)));
         actions.append(button('Ask DANDORI to revise',()=>openRevision(slot())));
-        actions.append(button('AI brief for draft…',()=>prepareBrief(d.number)));
+        actions.append(button('AI brief for draft…',()=>prepareBrief(d.number,'','','main',slot().job)));
         const tools=el('details','');
         tools.append(el('summary','Edit or share draft'),actions);
         entry.append(tools);
-        if(held)return entry;
+        if(held || (scope && status!=='todo'))return entry;
         const posted=el('div','','line');
-        posted.append(button('Mark as posted',()=>move(job,'posted',{draft:d.number})));
+        posted.append(button('Mark as posted',()=>move(job,'posted',{draft:d.number},scope)));
         posted.append(button('Posted and close',()=>{
           if(confirm('Record this draft as already posted and close the job? Nothing will be sent.'))
-            return move(job,'posted',{draft:d.number,close:true});
+            return move(job,'posted',{draft:d.number,close:true},scope);
         }));
         entry.append(el('small','After you paste and send it yourself, record it here:'),posted);
       }
@@ -2181,9 +2266,13 @@
           ticketHeader(ticket,job);
           showChanges(info,ticket);
           $('ticketTools').hidden=!desk.board;
-          const n=selected?.drafts?.length||0;
-          $('jumpDraft').hidden=!job || (!n && job.state!=='todo');
-          $('jumpDraft').textContent=n?(job.state==='hold'?'Review held draft':n===1?'View draft':'View drafts · '+n):'Request a draft…';
+          // My Work opens a ticket without selecting a child job. On a specific
+          // job keep the request button available even if a sibling has a draft.
+          const other=job?0:(ticket.jobs||[]).reduce((sum,j)=>sum+(j.draft_count||0),0);
+          const n=selected?.drafts?.length||other;
+          $('jumpDraft').dataset.related=other?'yes':'no';
+          $('jumpDraft').hidden=!n && job?.state!=='todo';
+          $('jumpDraft').textContent=n?(job?.state==='hold'?'Review held draft':n===1?'View draft':'View drafts · '+n):'Request a draft…';
         }});
       if(request===selectionRequest && verified===false){reportDetail(null);return;}
     }else ticketView.clear();
@@ -2199,12 +2288,16 @@
     if(node){node.focus();node.scrollIntoView({block:'nearest'});}
   });
   on('compare',()=>choose(cursor,false,true));
-  async function move(job,verb,fields={}){
+  async function move(job,verb,fields={},scope=null){
     if(moving)throw Error('Finishing the previous change.');
     if(!desk?.board)throw Error('Wait for the current board to load.');
-    if(verb!=='undo' && (!job || boundRevision!==desk.revision || String(job)!==String(showingJob)))
+    if(scope){
+      const current=checkJob(scope);
+      if(scope.job!==String(job)||!(verb==='step'||(verb==='posted' && current.state==='todo' && current.draft_count)))
+        throw Error('Open the current job to review this action.');
+    }else if(verb!=='undo' && (!job || boundRevision!==desk.revision || String(job)!==String(showingJob)))
       throw Error('This job has changed. Review the latest version first.');
-    if(unsaved() && ['done','posted','step'].includes(verb) && $('note').value!==selected.note)
+    if(unsaved() && ['done','posted','step'].includes(verb) && $('note').value!==selected?.note)
       throw Error('Save your private note before completing this action.');
     moving=true;
     try{
