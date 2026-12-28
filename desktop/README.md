@@ -108,6 +108,7 @@ python verify_store.py target/release/dandori-store --benchmark
 python verify_assistant.py target/release/dandori-store
 python verify_calendar.py target/release/dandori-store
 python verify_protocol.py target/release/dandori-store
+python verify_handoffs.py
 python verify_merge.py target/release/dandori-store
 python verify_oauth.py target/release/dandori-store
 python verify_transport.py target/release/dandori-store
@@ -162,3 +163,18 @@ These packages are for local testing. The Mac build uses ad hoc signing.
 Check live workflow parity, provider recovery, clean-machine installation,
 signed upgrades, rollback and the pilot before replacing an existing app.
 Use the native archive and signed export checks before a managed cutover. See [release notes](../packaging/RELEASE.md).
+
+### Verify desktop AI handoffs
+
+Run `python3 desktop/verify_handoffs.py` from the repository root to exercise
+the preview and review checks offline. This creates a disposable workspace
+with fictional tickets and never opens an assistant.
+
+On a Mac, use `python3 desktop/verify_handoffs.py --open grok-build` to test
+one live handoff. Other choices are `claude-desktop`, `claude-code` and
+`codex`. This can use paid model quota. Review any incoming prompt in the
+target app and send it only if it points to the disposable test directory.
+The test waits up to 150 seconds for the assistant to return a random code
+through a single file in that directory. It reports an unverified result if
+the app only opens, needs approval or cannot write the receipt. ChatGPT uses
+copy and paste, so its preview is covered by the offline test.

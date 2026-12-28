@@ -31,6 +31,18 @@ class Portable(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
 
+    def test_handoff_preflight_never_uses_an_existing_workspace(self):
+        missing = self.path / "absent"
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "desktop/verify_handoffs.py")],
+            cwd=self.path, env={**os.environ, "DANDORI_CLIENT": "ignored",
+                                "HOME": str(missing), "USERPROFILE": str(missing)},
+            capture_output=True, text=True, timeout=45,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("review requirements passed", result.stdout)
+        self.assertFalse((missing / "clients").exists())
+
     def test_packaged_instructions_follow_active_client(self):
         import shlex
         prompt = "./core/apply.py tmp/patch.json --dry"

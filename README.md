@@ -4,13 +4,11 @@
 
 **A desktop workspace for the work between meetings.** Open Today to see what needs your attention, who owes you a reply and what to say on the next call. You can start with a single local task. Connect a delivery board when you need ticket history, prepared replies, bilingual scripts and milestones.
 
-**Stable download · 2.0.4 · Build 14**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.0.4/DANDORI-2.0.4-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.0.4)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
+**Stable download · 2.0.6 · Build 17**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.0.6/DANDORI-2.0.6-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.0.6)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-**In this source tree · 2.0.6 · Build 17**
-
-Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **↗ AI brief…** to review context for another assistant. Both follow ticket updates while you work. The download above stays on 2.0.4 until the next public release.
+Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **↗ AI brief…** to review context for another assistant. Both follow ticket updates while you work.
 
 *The screenshots follow a fictional library book drive. Start with job #48, confirm the collection with the driver and take the update into the morning meeting.*
 
@@ -22,7 +20,7 @@ Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **↗ AI brief…
 
 ### New Mac installation
 
-1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.0.4-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
+1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.0.6-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
 2. Double-click the ZIP in Finder. Drag **DANDORI.app** into Applications, then launch it from there. Keep the installed copy in one place so that your Dock shortcut continues to work.
 3. Confirm that you see **Make DANDORI yours** or your existing workspace. Open the gear and scroll to **App updates** to check the installed version.
 
@@ -185,6 +183,7 @@ A call can finish before its transcript arrives. If the notes are still pending,
 - **AI brief…** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **Copy only** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Edit or share draft → AI brief for draft…**.
 - **Choose the context.** Use **Selected job** for one task, **Ticket and open jobs** for related open work, **Meeting script** for speaking lines or **Selected draft** for a specific reply. Only relevant choices are enabled. Review the text and remove anything unnecessary. Choose a request to focus the brief on changes, blockers or next steps. Untouched ticket and job previews follow board changes automatically. Choose **Load latest** after editing to keep your earlier text for comparison. Reopen a numbered draft after a board change to confirm the right message.
 - **Choose the destination.** Select **Grok Build / Cursor**, **Claude Desktop**, **Claude Code · Terminal** or **Codex**, then use **Open in…**. DANDORI saves the reviewed text in a private local file and gives the app instructions to read it. If opening fails, copy the brief or the file instructions. For **ChatGPT**, copy the text, open ChatGPT and paste it into a new chat. Your choice here leaves the default assistant unchanged.
+- **Confirm delivery.** Check the prompt in the receiving app before sending. Grok Build may ask you to choose **Create Chat** and then **Send**. Codex may leave the prompt in a new draft. If Claude Desktop asks to trust the project and you only want to share the reviewed text, cancel, choose **Copy brief** and paste it into a new chat. Opening an app alone does not confirm it read the brief.
 - **Check access.** A desktop assistant may have access to other project files and may send data to its provider. Use an approved assistant. The local preview excludes private Today notes.
 - **Share Today through MCP only when needed.** Enable the option under **Sync and privacy** with an assistant selected. A supported client can use `python3 core/mcp_server.py --workspace-only` from the matching checkout. The read-only view includes source summaries and excludes private notes. Turn sharing off when finished.
 

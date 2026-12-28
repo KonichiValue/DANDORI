@@ -9,6 +9,26 @@ from unittest.mock import patch
 import release_mac as mac
 
 
+class Downloads(unittest.TestCase):
+    def test_proxy_available_without_github_credentials_or_curl_config(self):
+        payload = b"published"
+        env = {"HTTPS_PROXY": "http://localhost:8080", "no_proxy": "localhost",
+               "GH_TOKEN": "private", "CURL_HOME": "/ignored"}
+        with patch.dict(mac.os.environ, env, clear=True), patch.object(mac.subprocess, "run") as run:
+            run.return_value = mac.subprocess.CompletedProcess([], 0, stdout=payload)
+            mac.check_downloads("2.0.6", {mac.release.APPCAST: "sha256:" + mac.hashlib.sha256(payload).hexdigest()})
+            self.assertEqual(run.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin",
+                             "HTTPS_PROXY": env["HTTPS_PROXY"], "no_proxy": "localhost"})
+            self.assertEqual(run.call_args.args[0][1], "-q")
+            self.assertEqual(run.call_args.args[0][-1], mac.sparkle.FEED)
+
+    def test_wrong_download_never_counts_as_success(self):
+        with patch.object(mac.time, "sleep"), patch.object(mac.subprocess, "run") as run:
+            run.return_value = mac.subprocess.CompletedProcess([], 0, stdout=b"older")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                mac.check_downloads("2.0.6", {mac.release.APPCAST: "sha256:" + "a" * 64})
+
+
 class Promotion(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -71,6 +91,30 @@ class Promotion(unittest.TestCase):
         with patch("builtins.print"):
             mac.ship(self.work, self.team, self.work, self.versions[:1], public_only=True)
         self.assertEqual(list(self.rows), [mac.CHANNELS[0][0]])
+
+    def test_recheck_public_release_never_signs_or_uploads(self):
+        self.ship()
+        self.download.reset_mock()
+        self.prepare.reset_mock()
+        self.calls.clear()
+        with patch("builtins.print"):
+            mac.verify_public(self.work, self.versions[0])
+        self.download.assert_called_once_with(self.version, {p.name: mac.digest(p) for p in self.files})
+        self.assertFalse(self.calls)
+        self.prepare.assert_not_called()
+
+    def test_changed_feed_or_moved_tag_prevents_verification(self):
+        self.ship()
+        self.download.reset_mock()
+        self.files[1].write_bytes(b"wrong feed")
+        with self.assertRaises(ValueError):
+            mac.verify_public(self.work, self.versions[0])
+        self.files[1].write_bytes(self.files[1].name.encode())
+        with patch.object(mac, "api", side_effect=lambda path:
+                          {"sha": "0" * 40} if "/commits/" in path else self.api(path)):
+            with self.assertRaises(ValueError):
+                mac.verify_public(self.work, self.versions[0])
+        self.download.assert_not_called()
 
     def test_resume_waits_without_resubmitting(self):
         (self.work / "submission-started").touch()
@@ -136,6 +180,20 @@ class Promotion(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ship()
         self.assertEqual(self.calls, [(self.repos[0], "create"), (self.repos[0], "edit")])
+
+    def test_failed_download_keeps_original_signed_files(self):
+        def prepared(app, team, signer, stage):
+            stage.mkdir()
+            for path in self.files:
+                (stage / path.name).write_bytes(path.read_bytes())
+            return tuple(stage / path.name for path in self.files)
+        self.prepare.side_effect = prepared
+        self.download.side_effect = ValueError("Stale CDN")
+        with patch.object(mac, "publish"), self.assertRaises(ValueError):
+            self.ship()
+        saved, = self.work.glob("recheck-*/assets")
+        for path in self.files:
+            self.assertEqual((saved / path.name).read_bytes(), path.read_bytes())
 
     def test_no_unverified_uploads(self):
         self.prepare.side_effect = ValueError("Invalid Apple signature")

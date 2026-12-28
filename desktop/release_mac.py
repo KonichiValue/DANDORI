@@ -172,6 +172,12 @@ def inputs():
 
 def check_downloads(version, expected):
     # Confirm anonymous access through the exact Sparkle URLs before mirroring.
+    # Corporate networks may require their HTTPS proxy for DNS as well.
+    # Keep the download independent of GitHub credentials and curl config.
+    env = {"PATH": "/usr/bin:/bin"}
+    for key in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     for name, wanted in expected.items():
         url = sparkle.FEED if name == release.APPCAST else f"{release.RELEASES}/download/v{version}/{name}"
         for delay in (0, 2, 6, 15):
@@ -179,11 +185,12 @@ def check_downloads(version, expected):
             result = subprocess.run(["/usr/bin/curl", "-q", "--proto", "=https", "--proto-redir", "=https",
                                      "--max-redirs", "5", "--max-time", "90", "--max-filesize", "134217728",
                                      "--fail", "--silent", "--location", url], capture_output=True,
-                                    env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, timeout=100)
+                                    env=env, stdin=subprocess.DEVNULL, timeout=100)
             if result.returncode == 0 and "sha256:" + hashlib.sha256(result.stdout).hexdigest() == wanted:
                 break
         else:
-            raise ValueError("Public download is unavailable or different. Internal release paused.")
+            detail = f"curl exit {result.returncode}" if result.returncode else "digest mismatch"
+            raise ValueError(f"Could not verify {name} ({detail}). Check the public release before retrying.")
 
 
 def digest(path):
@@ -197,6 +204,24 @@ def match(row, tag, commit, expected):
             and len(assets) == len(expected)
             and {a["name"]: a.get("digest") for a in assets if a["state"] == "uploaded"} == expected,
             "Release target or uploaded bytes differ. No release will be overwritten.")
+
+
+def verify_public(directory, commit):
+    """Retry only the public checks with the original, already signed files."""
+    version = settings.version()
+    tag = "v" + version
+    archive = directory / f"DANDORI-{version}-notarized.zip"
+    feed = directory / release.APPCAST
+    require(not directory.is_symlink(), "Expected the original assets directory.")
+    expected = {p.name: digest(p) for p in (archive, feed)}
+    repo = CHANNELS[0][0]
+    source_commit(repo, commit)
+    current = api(repo + "/releases/latest")
+    match(current, tag, commit, expected)
+    require(not current["draft"] and api(f"{repo}/commits/{tag}")["sha"] == commit,
+            "Latest public release tag does not match the reviewed commit.")
+    check_downloads(version, expected)
+    print(f"Verified {tag} at {commit}. Both anonymous downloads match the signed files.")
 
 
 def publish(repo, commit, assets, expected, version):
@@ -247,7 +272,16 @@ def ship(work, team, signer, refs, *, public_only=False):
         for repo, ref in targets:
             publish(repo, ref, assets, expected, version)
             if repo == CHANNELS[0][0]:
-                check_downloads(version, expected)
+                try:
+                    check_downloads(version, expected)
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    # Preserve the exact signed bytes for a read-only retry.
+                    stage = Path(tmp) / "assets"
+                    if stage.is_dir():
+                        retry = Path(tempfile.mkdtemp(prefix="recheck-", dir=work)) / "assets"
+                        stage.rename(retry)
+                        print(f"Retry verify-public with --assets {retry} --commit {ref}", flush=True)
+                    raise
 
 
 def main():
@@ -262,6 +296,9 @@ def main():
     cmd = actions.add_parser("publish")
     cmd.add_argument("--sparkle-bin", type=Path, required=True)
     cmd.add_argument("--commits", nargs=2, metavar=("PUBLIC", "INTERNAL"), required=True)
+    verify = actions.add_parser("verify-public", help="Recheck published downloads without signing or uploading")
+    verify.add_argument("--commit", required=True)
+    verify.add_argument("--assets", required=True, type=Path)
     public = actions.add_parser("publish-public")
     public.add_argument("--sparkle-bin", type=Path, required=True)
     public.add_argument("--commit", required=True)
@@ -273,6 +310,8 @@ def main():
     require(sys.platform == "darwin" and os.uname().machine == "arm64", "Release on an Apple silicon Mac.")
     require(not args.work.is_symlink() and not work.is_relative_to(package.ROOT),
             "Choose a private staging folder outside the source tree.")
+    if args.action == "verify-public":
+        return verify_public(args.assets, args.commit)
     if args.action == "resume":
         return resume(work, args.team, args.sparkle_archive)
     if args.action in ("prepare", "submit"):
