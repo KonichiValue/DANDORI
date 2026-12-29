@@ -351,7 +351,10 @@ dialog #message{position:sticky;left:auto;transform:none;bottom:0;margin-top:12p
 #syncStatus{max-height:55vh;overflow:auto}
 #syncHistory,#recentWork{flex:1 0 100%;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
 #syncHistory{white-space:pre-line;color:var(--muted)}
-#recentWork a{display:block;color:var(--accent)}
+#reviewSlack{background:var(--alert);color:var(--warn);border-color:var(--warn)}
+#recentWork{max-height:min(26vh,18rem);overflow:auto;overscroll-behavior:contain}
+#recentWork a{display:block;color:var(--accent);padding:6px 0}
+#recentWork summary{padding:6px 0}
 #recentWork section{border-top:1px solid var(--line);padding:8px 0}
 #recentWork section button{font-weight:650;color:var(--accent);padding-left:0}
 #syncStatus #pulse:has(#meetings[hidden]){display:none}

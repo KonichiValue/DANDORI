@@ -20,6 +20,34 @@ class Update(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         (self.root/'core').mkdir()
 
+    def test_resume_work_withdraws_restart_offer(self):
+        who = (1, "boot", "2.0.8")
+        with patch.object(u, "idle", side_effect=[who, u.inst.Stop(u.inst.BUSY), u.inst.Stop("stale"), who]), \
+                patch.object(u.inst, "check_closed", side_effect=[u.inst.Stop("open"), None]), \
+                patch.object(u.time, "sleep"), patch.object(u, "report") as report:
+            self.assertEqual(u.wait_for_close(Mock(), self.root, who[2]), who)
+            self.assertEqual([c.args[0] for c in report.call_args_list], ["ready", "waiting", "check-sync"])
+
+    def test_failure_discloses_only_fixed_phase(self):
+        with patch.object(u.runtime, "directory", return_value=self.root):
+            for phase, expected in (("starting","failed-local"), ("verifying","failed-verification"),
+                                    ("private", "failed"), ("installing", "failed-install")):
+                u.report(phase)
+                self.assertEqual(u.failure_phase(), expected)
+
+    def test_second_window_cannot_launch_again_during_startup(self):
+        script = self.root / "desktop/managed_update.py"
+        script.parent.mkdir()
+        script.touch()
+        with patch.object(u.runtime, "directory", return_value=self.root), \
+                patch.object(u.inst.settings, "REPO", self.root), patch.object(sys, "platform", "darwin"), \
+                patch.object(release_updates, "can_stop", return_value=True), \
+                patch.object(sys, "_dandori_store", "worker", create=True), patch.object(u.subprocess, "run") as run:
+            release_updates.managed("managedStart")
+            with self.assertRaisesRegex(ValueError, "already starting"):
+                release_updates.managed("managedStart")
+            run.assert_called_once()
+
     def test_restore_after_failure(self):
         path = self.root/'core/settings.py'
         path.write_bytes(b'old')

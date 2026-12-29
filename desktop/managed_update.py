@@ -153,6 +153,42 @@ def idle(owner, old=None):
     return identity
 
 
+def wait_for_close(owner, target, build):
+    """Withdraw a restart offer if work resumes before the window closes."""
+    phase = None
+    for _ in range(180):
+        try:
+            identity = idle(owner)
+        except inst.Stop as exc:
+            current = "waiting" if str(exc) == inst.BUSY else "check-sync"
+        else:
+            require(identity[2] == build)
+            current = "ready"
+            try:
+                inst.check_closed(target)
+            except inst.Stop:
+                pass
+            else:
+                return identity
+        if current != phase:
+            report(current)
+            phase = current
+        time.sleep(3)
+    raise inst.Stop("The workspace is busy.")
+
+
+def failure_phase():
+    """Only expose fixed phase names. Command output can include private paths."""
+    try:
+        last = runtime._regular(runtime.directory() / "upgrade-status", 64).decode("ascii")
+    except (OSError, ValueError):
+        return "failed"
+    return {"starting": "failed-local", "downloading": "failed-download",
+            "verifying": "failed-verification", "installing": "failed-install",
+            "waiting": "failed-busy", "ready": "failed-close",
+            "check-sync": "failed-sync"}.get(last, "failed")
+
+
 def upgrade():
     require(sys.platform == "darwin" and os.getuid() != 0)
     home = Path.home()
@@ -194,17 +230,7 @@ def upgrade():
         subprocess.run([sys.executable, "-B", "-E", "-s", str(verify_script), str(candidate), "--team", team],
                        cwd=verify_script.parent, check=True, timeout=240)
         report("waiting")
-        for attempt in range(180):
-            try:
-                old_owner = idle(owner)
-                require(old_owner[2] == info["DandoriEngineBuild"])
-                report("ready")
-                inst.check_closed(target)
-                break
-            except inst.Stop:
-                time.sleep(3)
-        else:
-            raise inst.Stop("The workspace is busy.")
+        old_owner = wait_for_close(owner, target, info["DandoriEngineBuild"])
         with io_util.file_lock(root / "install.lock", blocking=False):
             require(inst.check_current(target, team, build) == info and inst.receipt(root) == previous)
             backup = Path(tempfile.mkdtemp(prefix=".dandori-rollback-", dir=target.parent))
@@ -233,7 +259,7 @@ if __name__ == "__main__":
         try:
             upgrade()
         except Exception:
-            report("failed")
+            report(failure_phase())
             raise
         finally:
             app = Path.home() / "Applications/DANDORI.app"

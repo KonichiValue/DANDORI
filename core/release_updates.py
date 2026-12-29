@@ -163,6 +163,10 @@ def managed(action):
         # The installer must survive the restart of the service that requested it.
         # Never forward client settings, credentials or a path from the request.
         with io_util.file_lock(root / "upgrade.lock", blocking=False):
+            # A second window can acquire the lock before launchd starts the helper.
+            if (record.exists() and time.time() - record.stat().st_mtime < 45
+                    and native_runtime._regular(record, 64) == b"starting"):
+                raise ValueError("The updater is already starting.")
             io_util.atomic_write_text(record, "starting")
             subprocess.run(["/bin/launchctl", "submit", "-l", "app.dandori.upgrade." + str(os.getpid()),
                             "--", sys.executable, "-I", "-B", str(script)], timeout=10, check=True,

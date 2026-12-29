@@ -27,7 +27,11 @@
 <button id="openJobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12M2 6l1.5 1.5L6 4M2 12l1.5 1.5L6 10M2 18l1.5 1.5L6 16"/></svg><span>Open items</span><b id="openCount">0</b></button>
 <button id="seeChanges"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3 -8 4 16 3 -8h5"/></svg><span>New updates</span><b id="newCount">0</b></button>
 <button id="meetings"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v5M16 3v5M3 11h18M8 16h4"/></svg><span id="meetingTitle">Meeting notes</span><b id="notesCount">0</b></button>
-</section><span id="lastChange" role="status" hidden></span><div id="syncHistory" hidden></div><button id="activity" hidden>What changed?</button><div id="recentWork" hidden></div><button id="reconcile" hidden title="Check sources and review the whole delivery board">Full review</button><button id="checkBoard" hidden>Check for changes</button><button id="connections">Manage connections</button></div>
+</section><span id="lastChange" role="status" hidden></span><div id="syncHistory" hidden></div>
+<button id="reviewSlack" aria-controls="recentWork" aria-expanded="false" hidden>Review Slack</button>
+<button id="activity" aria-controls="recentWork" aria-expanded="false" hidden>What changed?</button>
+<button id="checkBoard" hidden>Check for changes</button><button id="reconcile" hidden title="Check sources and review the whole delivery board">Full review</button><button id="connections">Manage connections</button>
+<div id="recentWork" hidden></div></div>
 <main>
 <div id="problem" hidden role="alert"></div>
 <section id="board" hidden>
@@ -134,7 +138,7 @@
 <label>Context<select id="handoffScope"><option value="ticket">Ticket and open jobs</option>
 <option value="job">Selected job</option><option value="script">Meeting script</option>
 <option value="draft">Selected draft</option></select></label></div>
-<label>Request<select id="briefGoal"><option value="">Suggested for this context</option><option value="changes">What changed and who owes a reply?</option><option value="blockers">Find blockers and dependencies</option><option value="next">Plan my next steps</option></select></label>
+<label>Request<select id="briefGoal"><option value="">Suggested for this context</option><option value="changes">What changed and who owes a reply?</option><option value="reply">Draft my next reply</option><option value="meeting">Prepare a spoken update</option><option value="blockers">Find blockers and dependencies</option><option value="next">Plan my next steps</option></select></label>
 <details id="priorBrief" hidden><summary>Previous edits · kept here for comparison</summary><textarea readonly aria-label="Previous brief" id="priorBriefText" rows="4"></textarea><button id="dismissPrior">Discard previous edits</button></details>
 <label>Review and edit before sharing<textarea id="briefText" rows="12" maxlength="100000"></textarea></label>
 <a id="chatLink" href="https://chatgpt.com/" rel="noopener noreferrer" target="_blank" hidden>Open ChatGPT ↗</a>

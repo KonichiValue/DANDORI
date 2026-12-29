@@ -291,8 +291,6 @@ def sync_status_info(seen: dict | None = None) -> tuple[str, str]:
         return "Changes pending", "warn"
     if seen_data.get("link_gaps"):
         return "Incomplete dependency checks", "warn"
-    if seen_data.get("unlinked_dm"):
-        return "Review unlinked Slack messages", "warn"
     candidates = [dt for dt in (b_at, s_at) if dt is not None]
     if not candidates:
         return "Never checked", "warn"
@@ -308,6 +306,10 @@ def sync_status_info(seen: dict | None = None) -> tuple[str, str]:
         if same_day and age_mins < 90:
             return f"Checked {int(age_mins)}m ago · {when}", "warn"
         return f"Checked {when}", "warn"
+    # A possible DM match is a review task, independent of sync health.
+    # Keep it visible without masking stale data or blocking a safe restart.
+    if seen_data.get("unlinked_dm"):
+        return f"Checked {when} · Review unlinked Slack messages", "ok"
     if s_at and (b_at is None or s_at > b_at):
         return f"Up to date · checked {when}", "ok"
     return f"Up to date · refreshed {when}", "ok"

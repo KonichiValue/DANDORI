@@ -40,7 +40,7 @@
   class Unreachable extends Error {}
   async function api(action, input={}, url='/api/workspace', retry=true, abort=new AbortController()) {
     const boardRead=['state','delivery','detail','meetings','findTickets'].includes(action);
-    const read=boardRead || action==='activity' || action==='status' || action==='catalog';
+    const read=boardRead || action==='managedStatus' || action==='activity' || action==='status' || action==='catalog';
     const limit = setTimeout(() => abort.abort(), read ? 12000 : action==='watch' ? 26000 : ['revise','asana'].includes(action) ? 300000 : 110000);
     try {
       const response = await fetch(url,{method:'POST', headers:{'Content-Type':'application/json','X-Desk-Key':key},
@@ -135,14 +135,21 @@
     const history=state.legacy && state.syncHistory;
     $('activity').hidden=$('reconcile').hidden=$('syncHistory').hidden=!history;
     $('reconcile').disabled=$('checkBoard').disabled;
+    const reviews=history?.unmatched||0;
+    $('reviewSlack').hidden=!reviews;
+    const reviewLabel='Review '+reviews+' Slack '+(reviews===1?'message':'messages');
+    if(reviews && $('reviewSlack').textContent!==reviewLabel)$('reviewSlack').textContent=reviewLabel;
+    if(!reviews && activityMode==='review')closeActivity();
+    const checking=state.scouting?'Checking for changes…':'Check for changes';
+    if($('checkBoard').textContent!==checking)$('checkBoard').textContent=checking;
     if(history){
       const time=iso=>iso?new Date(iso).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'No record';
-      const lines=['Delta scan · '+time(history.scan),'Board review · '+time(history.board),
-        'Full review completed · '+time(history.full)];
+      const verified=history.verified && (!history.board || Date.parse(history.verified)>Date.parse(history.board));
+      const lines=['Last scan · '+time(history.scan)+(verified?'  /  Verified · '+time(history.verified):''),
+        'Board review · '+time(history.board)+'  /  Full review completed · '+time(history.full)];
       if(history.attempt && (!history.full || Date.parse(history.attempt)>Date.parse(history.full)))
         lines.push('Full review attempted · '+time(history.attempt)+' · completion unconfirmed');
       if(history.linked!=null)lines.push(history.linked+' linked tasks'+(history.gaps?' · '+history.gaps+(history.gaps===1?' gap':' gaps'):''));
-      if(history.unmatched)lines.push(history.unmatched+' Slack messages without a ticket event');
       const report=lines.join('\n');
       if($('syncHistory').textContent!==report)$('syncHistory').textContent=report;
     }
@@ -157,10 +164,11 @@
     const faults=buttons.filter(row=>row[2]).length+Number(!!state.legacyWarning)+Number(calendarFault);
     const pending=state.sources.filter(a=>!a.checked).length+Number(!!plan&&!plan.checked);
     const health=faults?faults+(faults===1?' needs attention':' need attention'):
+      reviews?reviews+' Slack '+(reviews===1?'message':'messages')+' to review':
       pending?pending+' awaiting first check':n&&!state.prefs.interval?'Manual checks':
       n?n+' connected '+(n===1?'source':'sources'):state.legacy?'Delivery desk + local':'Local tasks';
     if($('health').textContent!==health){
-      $('health').className=faults?'warn':'';
+      $('health').className=faults||reviews?'warn':'';
       $('health').textContent=health;
     }
     const summary=state.legacyCheck || (n?health:hints[state.prefs.role]||'Local tasks');
@@ -1148,21 +1156,49 @@
     }catch(e){flash(e.message);$('prep').disabled=false;}
   };
   on('settings',settings);on('addSource',settings);
-  let receiptRequest=0;
-  on('activity',async()=>{
-    const box=$('recentWork'), request=++receiptRequest;
-    if(!box.hidden){box.hidden=true;return;}
-    const data=await api('activity');
+  let receiptRequest=0, activityMode='';
+  function closeActivity(){
+    receiptRequest++;activityMode='';
+    $('recentWork').hidden=true;
+    for(const id of ['activity','reviewSlack'])$(id).setAttribute('aria-expanded','false');
+  }
+  function reviewMessages(box,rows){
+    const groups=new Map();
+    for(const row of rows){
+      const match=/^https:\/\/(?:[\w-]+\.)*slack\.com\/archives\/D[A-Z0-9]+\/p(\d{16})(?:[?#].*)?$/.exec(row.url);
+      if(!match||!Array.isArray(row.refs))continue;
+      const name=[...new Set(row.refs)].sort().join(', ')||'No ticket identified';
+      if(!groups.has(name))groups.set(name,[]);
+      groups.get(name).push({url:row.url,at:Number(match[1])/1000000});
+    }
+    for(const [name,messages] of groups){
+      const section=el('details','');
+      section.open=groups.size===1;
+      section.append(el('summary',name+' · '+messages.length+' possible '+(messages.length===1?'match':'matches')));
+      for(const m of messages.sort((a,b)=>b.at-a.at)){
+        const link=el('a',stamp(m.at)+' · Open in Slack ↗');
+        link.href=m.url;link.rel='noopener noreferrer';link.target='_blank';
+        section.append(link);
+      }
+      box.append(section);
+    }
+  }
+  async function showActivity(mode){
+    const box=$('recentWork'), close=activityMode===mode;
+    closeActivity();
+    if(close)return;
+    const request=receiptRequest;
+    activityMode=mode;
+    const review=mode==='review';
+    $(review?'reviewSlack':'activity').setAttribute('aria-expanded','true');
+    box.replaceChildren(el('p','Loading…'));box.hidden=false;
+    let data;
+    try{data=await api('activity');}
+    catch(e){if(request===receiptRequest){closeActivity();throw e;}return;}
     if(request!==receiptRequest||$('syncStatus').hidden)return;
     box.replaceChildren();
-    for(const row of data.review){
-      if(!/^https:\/\/(?:[\w-]+\.)*slack\.com\/archives\/D[A-Z0-9]+\/p\d{16}(?:[?#].*)?$/.test(row.url))continue;
-      const link=document.createElement('a');
-      link.href=row.url;link.rel='noopener noreferrer';link.target='_blank';
-      link.textContent='Review Slack ↗ · Possible match · '+row.refs.join(', ');
-      box.append(link);
-    }
-    for(const row of data.recent){
+    if(review)reviewMessages(box,data.review);
+    else for(const row of data.recent){
       const card=el('section','');
       const title=row.ref+' · '+stamp(Date.parse(row.at)/1000);
       card.append(row.removed?el('strong',title):button(title+' · Timeline',()=>{
@@ -1171,9 +1207,11 @@
       for(const line of row.lines)card.append(el('div',line));
       box.append(card);
     }
-    if(!box.children.length)box.append(el('p','No ticket changes recorded yet.'));
-    box.hidden=false;
-  });
+    if(!box.children.length)box.append(el('p',review?'No Slack links available for review.':'No ticket changes recorded yet.'));
+    box.scrollTop=0;
+  }
+  on('activity',()=>showActivity('changes'));
+  on('reviewSlack',()=>showActivity('review'));
   $('reconcile').onclick=async()=>{
     $('reconcile').disabled=true;
     try{
@@ -1183,7 +1221,7 @@
     }catch(e){flash(e.message);$('reconcile').disabled=false;}
   };
   function syncPanel(open){
-    if(!open){receiptRequest++;$('recentWork').hidden=true;}
+    if(!open)closeActivity();
     $('syncStatus').hidden=!open;$('health').setAttribute('aria-expanded',String(open));
   }
   $('checkBoard').onclick=async()=>{
@@ -1233,25 +1271,50 @@
     location.assign('/_updates/'+action);
   }
   let managedBusy=false;
+  function hasUpdateEdits(){
+    return lastEdit || pendingPrefs() || unsaved() || revisionDirty() || briefDirty() || dirty || $('title').value.trim();
+  }
   async function runManaged(){
-    if(managedBusy || pendingPrefs() || unsaved() || revisionDirty() || briefDirty() || dirty || $('title').value.trim())
+    if(managedBusy || hasUpdateEdits())
       throw Error('Save your work before updating.');
     const progress=$('managedProgress');
     progress.hidden=false;
     managedBusy=true;
     const phases={starting:'Starting the updater…',downloading:'Downloading the signed release…',
       verifying:'Checking Apple notarization and testing the new app…',waiting:'Waiting for sync and edits to finish…',
+      'check-sync':'Waiting for a current sync. Open sync status and check for changes.',
       ready:'Preparing to restart…',installing:'Updating the app and service together…',installed:'Update installed.'};
+    const errors={
+      'failed-local':'Could not verify this installation. Check the installed app and local service files.',
+      'failed-download':'Could not download or authenticate the signed release. Check your connection and retry.',
+      'failed-verification':'The downloaded app failed verification or compatibility checks. The current app was kept.',
+      'failed-install':'The update did not finish. Check the installed version and service before retrying.',
+      'failed-busy':'The workspace stayed busy. Finish edits and checks before trying again.',
+      'failed-close':'The app could not close safely. Save your work and reopen DANDORI.',
+      'failed-sync':'Sync could not be confirmed. Check connections and refresh before retrying.'
+    };
     try{
       progress.textContent=phases.starting;
       await updateApi('managedStart');
+      let missed=0;
       for(let n=0;n<600;n++){
         await new Promise(resolve=>setTimeout(resolve,1500));
-        const {phase,idle}=await updateApi('managedStatus');
+        let status;
+        try{status=await updateApi('managedStatus');missed=0;}
+        catch(e){
+          // Only poll again. Never launch another installer after an uncertain response.
+          if(!(e instanceof Unreachable)||++missed>3)throw e;
+          progress.textContent='Reconnecting to the updater…';continue;
+        }
+        const {phase,idle}=status;
+        if(Object.hasOwn(errors,phase))throw Error(errors[phase]);
         if(!Object.hasOwn(phases,phase)||phase==='starting'&&n>20)throw Error('The managed update stopped. Check the release and local changes before retrying.');
         progress.textContent=phases[phase];
         if(phase==='installed')return;
-        if(phase==='ready'&&idle&&!busy&&!lastEdit&&!pendingPrefs()&&!dirty){
+        if(phase==='ready' && (hasUpdateEdits()||!idle||busy)){
+          progress.textContent='Waiting for open edits and checks to finish…';continue;
+        }
+        if(phase==='ready'){
           nativeAction('finish-managed');
           return;
         }
@@ -1299,7 +1362,7 @@
         automatic:f&4,waiting:f&8,attached:f&16,found:f&32});
     });
     addEventListener('dandori-update-ready',async()=>{
-      if(stoppingForUpdate||!state?.desktop||busy||pendingPrefs()||revisionDirty()||briefDirty()||unsaved()||$('title').value.trim()||dirty)return;
+      if(stoppingForUpdate||!state?.desktop||busy||hasUpdateEdits())return;
       stoppingForUpdate=true;
       try{
         await api('quit',{},'/api/desktop/quit',false);
@@ -1650,6 +1713,8 @@
   let brief=null;
   const goals={
     changes:'Check recent activity against the linked sources. What changed, who owes a reply and what evidence supports it?',
+    reply:'Check the latest linked comments and replies. Identify who owes an answer. If I owe one, improve any existing draft in the reader’s language without repeating the ticket title. Respect holds. If we are waiting, say what would justify following up. Never send.',
+    meeting:'Give a two-sentence update I can say aloud in the audience’s language. Skip the ticket title. Cover what changed, what remains and any decision needed. Use approximate timing only when supported. Keep internal details private.',
     blockers:'Trace blockers and dependent tickets. Name the owner, evidence and next unblock step. Flag anything unverified.',
     next:'Plan my next actions in order. Separate what I can do now from what needs approval or depends on someone else.'
   };
@@ -1719,7 +1784,7 @@
     $('briefGoal').value='';
     brief={ticket:ref,job:draftJob||row.job,number:draft,profile:state.rev,deliveryRevision:boundRevision};
     $('briefTitle').textContent='AI brief · '+ref;
-    $('briefScope').textContent='Choose what to ask another assistant. Private Today notes stay here.';
+    $('briefScope').textContent='Review the text before sharing. Private Today notes stay here.';
     $('briefDialog').showModal();
     await previewBrief();
   }
@@ -1769,7 +1834,7 @@
   }
   $('handoffTarget').onchange=targetChanged;
   $('handoffScope').onchange=$('briefGoal').onchange=previewBrief;
-  $('briefText').oninput=targetChanged;
+  $('briefText').oninput=()=>{targetChanged();editState();};
   on('jobBrief',()=>prepareBrief());
   on('refreshBrief',reloadBrief);
   function discardPrior(){

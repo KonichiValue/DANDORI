@@ -568,7 +568,8 @@ def command(body, desktop=False):
             seen = scout.load_seen(status_only=True)
             label, tone = serve_agent.sync_status_info(seen)
             receipt = notify.activity_summary(day)
-            state["syncHistory"] = dict(scan=seen.get("checked_at"), board=serve_agent.board_checked_at(),
+            state["syncHistory"] = dict(scan=seen.get("checked_at"), verified=seen.get("verified_clean_at"),
+                board=serve_agent.board_checked_at(),
                 full=seen.get("last_full_refresh_at"), attempt=seen.get("last_full_attempt_at"),
                 linked=seen.get("linked_tasks"), gaps=seen.get("link_gaps", 0),
                 unmatched=seen.get("unlinked_dm", 0))

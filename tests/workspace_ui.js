@@ -295,6 +295,54 @@ async function nativeUpdates(){
   console.log('Signed updates passed · settings, managed service, drafts and restart coordination');
 }
 
+async function reviewSlack(){
+  const review=['1700000000000000','1700000001000000'].map(ts=>({
+    refs:['Book'],url:'https://example.slack.com/archives/D123/p'+ts
+  }));
+  review.push({refs:['Bad'],url:'https://slack.com.example.org/archives/D123/p1700000000000000'});
+  const {listeners}=syntheticTab(async(url,req)=>reply(JSON.parse(req.body).action==='activity'?
+    {review,recent:[]}:{...snapshot(),legacy:true,syncHistory:{unmatched:2},legacyCheck:'Checked'}));
+  await settle();
+  assert.match(get('health').textContent,/2 Slack messages/);
+  get('syncStatus').hidden=false;
+  get('reviewSlack').onclick();await settle();
+  const box=get('recentWork');
+  assert.equal(box.children.length,1);
+  assert.equal(box.children[0].open,true);
+  assert.equal(box.children[0].children[1].href,review[1].url);
+  get('activity').onclick();await settle();
+  assert.match(box.children[0].textContent,/No ticket changes/);
+  console.log('Slack review passed · grouped matches, newest first, safe links, separate activity');
+}
+
+async function managedRestart(){
+  const actions=[],signals=[];
+  const {listeners,advance}=syntheticTab(async(url,req)=>{
+    const action=JSON.parse(req.body).action;
+    if(url!=='/api/updates')return reply({...snapshot(),desktop:true});
+    actions.push(action);
+    if(action==='managedStatus'){
+      if(actions.filter(a=>a==='managedStatus').length===1)throw Error('disconnected');
+      return reply({phase:'ready',idle:true});
+    }
+    return reply({version:'2.0.8'});
+  },{window:{...context.window,dandoriUpdater:true},location:{hash:'#updates',assign:path=>signals.push(path)}});
+  get('profile').elements={namedItem:()=>({})};
+  await settle();
+  listeners['dandori-updates']({detail:55});
+  get('managedInstall').onclick();await settle();
+  advance(1500);await settle();
+  assert.match(get('managedProgress').textContent,/Reconnecting/);
+  get('title').value='Unsaved';
+  advance(1500);await settle();
+  assert.ok(!signals.includes('/_updates/finish-managed'));
+  get('title').value='';
+  advance(1500);await settle();
+  assert.equal(signals.at(-1),'/_updates/finish-managed');
+  assert.equal(actions.filter(x=>x==='managedStart').length,1);
+  console.log('Managed update passed · one launch, reconnect, protect new edits');
+}
+
 async function receipts(){
   let current={...snapshot(),sources:[{...source,checked:null}]};
   const {listeners}=syntheticTab(async()=>reply(current));
@@ -616,6 +664,11 @@ async function handoffPreview(){
       assert.equal(calls.at(-1).deliveryRevision,version);
       get('briefGoal').value='blockers';await get('briefGoal').onchange();
       assert.match(calls.at(-1).question,/blockers/);
+      for(const goal of ['reply','meeting']){
+        get('briefGoal').value=goal;await get('briefGoal').onchange();
+        assert.match(calls.at(-1).question,goal==='reply'?/Respect holds/:/two-sentence/);
+        assert.equal(calls.at(-1).target,'copy-brief');
+      }
       continue;
     }
     get('briefText').value='Reviewed';
@@ -958,5 +1011,5 @@ async function stalePreview(){
 
 run().then(()=>ticketControls()).then(()=>ticketControls(true)).then(weekNavigation).then(protectDraft).then(()=>nativeWake()).then(()=>nativeWake(true))
   .then(receipts).then(recoverView).then(visibility).then(detailRecovery).then(connectionCheck).then(deliveryConsent).then(meetingQueue).then(openCards).then(racingIndex)
-  .then(reconnectSource).then(stalePreview).then(nativeUpdates)
+  .then(reconnectSource).then(stalePreview).then(nativeUpdates).then(reviewSlack).then(managedRestart)
   .catch(err=>{console.error('FAIL',err);process.exitCode=1;});

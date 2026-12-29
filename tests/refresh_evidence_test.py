@@ -103,6 +103,38 @@ class Evidence(unittest.TestCase):
         self.assertIn("zero open jobs", output)
         self.assertIn("one reply draft", output)
 
+    def test_review_queue_does_not_hide_sync_failures_or_block_a_fresh_desk(self):
+        import serve_agent
+        now = datetime(2026, 4, 1, 12, tzinfo=timezone.utc)
+        seen = dict(unlinked_dm=2, verified_clean_at=now.isoformat())
+        with patch.object(serve_agent, "board_checked_at", return_value=""), \
+                patch.object(scout.settings, "now", return_value=now), \
+                patch.object(scout, "pending_sync", return_value=False) as pending:
+            label, tone = serve_agent.sync_status_info(seen)
+            self.assertIn("Slack", label)
+            self.assertEqual(tone, "ok")
+            self.assertEqual(serve_agent.sync_status_info(dict(seen, link_gaps=1))[1], "warn")
+            self.assertEqual(serve_agent.sync_status_info(dict(seen, verified_clean_at=""))[1], "warn")
+            self.assertEqual(serve_agent.sync_status_info(dict(seen, verified_clean_at="2026-03-30T12:00:00Z"))[1], "warn")
+            pending.return_value = True
+            self.assertEqual(serve_agent.sync_status_info(seen), ("Changes pending", "warn"))
+
+    def test_handoff_limits_review_warning_to_its_ticket(self):
+        import mcp_server
+        seen = dict(verified_clean_at=scout.settings.now().isoformat(), unlinked_dm={
+            "private": dict(refs=["Book"], url="private-url"),
+            "other": dict(refs=["Unrelated"], text="private-body")})
+        with patch.object(scout, "load_seen", return_value=seen), patch.object(scout, "pending_sync", return_value=False):
+            result = " ".join(mcp_server._freshness({}, {"ref": "Book"}))
+            self.assertIn("awaiting review: 1", result)
+            for secret in ("private", "Unrelated", "no changes"):
+                self.assertNotIn(secret, result)
+            unrelated = " ".join(mcp_server._freshness({}, {"ref": "Other"}))
+            self.assertNotIn("Slack", unrelated)
+            self.assertIn("no changes", unrelated)
+            seen["link_gaps"] = 2
+            self.assertIn("incomplete", " ".join(mcp_server._freshness({}, {"ref": "Other"})))
+
     def test_receipt_hides_drafts(self):
         def snapshot(status, draft):
             b = dict(tickets=[dict(ref="Book", asana=dict(status=status),
