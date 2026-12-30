@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 # Increase for each distributed Mac build, including prerelease -> final.
 # A semantic release number alone can go backwards at that transition.
-MAC_BUILD = "21"
+MAC_BUILD = "22"
 
 
 def smoke(engine, *, quit_from_settings=False):
@@ -69,8 +69,8 @@ def smoke(engine, *, quit_from_settings=False):
             assert item["note"] == "保存"
             api("done", **{**ref, "edit": item["edit"]})
             assert api("state")["items"][0]["done"]
-            api("prefs", prefs=dict(initial["prefs"], theme="christmas", role="ce"), rev=initial["rev"])
-            assert api("state")["prefs"]["theme"] == "christmas"
+            api("prefs", prefs=dict(initial["prefs"], theme="sheep", role="ce"), rev=initial["rev"])
+            assert api("state")["prefs"]["theme"] == "sheep"
             assert request("/icon-192.png") == (ROOT/"packaging/icon-192.png").read_bytes()
             assert request("/icon-512.png") == (ROOT/"packaging/icon-512.png").read_bytes()
             assert len(request("/workspace.js")) > 10000 and len(request("/workspace.css")) > 2000

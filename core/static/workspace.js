@@ -1363,10 +1363,12 @@
       manual:'This build has no signed update feed. Install the next verified package manually. Your workspace is stored separately.',
       unavailable:'The update service is unavailable. Reopen the app and try again.',
       sparkle:u.waiting?'Restart paused. Save open drafts and finish current work.':
-        u.attached?(u.found?'A release is available. Update the app and background service together. Save edits first.':'Checks for signed releases. This desk has a separately managed background service.'):
+        u.attached?(u.found?'A release is available. Update the app and background service together. Save edits first.':
+          !u.ready?'Checking for updates…':u.failed?'Could not check for updates. Try again when connected.':
+          u.checked?'No newer compatible version is available.':'Checks for signed updates to the app and its background service.'):
         u.ready?'Review release notes and choose when to restart.':'Checking for a release or waiting for your decision…'
     })[u.mode];
-    if(u.mode==='sparkle' && $('preferences').open)updateTimer=setTimeout(()=>updatePanel().catch(e=>flash(e.message)),4000);
+    if(u.mode==='sparkle' && (!u.ready||u.waiting) && $('preferences').open)updateTimer=setTimeout(()=>updatePanel().catch(e=>flash(e.message)),4000);
   }
   async function updatePanel() {
     clearTimeout(updateTimer);
@@ -1382,9 +1384,9 @@
   if(nativeUpdater){
     addEventListener('dandori-updates',event=>{
       const f=Number(Reflect.get(event,'detail'));
-      if(!Number.isInteger(f)||f<1||f>63)return;
+      if(!Number.isInteger(f)||f<1||f>255)return;
       drawUpdatePanel({version:$('version').textContent,mode:'sparkle',ready:f&2,
-        automatic:f&4,waiting:f&8,attached:f&16,found:f&32});
+        automatic:f&4,waiting:f&8,attached:f&16,found:f&32,checked:f&64,failed:f&128});
     });
     if(location.hash!=='#updates')nativeAction('status');
     addEventListener('dandori-update-ready',async()=>{

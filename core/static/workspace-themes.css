@@ -111,6 +111,18 @@
 [data-theme=sheep] .theme-sample span{max-width:58%}
 [data-theme=sheep] #board>.intro{padding:8px 10px;min-height:92px;
   background:linear-gradient(105deg,#fffcf4,#f9eacc);border:1px solid var(--line);border-radius:16px;overflow:hidden}
-@media screen and (max-width:700px){
-  [data-theme=sheep] #board>.intro .sheep-print{opacity:.34}
+/* Reserve a place for the illustration so search never covers it. */
+[data-theme=sheep] #board>.intro .sheep-print{
+  position:static;order:1;flex:0 0 clamp(144px,16vw,216px);height:auto;align-self:flex-end;
+  margin:0 -10px -8px 0;z-index:auto
+}
+@media screen and (max-width:980px){
+  [data-theme=sheep] #board>.intro .sheep-print{
+    order:0;flex:0 0 116px;margin:0;align-self:center
+  }
+  [data-theme=sheep] #board>.intro .greeting{flex-basis:calc(100% - 136px)}
+}
+@media screen and (max-width:430px){
+  [data-theme=sheep] #board>.intro .sheep-print{flex-basis:78px}
+  [data-theme=sheep] #board>.intro .greeting{flex-basis:calc(100% - 98px)}
 }

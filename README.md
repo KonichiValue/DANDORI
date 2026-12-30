@@ -4,7 +4,7 @@
 
 **A desktop workspace for the work between meetings.** Open Today to see what needs your attention, who owes you a reply and what to say on the next call. You can start with a single local task. Connect a delivery board when you need ticket history, prepared replies, bilingual scripts and milestones.
 
-**Stable download · 2.0.6 · Build 17**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.0.6/DANDORI-2.0.6-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.0.6)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
+**Stable download · 2.1.1 · Build 22**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.1.1/DANDORI-2.1.1-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.1.1)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
@@ -20,7 +20,7 @@ Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **Share with [app
 
 ### New Mac installation
 
-1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.0.6-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
+1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.1.1-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
 2. Double-click the ZIP in Finder. Drag **DANDORI.app** into Applications, then launch it from there. Keep the installed copy in one place so that your Dock shortcut continues to work.
 3. Confirm that you see **Make DANDORI yours** or your existing workspace. Open the gear and scroll to **App updates** to check the installed version.
 
@@ -31,7 +31,7 @@ The signed app includes its runtime. Local tasks work without a separate Python 
 A registered Mac service continues to own the board. The native window opens Today and uses that service’s database and scheduler. Existing job bookmarks open the same job in Today.
 
 - Save edits and make a backup before upgrading. Leave the registered checkout, client directory and service in place.
-- Opening a new window leaves the managed engine at its current version. To upgrade both, follow [Switch a managed Mac to the signed release](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release) with the matching source and signed app.
+- Choose **Update and restart** to upgrade both the app and the service. For versions before 2.0.8, follow [Switch a managed Mac to the signed release](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release) with the matching source and signed app.
 - Confirm that a familiar job number, its history and the last sync time still appear. Keep the previous build as an inactive rollback copy. Keep only one scheduler for the workspace.
 
 **Windows and development builds** have a separate [build and test guide](desktop/README.md). The download above is the signed Mac release.

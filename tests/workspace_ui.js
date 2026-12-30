@@ -278,6 +278,12 @@ async function nativeUpdates(){
   get('autoUpdates').onchange();
   assert.deepEqual(signals.slice(1),['/_updates/check','/_updates/disable','/_updates/enable']);
   assert.equal(get('managedInstall').hidden,true);
+  report(17);
+  assert.match(get('updateStatus').textContent,/Checking for updates/);
+  report(83);
+  assert.match(get('updateStatus').textContent,/No newer compatible/);
+  report(147);
+  assert.match(get('updateStatus').textContent,/Could not check/);
   report(55);
   assert.equal(get('managedInstall').hidden,false);
   assert.equal(get('quickUpdate').hidden,false);

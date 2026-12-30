@@ -5,6 +5,8 @@
 @protocol DDNUpdater <NSObject>
 @property BOOL automaticallyChecksForUpdates;
 @property(readonly) BOOL canCheckForUpdates;
+@property(readonly) BOOL sessionInProgress;
+- (void)checkForUpdateInformation;
 @end
 @protocol DDNController <NSObject>
 - (id)initWithStartingUpdater:(BOOL)start updaterDelegate:(id)delegate userDriverDelegate:(id)driver;
@@ -15,6 +17,8 @@
 @interface DDNDelegate : NSObject
 @property BOOL attached;
 @property BOOL upgradeFound;
+@property BOOL checked;
+@property BOOL failed;
 @property(copy) void (^resume)(void);
 @end
 typedef void (*Ready)(void);
@@ -23,14 +27,31 @@ static DDNDelegate *delegate;
 static id<DDNController> controller;
 
 @implementation DDNDelegate
-- (BOOL)updater:(id)updater shouldProceedWithUpdate:(id)item updateCheck:(NSInteger)check error:(NSError **)error {
-    if (!self.attached) return YES;
-    // A registered service owns its deployment and could still be using
-    // another build. An interactive update must not orphan its workspace.
-    // Hand managed offers to the workspace. Only the user's Update and
-    // restart action may start the signed, paired installer.
+- (void)updater:(id)updater didFindValidUpdate:(id)item {
+    if (!self.attached) return;
+    if (self.upgradeFound) return;
     self.upgradeFound = YES;
+    self.failed = NO;
     dispatch_async(dispatch_get_main_queue(), ^{ offerUpdate(); });
+}
+- (void)updaterDidNotFindUpdate:(id)updater error:(NSError *)error {
+    if (!self.attached) return;
+    self.upgradeFound = NO;
+    self.failed = NO;
+    self.checked = YES;
+}
+- (void)updater:(id)updater didFinishUpdateCycleForUpdateCheck:(NSInteger)check error:(NSError *)error {
+    if (!self.attached) return;
+    self.failed = error != nil && !self.checked && !self.upgradeFound;
+    dispatch_async(dispatch_get_main_queue(), ^{ offerUpdate(); });
+}
+
+- (BOOL)updater:(id)updater shouldProceedWithUpdate:(id)item updateCheck:(NSInteger)check error:(NSError **)error {
+    // SPUUpdateCheckUpdateInformation (2) never asks Sparkle to install.
+    if (!self.attached || check == 2) return YES;
+    // The scheduled check can never replace the outer app independently.
+    // Manual checks use Sparkle's UI-free information probe below.
+    [self updater:updater didFindValidUpdate:item];
     if (error) *error = [NSError errorWithDomain:@"app.dandori.native" code:1 userInfo:@{
         NSLocalizedDescriptionKey:@"Use the matching release for this background service."
     }];
@@ -76,9 +97,18 @@ int ddn_start(int attached, Ready onReady, Ready onOffer) {
 int ddn_control(int action) {
     if (!controller) return 0;
     id<DDNUpdater> api = controller.updater;
-    if (action == 1 && api.canCheckForUpdates) [controller checkForUpdates:nil];
+    if (action == 1 && api.canCheckForUpdates) {
+        if (!delegate.attached) [controller checkForUpdates:nil];
+        else if (!api.sessionInProgress) {
+            delegate.checked = NO;
+            delegate.failed = NO;
+            [api checkForUpdateInformation];
+        }
+    }
     if (action == 2 || action == 3) api.automaticallyChecksForUpdates = action == 2;
-    return 1 | (api.canCheckForUpdates << 1) | (api.automaticallyChecksForUpdates << 2)
+    BOOL ready = api.canCheckForUpdates && (!delegate.attached || !api.sessionInProgress);
+    return 1 | (ready << 1) | (api.automaticallyChecksForUpdates << 2)
+        | (delegate.checked << 6) | (delegate.failed << 7)
         | ((delegate.resume != nil) << 3) | (delegate.attached << 4) | (delegate.upgradeFound << 5);
 }
 int ddn_stopped(void) {
