@@ -25,7 +25,10 @@ pub fn run(db: &Connection, op: &str, req: &Value) -> Result<Value> {
 
 pub(super) fn validate(data: &Value) -> Result<()> {
     // Verify the exact field set so copying a profile cannot copy credentials.
-    if data.as_object().map(|p| p.len()) != Some(9)
+    // Profiles from earlier releases have no textSize and use Standard.
+    let size = data.get("textSize");
+    if data.as_object().map(|p| p.len()) != Some(9 + usize::from(size.is_some()))
+        || size.is_some_and(|v| !matches!(v.as_str(), Some("small" | "standard" | "large")))
         || !matches!(data["role"].as_str(), Some("cdl" | "ce" | "custom"))
         || !matches!(
             data["ai"].as_str(),
@@ -418,6 +421,8 @@ mod tests {
     fn preferences_allow_only_expected_fields_and_reject_racing_saves() {
         let db = setup();
         let (rev, mut data) = prefs(&db).unwrap();
+        validate(&data).unwrap();
+        data["textSize"] = json!("large");
         data["theme"] = json!("christmas");
         data["name"] = json!("名前".repeat(40));
         data["ai"] = json!("grok-build");
@@ -432,6 +437,8 @@ mod tests {
             ("interval", json!(true)),
             ("alerts", json!(1)),
             ("theme", json!("external")),
+            ("textSize", json!("unbounded")),
+            ("textSize", Value::Null),
         ] {
             let mut invalid = data.clone();
             invalid[k] = v;

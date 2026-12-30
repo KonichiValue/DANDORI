@@ -250,6 +250,52 @@ const reply=(body,status=200)=>({status,ok:status>=200&&status<300,json:async()=
 const snapshot=()=>({seq:9,now:100,rev:1,prefs:{theme:'system',interval:5},
   reset:true,sources:[source],items:[],seen:[],removed:[]});
 
+async function localCapture(){
+  let discard=false,adds=0;
+  const {listeners,document}=syntheticTab(async(url,req)=>{
+    if(JSON.parse(req.body||'{}').action==='add')adds++;
+    return reply(snapshot());
+  },{confirm:()=>discard});
+  await settle();
+  document.querySelector=selector=>selector==='dialog[open]'?null:context.document.querySelector(selector);
+  get('capture').hidden=true;
+  get('newTask').onclick();
+  assert.equal(get('capture').hidden,false);
+  get('title').value='下書き';
+  const event={key:'Escape',preventDefault(){},target:{closest:()=>true}};
+  listeners.keydown({...event,isComposing:true});
+  assert.equal(get('capture').hidden,false);
+  listeners.keydown(event);
+  assert.equal(get('capture').hidden,true);
+  assert.equal(get('newTask').textContent,'Resume task');
+  get('newTask').onclick();
+  assert.equal(get('title').value,'下書き');
+  listeners.click({target:{closest:()=>null}});
+  assert.equal(get('capture').hidden,true);
+  get('newTask').onclick();
+  get('cancelTask').onclick();
+  assert.equal(get('capture').hidden,false);
+  discard=true;get('cancelTask').onclick();
+  assert.equal(get('title').value,'');
+  assert.equal(get('capture').hidden,true);
+  assert.equal(adds,0);
+  get('newTask').onclick();get('title').value='Personal task';
+  get('capture').onsubmit({preventDefault(){}});
+  await settle();
+  assert.equal(adds,1);
+  assert.equal(get('capture').hidden,true);
+  assert.equal(get('title').value,'');
+  get('profile').elements={namedItem:()=>({})};
+  get('settings').onclick();await settle();
+  assert.equal(get('textSize').value,'standard');
+  get('textSize').value='large';get('textSize').onchange();get('profile').onchange();
+  assert.equal(document.documentElement.dataset.textSize,'large');
+  assert.equal(get('dismiss').textContent,'Discard');
+  get('preferences').close();get('preferences').onclose();
+  assert.equal(document.documentElement.dataset.textSize,'standard');
+  console.log('Task dismissal, resuming, explicit submission and text-size preview passed');
+}
+
 async function nativeUpdates(){
   const signals=[];
   let quits=0;
@@ -532,7 +578,8 @@ async function connectionCheck(){
 async function ticketControls(older=false){
   const at='2026-12-25T12:30:00Z';
   const job={id:'17',state:'waiting',waits_on:{who:'Client'},title:'Check dates'};
-  const ticket={ref:'Review',status:'In progress',priority:'High',jobs:[job],asana_url:'https://app.asana.com/0/123/456'};
+  const ticket={ref:'Review',status:'In progress',priority:older?'Priority':'Top Priority',
+    section:'This cycle',assignee:'A. Example',due_on:'2027-02-12',jobs:[job],asana_url:'https://app.asana.com/0/123/456'};
   const record={...item,source:'desk',job:job.id,seen:0,stamp:Date.parse(at)/1000+(older?120:0)};
   const state={...snapshot(),items:[record],legacy:true,deliveryRevision:'test',lastChange:{at}};
   const calls=[];
@@ -552,12 +599,21 @@ async function ticketControls(older=false){
   assert.equal(get('statusReview').hidden,true);
   assert.equal(get('jumpDraft').hidden,true);
   assert.equal(get('ticketLink').children[0].href,ticket.asana_url);
-  assert.deepEqual(get('ticketTags').children.map(n=>n.textContent),['Waiting','Asana: In progress','Priority: High']);
+  assert.deepEqual(get('ticketTags').children.map(n=>n.textContent),[ticket.priority,'Asana: In progress','This cycle']);
+  assert.deepEqual(get('ticketFacts').children.map(n=>n.textContent),['Assignee: A. Example','Due: 12 Feb 2027']);
+  const level=older?'high':'top';
+  assert.equal(get('ticketTags').children[0].dataset.priority,level);
+  assert.equal(get('items').children[0].children[0].children[1].dataset.priority,level);
+  assert.match(get('origin').textContent,/Waiting on Client/);
+  ticket.priority='Other';ticket.section='Other';ticket.asana_url='';
   ticket.status_target='Ready for review';
   get('seeChanges').onclick();
   await settle();
   assert.equal(get('statusReview').hidden,false);
   assert.match(get('statusReview').textContent,/Ready for review/);
+  assert.equal(get('ticketLink').children.length,0);
+  assert.deepEqual(get('ticketTags').children.map(n=>n.textContent),['Priority: Other','Asana: In progress']);
+  assert.equal(get('ticketTags').children[0].dataset.priority,'');
   assert.equal(get('changeSummary').children.some(n=>n.textContent==='Client requested Monday'),!older);
   assert.equal(calls.filter(a=>a==='activity').length,1);
   assert.ok(!calls.includes('asana'));
@@ -1017,7 +1073,7 @@ async function stalePreview(){
   console.log('Preview isolation passed · ignored stale sample after switching accounts');
 }
 
-run().then(()=>ticketControls()).then(()=>ticketControls(true)).then(weekNavigation).then(protectDraft).then(()=>nativeWake()).then(()=>nativeWake(true))
+run().then(localCapture).then(()=>ticketControls()).then(()=>ticketControls(true)).then(weekNavigation).then(protectDraft).then(()=>nativeWake()).then(()=>nativeWake(true))
   .then(receipts).then(recoverView).then(visibility).then(detailRecovery).then(connectionCheck).then(deliveryConsent).then(meetingQueue).then(openCards).then(racingIndex)
   .then(reconnectSource).then(stalePreview).then(nativeUpdates).then(reviewSlack).then(managedRestart)
   .catch(err=>{console.error('FAIL',err);process.exitCode=1;});

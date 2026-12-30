@@ -438,6 +438,15 @@ class Workspace(unittest.TestCase):
         with patch.object(self.s, "ticket_view", side_effect=change):
             self.assertEqual(app.dispatch({"action":"delivery", "ref":"READ-GAP", "revision":previous["revision"]})[0],409)
 
+    def test_text_size_is_optional_and_bounded(self):
+        for rev, size in enumerate(("small", "standard", "large"), 1):
+            self.s.configure(dict(DEFAULTS, textSize=size), rev, 0)
+            self.assertEqual(self.s.snapshot()["prefs"]["textSize"], size)
+        for bad in (None, 2, "huge"):
+            with self.assertRaises(ValueError):
+                self.s.configure(dict(DEFAULTS, textSize=bad), 4, 0)
+        self.s.configure(DEFAULTS, 4, 0)
+
     def test_original_theme_catalog_and_inherited_changes(self):
         import render_dialogs
         from workspace_store import DESK_THEMES

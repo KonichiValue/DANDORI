@@ -71,10 +71,10 @@
 </svg>
 <div class="greeting"><small id="date"></small><h1 id="viewTitle">Today</h1><p id="focus"></p></div>
 <input id="search" type="search" aria-label="Search jobs, tickets or sources" placeholder="Find a job or ticket">
-<button id="newTask" aria-expanded="false" aria-controls="capture">＋ New task</button>
+<button id="newTask" title="Add a personal task to DANDORI only" aria-expanded="false" aria-controls="capture">＋ New task</button>
 </div>
 
-<form id="capture" hidden><span aria-hidden="true">＋</span><input id="title" placeholder="Add a task…" aria-label="New local task" required maxlength="500"><button class="primary">Add</button></form>
+<form id="capture" hidden><span aria-hidden="true">＋</span><input id="title" placeholder="Personal task in DANDORI…" aria-label="New local task" required maxlength="500"><button type="button" class="plain" id="cancelTask">Cancel</button><button type="submit" id="addTask" class="primary">Add</button></form>
 <div class="toolbar"><div id="tabs" aria-label="Filter tasks"></div>
 <button id="prep" hidden title="Use the delivery assistant to update meeting notes and scripts">Update scripts</button>
 <select id="kind" aria-label="Source type" hidden></select></div>
@@ -86,9 +86,10 @@
 <h2 id="emptyTitle"></h2><p id="emptyBody"></p><button id="addSource">Choose connections</button></div>
 </section>
 <article id="detail" hidden tabindex="-1" aria-labelledby="headline">
-<div class="line"><small id="origin"></small><button class="plain" id="backToList">Back to list</button></div>
+<div class="line"><small id="origin"></small>
+<div class="detailNav"><span id="ticketLink"></span><button class="plain" id="backToList">Back to list</button></div></div>
 <div id="ticketFields" hidden>
-<div id="ticketTags"></div><span id="ticketLink"></span>
+<div id="ticketTags"></div><div id="ticketFacts"></div>
 <button id="statusReview" hidden></button>
 </div>
 <h2 id="headline"></h2><p id="when"></p><a id="link" target="_blank" rel="noopener noreferrer" hidden>View original ↗</a>
@@ -183,6 +184,7 @@
 <optgroup label="Artwork"><option value="kraken">Kraken</option><option value="sakura">Cherry Blossom</option><option value="ukiyoe">Ukiyo-e</option></optgroup>
 <optgroup label="Seasonal"><option value="sheep">Year of the Sheep · 2027</option><option value="christmas">Christmas</option></optgroup></select></label>
 <div class="intro theme-sample" aria-hidden="true"><span id="themeName"></span><svg class="sheep-print" viewBox="0 0 280 100"><use href="#newYearPrint"/></svg></div></div>
+<label>Text size<select id="textSize"><option value="small">Small</option><option value="standard" selected>Standard</option><option value="large">Large</option></select></label>
 <fieldset id="roles"><legend>What do you do?</legend>
 <label><input type="radio" name="role" value="cdl"><b>Delivery</b><span>Commitments &amp; replies</span></label>
 <label><input type="radio" name="role" value="ce"><b>Engineering</b><span>Issues &amp; reviews</span></label>

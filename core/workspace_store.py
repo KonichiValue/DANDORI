@@ -62,7 +62,8 @@ def digest(obj):
 
 
 def validate_prefs(data):
-    if (not isinstance(data, dict) or set(data) != set(DEFAULTS)
+    if (not isinstance(data, dict) or set(data) - {"textSize"} != set(DEFAULTS)
+            or data.get("textSize", "standard") not in ("small", "standard", "large")
             or data["role"] not in ROLES or data["ai"] not in ASSISTANTS
             or data["theme"] not in THEMES
             or type(data["interval"]) is not int or data["interval"] not in (0, 2, 5, 15, 30)

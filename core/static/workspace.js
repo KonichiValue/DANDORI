@@ -92,6 +92,7 @@
     const t=choice==='desk'?state.deskTheme:choice;
     const value=t==='system' ? (portrait.matches ? 'dark':'light') : t;
     const root=document.documentElement;
+    root.dataset.textSize=($('preferences').open && $('textSize').value) || state.prefs.textSize || 'standard';
     if(root.dataset.theme!==value){
       root.dataset.theme=value;
       const sheet=$('themeArt');
@@ -104,7 +105,7 @@
       $('themeName').textContent=name||'';
     }
   }
-  $('theme').onchange=theme;
+  $('theme').onchange=$('textSize').onchange=theme;
   portrait.addEventListener('change',()=>{if(state) theme();});
   const clock = new Intl.DateTimeFormat([], {hour:'2-digit',minute:'2-digit'});
   function nextCheck(when){
@@ -360,7 +361,7 @@
     const action=waits?'Follow up':j.state==='hold'?'Revisit':'Due';
     const timing=day ? action+(day===state.today?' today':day<state.today?' overdue · '+targetDate(day):' '+targetDate(day)) :
       j.action_today?'Today':j.state==='hold'?j.hold?.until:'';
-    return {key:'job-'+id,job:id,task:j,item,ref:t.ref,title:j.title||t.title_en||t.ref,
+    return {key:'job-'+id,job:id,task:j,item,ref:t.ref,priority:t.priority,title:j.title||t.title_en||t.ref,
       meta:[jobNumber(id),t.ref,waits?.who?'Waiting on '+waits.who:jobStates[j.state]||j.state],
       sub:[timing,j.after?'After #'+j.after:'',item?.draft_count?(j.state==='hold'?'Draft on hold':'Draft ready'):'',progress(j)],
       search:[t.title_en,t.title_ja,t.status,j.urgency,item?.summary]};
@@ -374,25 +375,48 @@
         item.summary!==item.title?item.summary:''],search:[item.summary]};
   }
   const statusOf=row=>row.task?.state || (row.item ? row.item.done?'dropped':row.item.status||'todo':'');
+  function priorityLevel(value){
+    const name=(value||'').trim().toLowerCase();
+    if(['top priority','urgent','critical','highest','p0','最優先'].includes(name))return 'top';
+    if(['priority','high priority','high','p1','優先'].includes(name))return 'high';
+    return '';
+  }
+  function priorityChip(value,level){
+    const text=/priority/i.test(value)?value:'Priority: '+value;
+    const chip=el('span',text,'priorityChip');
+    chip.dataset.priority=level;
+    return chip;
+  }
   function card(row){
     const b=nodes.get(row.key)||button('',()=>choose(row.key,true).catch(reportDetail));
     const info=updateInfo(row.item,row.ref);
     const meta=[info?'Unread':'',...row.meta].filter(Boolean).join(' · ');
     const preview=info?.lines[0];
-    const sub=row.sub.filter(s=>s && s!==preview).join(' · ');
+    const sub=row.sub.filter(s=>s && s!==preview);
+    const level=priorityLevel(row.priority);
+    if(row.job)b.dataset.job=row.job;else delete b.dataset.job;
     b.dataset.state=statusOf(row);b.dataset.tone=row.tone||'';
-    const sig=JSON.stringify([row.title,meta,sub,preview,info?.label,info?.at]);
+    const sig=JSON.stringify([row.title,meta,sub,preview,info?.label,info?.at,row.priority]);
     if(b.dataset.sig!==sig){
       b.dataset.sig=sig;
       b.className='item'+(row.item && fresh(row.item)?' fresh':'');
       const copy=el('span','','rowCopy');
       copy.append(el('strong',row.title));
       if(info){
-        const prefix=[info.at?stamp(info.at):'',info.label].filter(Boolean).join(' · ');
+        const prefix=[info.at?stamp(info.at):'',info.label==='Current summary' && info.at?'':info.label].filter(Boolean).join(' · ');
         copy.append(el('span',preview?prefix+': '+preview:'Updated · '+(info.at?stamp(info.at):'See details'),'rowChange'));
       }
-      if(sub)copy.append(el('span',sub,'rowSub'));
-      b.replaceChildren(el('small',meta,'rowMeta'),copy);
+      if(sub.length && !row.job)copy.append(el('span',sub.join(' · '),'rowSub'));
+      else if(sub.length){
+        const footer=el('span','','rowSub');
+        for(const part of sub)footer.append(el('span',part));
+        copy.append(footer);
+      }
+      const head=el('small',level?'':meta,'rowMeta');
+      if(level){
+        head.append(el('span',meta),priorityChip(row.priority,level));
+      }
+      b.replaceChildren(head,copy);
       nodes.set(row.key,b);
     }
     b.setAttribute('aria-current',String(cursor===row.key));
@@ -495,7 +519,7 @@
     const slot=ticketView.meetingSlot(desk.script,desk.sessions);
     const rows=[...desk.tickets]
       .sort((a,b)=>(a.order??Infinity)-(b.order??Infinity))
-      .map(t=>({key:'ticket-'+t.ref,ref:t.ref,title:t.title_en||t.title_ja||t.ref,
+      .map(t=>({key:'ticket-'+t.ref,ref:t.ref,priority:t.priority,title:t.title_en||t.title_ja||t.ref,
         meta:[t.ref,t.has_script?slot.warning || (t.stale?'Review changes':'Script ready'):'No script yet',
           t.has_script?slot.label:''],
         sub:[state.changeLabels?.[t.ref]||"",t.status,progress(t)],search:[t.title_ja,...t.jobs.map(j=>jobNumber(j.id))]}));
@@ -557,7 +581,7 @@
         if(t.completed&&!primary)continue;
         const change=state.changeLabels?.[t.ref];
         const drafts=t.jobs.reduce((n,j)=>n+(j.draft_count||0),0);
-        rows.push({key:'work-ticket-'+t.ref,ref:t.ref,title:t.title_en||t.title_ja||t.ref,task:primary,
+        rows.push({key:'work-ticket-'+t.ref,ref:t.ref,priority:t.priority,title:t.title_en||t.title_ja||t.ref,task:primary,
           meta:[t.ref,primary?jobStates[primary.state]:'Tracking',t.status,drafts?drafts+(drafts===1?' draft':' drafts'):''],
           sub:[change,primary?.action_today?'Due today':'',primary?.title,progress(t)],
           search:[t.title_ja,t.priority,...t.jobs.map(j=>jobNumber(j.id)+' '+j.title)],
@@ -702,7 +726,7 @@
     overview(all,n);
     const meetingList=mode==='meeting'&&filter!=='All tickets';
     $('board').dataset.meetings=String(meetingList);
-    $('newTask').hidden=mode==='meeting'&&$('capture').hidden;
+    $('newTask').hidden=mode==='meeting'&&$('capture').hidden&&!$('title').value.trim();
     const rows=mode==='work'?workRows(all):mode==='week'?weekRows():agenda();
     if(mode==='work'&&filter==='Due today'){
       rows.sort((a,b)=>(a.task.action_date||state.today).localeCompare(b.task.action_date||state.today));
@@ -816,7 +840,7 @@
         activeRequest++;
         invalidatePacket();
         if(!row || row.source!==selected.source){
-          $('drafts').replaceChildren();$('ticketFields').hidden=$('ticketTools').hidden=$('changeSummary').hidden=true;
+          $('drafts').replaceChildren();$('ticketLink').replaceChildren();$('ticketFields').hidden=$('ticketTools').hidden=$('changeSummary').hidden=true;
           $('drafts').hidden=$('workActions').hidden=$('assistant').hidden=true;
           ticketView.clear();
           $('headline').textContent='Source unavailable';
@@ -963,6 +987,8 @@
       event.preventDefault();$('settings').click();
     }else if(!cmd && !input && event.key==='n' && !event.altKey){
       event.preventDefault();capture(true);
+    }else if(!cmd && event.key==='Escape' && !$('capture').hidden){
+      event.preventDefault();capture(false);$('newTask').focus();
     }else if(!input && !cmd && event.key==='Escape' && !$('detail').hidden){
       $('backToList').click();
     }else if(!input && !cmd && ['ArrowDown','ArrowUp'].includes(event.key) && shown.length){
@@ -975,15 +1001,25 @@
   function capture(show){
     $('capture').hidden=!show;
     $('newTask').setAttribute('aria-expanded',String(show));
+    $('newTask').textContent=!show && $('title').value.trim()?'Resume task':'＋ New task';
     if(show)$('title').focus();
   }
-  on('newTask',()=>capture($('capture').hidden));
+  $('newTask').onclick=()=>capture($('capture').hidden);
+  $('cancelTask').onclick=()=>{
+    if($('title').value.trim() && !confirm('Discard this unsaved personal task?'))return;
+    $('title').value='';capture(false);editState();$('newTask').focus();
+  };
   $('search').oninput=()=>{$('board').classList.remove('has-detail');render(true);};
   $('capture').onsubmit=e=>{
     e.preventDefault(); const title=$('title').value;
-    run(e.submitter,async()=>{await api('add',{title});if($('title').value===title)$('title').value='';
+    if(!title.trim()){$('title').focus();return;}
+    run($('addTask'),async()=>{
+      $('cancelTask').disabled=$('title').readOnly=true;
+      try{await api('add',{title});}
+      finally{$('cancelTask').disabled=$('title').readOnly=false;}
+      $('title').value='';
       filter='Open';mode='work';sourceFilter='';$('search').value='';
-      if(!$('title').value)capture(false);
+      capture(false);
       editState();await refresh();});
   };
   on('read',async()=>{if(reviewedView.ids.length){await api('review',reviewedView);await refresh();}});
@@ -991,6 +1027,7 @@
     $('profile').elements.namedItem('role').value=prefs.role;
     for(const id of ['ai','interval','name'])$(id).value=prefs[id];
     // Resolve the former desk alias only when saving an existing profile.
+    $('textSize').value=prefs.textSize||'standard';
     $('theme').value=prefs.theme==='desk'?state.deskTheme||'system':prefs.theme;
     for(const id of ['home','alerts','quiet','share'])$(id).checked=prefs[id];
     suggest();aiHint();
@@ -1006,7 +1043,7 @@
   $('roles').onchange=suggest;
   function profile() {
     return {name:($('name').value||'').trim(),role:role(),interval:Number($('interval').value),ai:$('ai').value,
-      theme:$('theme').value,home:$('home').checked,alerts:$('alerts').checked,quiet:$('quiet').checked,share:$('share').checked};
+      theme:$('theme').value,textSize:$('textSize').value||'standard',home:$('home').checked,alerts:$('alerts').checked,quiet:$('quiet').checked,share:$('share').checked};
   }
   function aiHint(){
     const target=$('ai').value;
@@ -1159,7 +1196,7 @@
         throw error;
       }finally{$('profile').inert=false;}
       initialPrefs='';
-      state.prefs.theme=prefs.theme;$('preferences').close();await refresh();flash('Workspace saved.');
+      state.prefs.theme=prefs.theme;state.prefs.textSize=prefs.textSize;$('preferences').close();await refresh();flash('Workspace saved.');
     });
   };
   $('prep').onclick=async()=>{
@@ -1262,19 +1299,22 @@
   on('goUpdates',()=>showSetting('updatesTitle'));
   on('connections',()=>{syncPanel(false);settings();showSetting('connectionsTitle');});
   document.addEventListener('click',event=>{
+    // Collapse after the click lands so the control under the pointer stays put.
+    if(!$('capture').hidden && !event.target.closest('#capture,#newTask,dialog'))capture(false);
     if(!$('syncStatus').hidden && !event.target.closest('#syncStatus,#health'))syncPanel(false);
   });
   $('dismiss').onclick=closePrefs;
   $('preferences').onclose=()=>{initialPrefs='';stopConnections();theme();editState();if(location.hash)history.replaceState(null,'','/workspace');};
   on('copyProfile',async()=>{
-    const {role,theme,interval,ai,quiet}=profile();
-    await navigator.clipboard.writeText(JSON.stringify({version:1,role,theme:theme==='desk'?state.deskTheme:theme,interval,ai,quiet}));flash('Preferences copied without accounts or keys.');
+    const {role,theme,textSize,interval,ai,quiet}=profile();
+    await navigator.clipboard.writeText(JSON.stringify({version:1,role,textSize,theme:theme==='desk'?state.deskTheme:theme,interval,ai,quiet}));flash('Preferences copied without accounts or keys.');
   });
   on('apply',()=>{
     const p=JSON.parse($('preset').value);
     if(p.version!==1 || !['ce','custom','cdl'].includes(p.role) || ![0,2,5,15,30].includes(p.interval) || typeof p.quiet!=='boolean'
+       || ('textSize' in p && !['small','standard','large'].includes(p.textSize))
        || !['theme','ai'].every(id=>Array.from($(id).options).some(o=>o.value===p[id])))throw Error('Use a valid DANDORI profile.');
-    fillProfile({...profile(),role:p.role,ai:p.ai,theme:p.theme,interval:p.interval,quiet:p.quiet});theme();
+    fillProfile({...profile(),role:p.role,ai:p.ai,theme:p.theme,textSize:p.textSize||$('textSize').value,interval:p.interval,quiet:p.quiet});theme();
     previewPrefs();flash('Preview applied. Review the options before saving.');
   });
   on('backup',async()=>flash('Local backup saved at '+(await api('backup')).path));
@@ -2317,26 +2357,29 @@
     if(summaryOnly)box.append(el('small','No recorded comparison. Showing the latest information.'));
     if(ticket && pane!=='timeline')box.append(button('See timeline',()=>switchTab('timeline')));
   }
-  function ticketHeader(ticket,job){
+  function ticketHeader(ticket){
     const tags=$('ticketTags'), link=$('ticketLink'), review=$('statusReview');
-    tags.replaceChildren();link.replaceChildren();
-    const tag=(label,value,state='')=>{
-      if(!value)return;
-      const chip=el('span',label+value);
-      chip.dataset.state=state;
+    const facts=$('ticketFacts');
+    tags.replaceChildren();facts.replaceChildren();link.replaceChildren();
+    ticketView.link(link,ticket.asana_url,'Open in Asana');
+    // The job state already appears next to the job number in the header.
+    if(ticket.priority)tags.append(priorityChip(ticket.priority,priorityLevel(ticket.priority)));
+    if(link.children.length || ticket.status || ticket.completed){
+      const chip=el('span','Asana: '+(ticket.completed?'Completed':ticket.status||'No status'));
+      if(ticket.completed)chip.dataset.state='done';
       tags.append(chip);
-    };
-    if(job)tag('',jobStates[job.state]||job.state,job.state);
-    const hasLink=ticketView.link(link,ticket.asana_url,'Open in Asana');
-    if(hasLink || ticket.status || ticket.completed)
-      tag('Asana: ',ticket.completed?'Completed':ticket.status||'No status',ticket.completed?'done':'');
-    tag('Priority: ',ticket.priority);
-    if(ticket.section!==ticket.status)tag('Section: ',ticket.section);
-    tag('Assignee: ',ticket.assignee);
-    if(ticket.due_on)tag('Due: ',targetDate(ticket.due_on));
+    }
+    if(ticket.section && ticket.section!==ticket.status && ticket.section!==ticket.priority){
+      const section=el('span',ticket.section,'ticketSection');
+      section.title='Section: '+ticket.section;
+      section.setAttribute('aria-label',section.title);
+      tags.append(section);
+    }
+    if(ticket.assignee)facts.append(el('span','Assignee: '+ticket.assignee));
+    if(ticket.due_on)facts.append(el('span','Due: '+targetDate(ticket.due_on)));
     review.hidden=!ticket.status_target || !desk.board;
     review.textContent=review.hidden?'':'Change Asana status to '+ticket.status_target+'…';
-    $('ticketFields').hidden=!tags.children.length && !hasLink && review.hidden;
+    $('ticketFields').hidden=!tags.children.length && !facts.children.length && review.hidden;
   }
   async function choose(key,explicit,compare=false){
     const row=shown.find(r=>r.key===key);
@@ -2363,7 +2406,7 @@
     const recordChanged=existing&&(selected.edit!==item.edit||selected.revision!==item.revision);
     if(recordChanged && retain && !compare){
       $('outdated').hidden=false;
-      $('ticketFields').hidden=$('ticketTools').hidden=$('changeSummary').hidden=true;
+      $('ticketLink').replaceChildren();$('ticketFields').hidden=$('ticketTools').hidden=$('changeSummary').hidden=true;
       $('workActions').hidden=$('drafts').hidden=$('transfer').hidden=true;
       ticketView.clear();++activeRequest;return;
     }
@@ -2402,10 +2445,10 @@
     $('outdated').hidden=true;
     $('headline').textContent=row.title;
     $('origin').dataset.state=statusOf(row);
-    $('origin').textContent=row.meta.filter(Boolean).join(' · ');
+    $('origin').textContent=row.meta.filter((v,i)=>v && !(row.key.startsWith('work-ticket-') && i===2)).join(' · ');
     $('hint').hidden=true;$('detail').hidden=false;
     $('privateNote').hidden=!item;
-    $('ticketFields').hidden=$('ticketTools').hidden=true;
+    $('ticketLink').replaceChildren();$('ticketFields').hidden=$('ticketTools').hidden=true;
     showChanges(info);
     $('workActions').hidden=!row.job || !desk?.board || pane!=='overview';
     if(row.job){
@@ -2423,7 +2466,7 @@
         calendarReady:weekPage?.calendar&&!state.calendarBehind,revision:desk.revision,
         onTicket:(ticket,job)=>{
           if(request!==selectionRequest || ticket.ref!==row.ref)return;
-          ticketHeader(ticket,job);
+          ticketHeader(ticket);
           showChanges(info,ticket);
           $('ticketTools').hidden=!desk.board;
           // My Work opens a ticket without selecting a child job. On a specific
