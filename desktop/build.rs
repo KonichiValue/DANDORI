@@ -37,29 +37,28 @@ fn main() {
         build_themes();
         if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
             use std::{env, path::PathBuf, process::Command};
-            println!("cargo:rerun-if-changed=src/updates.m");
-            let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("updates.o");
+
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
             let arch = if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
                 "arm64"
             } else {
                 "x86_64"
             };
-            assert!(Command::new("/usr/bin/clang")
-                .args([
-                    "-arch",
-                    arch,
-                    "-fobjc-arc",
-                    "-Wall",
-                    "-Werror",
-                    "-c",
-                    "src/updates.m",
-                    "-o"
-                ])
-                .arg(&obj)
-                .status()
-                .unwrap()
-                .success());
-            println!("cargo:rustc-link-arg={}", obj.display());
+            for name in ["updates", "confirm"] {
+                let source = format!("src/{name}.m");
+                let obj = out.join(format!("{name}.o"));
+                println!("cargo:rerun-if-changed={source}");
+                assert!(Command::new("/usr/bin/clang")
+                    .args(["-arch", arch, "-fobjc-arc", "-Wall", "-Werror", "-c"])
+                    .arg(source)
+                    .arg("-o")
+                    .arg(&obj)
+                    .status()
+                    .unwrap()
+                    .success());
+                println!("cargo:rustc-link-arg={}", obj.display());
+            }
+            println!("cargo:rustc-link-lib=framework=WebKit");
             println!("cargo:rustc-link-lib=framework=AppKit");
         }
         tauri_build::build()

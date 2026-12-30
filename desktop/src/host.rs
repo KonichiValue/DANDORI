@@ -223,7 +223,17 @@ pub fn run(path: &Path, fixture: bool) -> Result<(), &'static str> {
                     false
                 });
             }
-            view.build()?;
+            let _desk = view.build()?;
+            #[cfg(target_os = "macos")]
+            if let Some(port) = port {
+                _desk.with_webview(move |webview| {
+                    unsafe extern "C" {
+                        fn ddn_enable_confirm(view: *mut std::ffi::c_void, port: u16);
+                    }
+                    // Tauri supplies the live WKWebView on the main thread.
+                    unsafe { ddn_enable_confirm(webview.inner(), port) };
+                })?;
+            }
             Ok(())
         })
         .build(context)

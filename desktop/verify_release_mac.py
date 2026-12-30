@@ -2,11 +2,25 @@
 import copy
 from pathlib import Path
 import plistlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import release_mac as mac
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires WebKit")
+class NativeConfirmation(unittest.TestCase):
+    def test_window_delegate(self):
+        source = Path(__file__).resolve().parents[1] / "tests" / "confirm_mac.m"
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "confirm-test"
+            subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-Wall", "-Werror",
+                            "-framework", "AppKit", "-framework", "WebKit",
+                            source, "-o", binary], check=True)
+            subprocess.run([binary], check=True)
 
 
 class Downloads(unittest.TestCase):
