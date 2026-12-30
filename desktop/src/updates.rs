@@ -3,7 +3,7 @@
 use tauri::{AppHandle, Manager};
 static HOST: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 unsafe extern "C" {
-    fn ddn_start(attached: i32, callback: extern "C" fn()) -> i32;
+    fn ddn_start(attached: i32, callback: extern "C" fn(), offer: extern "C" fn()) -> i32;
     fn ddn_control(action: i32) -> i32;
     fn ddn_stopped() -> i32;
 }
@@ -13,7 +13,7 @@ pub fn start(handle: AppHandle, attached: bool) -> bool {
     if HOST.set(handle).is_err() {
         return false;
     }
-    unsafe { ddn_start(i32::from(attached), request_stop) == 1 }
+    unsafe { ddn_start(i32::from(attached), request_stop, offer_update) == 1 }
 }
 
 // Only query AppKit on the main event loop. The owner must have stopped
@@ -54,6 +54,12 @@ pub fn control(handle: &AppHandle, path: &str) -> bool {
         }
     });
     true
+}
+
+extern "C" fn offer_update() {
+    if let Some(handle) = HOST.get() {
+        control(handle, "/_updates/status");
+    }
 }
 
 extern "C" fn request_stop() {

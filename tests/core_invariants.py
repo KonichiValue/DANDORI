@@ -861,7 +861,12 @@ def _check_serve_decomposition_and_flock() -> list[str]:
         lock_file = tmp / "state" / "refresh.lock"
         tmp_dir = tmp / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        stale_marker = tmp_dir / "keep-during-contend.json"
+        stale_marker = tmp_dir / "patch.json"
+        agent_dir = tmp / "agent"
+        other_marker = agent_dir / "tmp" / "patch.json"
+        other_marker.parent.mkdir(parents=True)
+        other_marker.write_text("{}", encoding="utf-8")
+        seen_file = lock_file.parent / "scout-seen.json"
         stale_marker.write_text("{}", encoding="utf-8")
 
         entered_preflight = threading.Event()
@@ -889,6 +894,10 @@ def _check_serve_decomposition_and_flock() -> list[str]:
             mock.patch.object(serve, "LOCK", lock_file),
             mock.patch.object(serve_agent, "LOCK", lock_file),
             mock.patch.object(settings, "TMP_DIR", tmp_dir),
+            mock.patch.object(settings, "agent_directory", return_value=agent_dir),
+            mock.patch.object(serve, "BOARD", lock_file.parent / "board.json"),
+            mock.patch.object(scout, "SEEN", seen_file),
+            mock.patch.object(scout, "_seen_cache", None),
             mock.patch.object(agent, "pick", return_value=FakeRunner()),
             mock.patch.object(serve_agent, "blockers", return_value=(["account"], "locked")),
             mock.patch.object(serve_agent, "set_job", side_effect=capture_set_job),
@@ -900,12 +909,17 @@ def _check_serve_decomposition_and_flock() -> list[str]:
             else:
                 if not serve.lock_held():
                     bad.append("lock_held() returned False while first run_agent held pre-flight flock")
-                # Recreate marker to ensure second contending run_agent does NOT unlink tmp files before lock
+                if stale_marker.exists() or other_marker.exists():
+                    bad.append("pre-flight failed to clear both isolated patch files")
+                if not scout.load_seen().get("last_full_attempt_at"):
+                    bad.append("pre-flight did not record its attempt in the isolated workspace")
+                # Only the holder of the lock may clean either staging directory.
+                other_marker.write_text("{}", encoding="utf-8")
                 stale_marker.write_text("{}", encoding="utf-8")
                 t2 = threading.Thread(target=serve.run_agent, args=("refresh",))
                 t2.start()
                 t2.join(timeout=3.0)
-                if not stale_marker.exists():
+                if not stale_marker.exists() or not other_marker.exists():
                     bad.append("second run_agent touched tmp/*.json before acquiring flock")
                 if preflight_calls != 1:
                     bad.append(f"second run_agent entered pre-flight while flock was held (calls={preflight_calls})")
@@ -958,6 +972,8 @@ def _check_serve_decomposition_and_flock() -> list[str]:
             mock.patch.object(serve_asks, "BOARD", board_path),
             mock.patch.object(B, "BOARD", board_path),
             mock.patch.object(B, "LOCKFILE", board_lock),
+            mock.patch.multiple(keep, BOARD=board_path, HISTORY=board_path.parent / "history"),
+            mock.patch.object(settings, "STATE_DIR", board_path.parent),
             mock.patch.object(settings, "OUTPUT_DIR", out_dir),
             mock.patch.object(notify, "sync_reminders_bg", lambda: None),
         ):
@@ -992,6 +1008,9 @@ def _check_serve_decomposition_and_flock() -> list[str]:
             after = B.load(board_path, track_base=False)
             if after["tickets"][0]["items"][0].get("state") != "done":
                 bad.append("in-process act_on did not update item 9 to done")
+            backups = list(keep.HISTORY.glob("board-*-tick-*.json"))
+            if len(backups) != 1 or json.loads(backups[0].read_bytes())["tickets"][0]["id"] != "t1":
+                bad.append("act_on did not preserve the temporary board in its own history")
             if serve.forget_ask("a1") != 1 or serve.load_asks() != []:
                 bad.append("forget_ask() did not invalidate asks cache")
             serve.invalidate_asks_cache()

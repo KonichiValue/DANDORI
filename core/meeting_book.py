@@ -28,6 +28,37 @@ def _clock(day, at, minutes):
         return None, None
 
 
+def weekly_work(data, today):
+    """Current user jobs only. Never persist the live huddle supplement."""
+    monday = today - timedelta(days=today.weekday())
+    groups = {"active": [], "waiting": [], "finished": []}
+    for ticket in view._rows(data.get("tickets")):
+        for job in view._rows(ticket.get("items")):
+            title = view._text(job.get("title")).strip()
+            if not title:
+                continue
+            state = view.board.job_state(job)
+            row = dict(ref=view._text(ticket.get("ref")), title=title)
+            if state in ("done", "sent"):
+                day = view._text(job.get("closed_at"))[:10]
+                if monday.isoformat() <= day <= today.isoformat():
+                    try:
+                        datetime.strptime(day, "%Y-%m-%d")
+                    except ValueError:
+                        continue
+                    groups["finished"].append(dict(row, day=day))
+            elif state in ("waiting", "hold"):
+                wait = view._obj(job.get("waits_on"))
+                hold = view._obj(job.get("hold"))
+                groups["waiting"].append(dict(row, who=view._text(wait.get("who")) if state == "waiting" else "",
+                                               why=view._text(hold.get("why")) if state == "hold" else ""))
+            elif state == "todo":
+                groups["active"].append(dict(row, due=view._text(job.get("due_by"))))
+    groups["active"].sort(key=lambda r: r["due"] or "9999")
+    groups["finished"].sort(key=lambda r: r["day"], reverse=True)
+    return dict(groups, since=monday.isoformat(), through=today.isoformat())
+
+
 def project(data, today):
     """One prepared slot per card. Never copy one session's lines to another."""
     index = view.project(data, None, today)
@@ -55,6 +86,7 @@ def project(data, today):
             continue
         prep = view._prep(ticket["prep"])
         lines.append(dict(view._pick(idx, "ref title_en title_ja stale order"),
+                          status=idx.get("status"), gist=prep.get("gist"),
                           blocks=prep["script"], questions=prep["open_questions"],
                           answers=prep["explainer"]["if_asked"] + prep["pushback"]))
     lines.sort(key=lambda t: t["order"] if type(t.get("order")) is int else float("inf"))
@@ -128,6 +160,19 @@ def _sync(store, stamp, now):
         raise ValueError("Meeting archive is too large.")
     if encoded != raw and (raw or keep):
         io_util.atomic_write_bytes(path, encoded)
+    # Job titles belong only in this local, live view. Attach them after
+    # serializing the archive so historical sessions never acquire new work.
+    if data.get("tickets"):
+        weekly = weekly_work(data, now.date())
+        coming = [c for c in cards.values() if c["kind"] == "huddle" and c.get("detail")
+                  and c.get("end") and c["end"] > now.timestamp()]
+        for card in coming:
+            card["detail"]["weekly"] = weekly
+        if not coming and any(weekly[k] for k in ("active", "waiting", "finished")):
+            ident = digest(["weekly", weekly["since"]])[:24]
+            cards[ident] = dict(id=ident, kind="huddle", title="My week · Huddle prep",
+                                start=None, end=None, at="", date="", warning="", lines=[],
+                                detail=dict(kind="huddle", weekly=weekly, live_only=True))
     _last = (key, cards)
     return cards
 

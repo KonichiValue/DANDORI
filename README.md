@@ -8,7 +8,7 @@
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
-Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **↗ AI brief…** to review context for another assistant. Both follow ticket updates while you work.
+Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **Share with [app]…** to review context for another assistant. Both follow ticket updates while you work.
 
 *The screenshots follow a fictional library book drive. Start with job #48, confirm the collection with the driver and take the update into the morning meeting.*
 
@@ -94,7 +94,7 @@ In the example, job #48 has three steps. Check off the box count, choose **View 
 
 **Mark done** closes the job on the delivery board. **Private notes → Archive** hides the item in Today and leaves the delivery job open. If a newer edit arrives while you’re writing, keep your draft, choose **See latest** and compare before saving. Use **Undo** when offered.
 
-Choose **Today → My Work** for one card per active ticket on the connected board. Due actions come first, followed by recently changed tickets. **Tracking** keeps tickets with no open action in view. A completed ticket stays visible while you have unfinished work on it. Open a card for the full checklist, timeline, milestones or **AI brief…**.
+Choose **Today → My Work** for one card per active ticket on the connected board. Due actions come first, followed by recently changed tickets. **Tracking** keeps tickets with no open action in view. A completed ticket stays visible while you have unfinished work on it. Open a card for the full checklist, timeline, milestones or **Share with [app]…**.
 
 ### Edit and review without leaving Today
 
@@ -106,6 +106,10 @@ Choose **Today → My Work** for one card per active ticket on the connected boa
 - **Settings → Connections → View sync coverage** lists the sources and scan schedule. **Edit delivery setup** opens the configuration form.
 
 ## Meeting scripts
+
+The ticket reader separates the current status, words to say and questions to ask. Expand **If asked** for follow-up answers. Copying a script includes only the prepared lines.
+
+**My week · Huddle prep** groups open actions, waiting items and work completed since Monday. When a team huddle is scheduled, look inside that meeting for this summary. Historical meeting copies exclude the live work list.
 
 ### Pick a meeting
 
@@ -192,7 +196,7 @@ A call can finish before its transcript arrives. If the notes are still pending,
 
 - **Choose a model.** Auto uses the default from Claude Code. The picker reads local model aliases, the workspace model and any additional IDs in Claude Code’s `availableModels` when a conversation opens. Changes to these settings work without an app update. Your provider controls which models are available. Scheduled refreshes keep their own settings.
 - **Ask about an item.** Choose an assistant in Settings. On a supported record, enter a question and choose **Review evidence**. Check the text and source before copying or asking Claude Code. Private notes stay out of the item preview.
-- **AI brief…** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **Copy only** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Edit or share draft → AI brief for draft…**.
+- **Share with [app]…** Open a delivery job in Today or a ticket under Meeting scripts. The button is available even with **Copy only** selected. With that setting, the dialog starts on **Copy only**. For a reply, choose **Edit or share draft → AI brief for draft…**.
 - **Choose the context.** Use **Selected job** for one task, **Ticket and open jobs** for related open work, **Meeting script** for speaking lines or **Selected draft** for a specific reply. Only relevant choices are enabled. Review the text and remove anything unnecessary. Choose **Draft my next reply** to check who owes an answer or **Prepare a spoken update** for two sentences you can say in a meeting. The brief flags possible Slack replies for the selected ticket without including the private messages or their links. Untouched ticket and job previews follow board changes automatically. Choose **Load latest** after editing to keep your earlier text for comparison. Reopen a numbered draft after a board change to confirm the right message.
 - **Choose the destination.** Select **Grok Build / Cursor**, **Claude Desktop**, **Claude Code · Terminal** or **Codex**, then use **Open in…**. DANDORI saves the reviewed text in a private local file and gives the app instructions to read it. If opening fails, copy the brief or the file instructions. For **ChatGPT**, copy the text, open ChatGPT and paste it into a new chat. Your choice here leaves the default assistant unchanged.
 - **Confirm delivery.** Check the prompt in the receiving app before sending. Grok Build may ask you to choose **Create Chat** and then **Send**. Codex may leave the prompt in a new draft. If Claude Desktop asks to trust the project and you only want to share the reviewed text, cancel, choose **Copy brief** and paste it into a new chat. Opening an app alone does not confirm it read the brief.
@@ -203,12 +207,16 @@ Drafts stay drafts until you post them in the intended service. **Mark as posted
 
 Keep client folders, connector credentials, screenshots of live work, exports and backups out of Git. Report issues with fictional records or redacted examples. Never put access tokens or client secrets in a connection profile, issue or tool argument.
 
+## Appearance
+
+Choose **Match system**, **Light** or **Dark** at the top of Settings. Colors, artwork and seasonal themes follow, including **Year of the Sheep · 2027**. Completion effects follow your system’s reduced motion preference.
+
 ## Updates and backups
 
 | Situation | How to handle it |
 | --- | --- |
 | Signed standalone Mac app | In **Settings → App updates**, enable **Check automatically** or choose **Check for updates**. Review the release and save any open drafts before restarting. |
-| Registered Mac service | On compatible signed builds from 2.0.8, use **Settings → App updates → Update and restart** when a release is offered. This verifies the signed download and matching background service, waits for edits and sync, and restarts the registered service. Older builds, changes to local service code and layout migrations require the [managed upgrade procedure](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release). |
+| Registered Mac service | From 2.1.0, choose **Update and restart** in the header when a release is offered. On 2.0.8 and 2.0.9, use **Settings → App updates → Update and restart**. This verifies the signed download and matching background service, waits for edits and sync, and restarts the registered service. Older builds, changes to local service code and layout migrations require the [managed upgrade procedure](packaging/RELEASE.md#switch-a-managed-mac-to-the-signed-release). |
 | Development or preview build | Check the mode shown in Settings. A build without a signed feed requires manual replacement. |
 | Local recovery | Choose **Settings → Back up locally**. Keep the backup private. A recovery copy and a portable export serve different purposes. |
 

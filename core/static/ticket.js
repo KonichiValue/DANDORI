@@ -425,6 +425,21 @@
       }
       parent.append(group);
     }
+    function cue(parent,label,value){
+      if(!text(value))return;
+      const panel=el('div','tk-cue');
+      panel.append(el('b','tk-label',label));
+      line(panel,plain(value));
+      parent.append(panel);
+    }
+    function asks(parent,questions){
+      if(!rows(questions).length)return;
+      const part=section(parent,'Questions to ask');
+      for(const q of questions){
+        if(q.who)meta(part,q.who);
+        bilingual(part,q.ja_ruby,q.en);
+      }
+    }
     function speaking(parent,ticket,script,sessions) {
       const slot = meetingSlot(script,sessions);
       const prep = ticket.prep || {}, blocks = rows(prep.script);
@@ -434,6 +449,9 @@
         if (slot.warning) line(parent,join([slot.warning,slot.room?.reason]),'tk-alert');
       }
       meta(parent,prep.estimate);
+      cue(parent,'Status',ticket.completed?'Completed':ticket.status);
+      if(!ticket.stale)cue(parent,'Latest update',prep.gist);
+      if(blocks.length)line(parent,'What to say','tk-label');
       if (ticket.stale) {
         line(parent,'This script may be out of date. Check the timeline before speaking.','tk-alert');
       }
@@ -465,14 +483,7 @@
         part.append(title);
         for (const l of spoken) bilingual(part,l.ja_ruby,l.en);
       }
-      const questions = rows(prep.open_questions);
-      if (questions.length) {
-        const part = section(parent,'Questions to ask');
-        for (const q of questions) {
-          if (q.who) meta(part,q.who);
-          bilingual(part,q.ja_ruby,q.en);
-        }
-      }
+      asks(parent,prep.open_questions);
       const answers = rows(prep.explainer?.if_asked).concat(rows(prep.pushback));
       if (answers.length) {
         const part = section(parent,'If asked');
@@ -613,6 +624,26 @@
         return;
       }
       meta(parent,'Internal team only',date(room.for_date),room.at);
+      const week=room.archive?null:room.weekly;
+      if(week){
+        meta(parent,'Week so far',date(week.since),date(week.through));
+        const show=(label,items,empty)=>{
+          const group=section(parent,label+' · '+items.length);
+          if(!items.length)meta(group,empty);
+          for(const item of items){
+            const entry=el('div','tk-entry');
+            if(ticketsByRef.has(item.ref))entry.append(button(item.ref,()=>selectTicket(item.ref,'overview'),'tk-go'));
+            line(entry,item.title,'tk-emphasis');
+            meta(entry,item.who&&'Waiting on '+item.who,item.why,due('Due',item.due),date(item.day));
+            group.append(entry);
+          }
+        };
+        show('My work',week.active,'No open actions recorded.');
+        show('Waiting or on hold',week.waiting,'No waiting items recorded.');
+        if(room.live_only)meta(parent,'No separate blocker report prepared.');
+        show('Completed this week',week.finished,'No completions recorded this week.');
+        if(room.live_only)return;
+      }
       if(room.stale&&!room.archive)line(parent,'Review the latest milestone updates before speaking.','tk-alert');
       function copyLine(row,value){
         line(row,value);
@@ -621,7 +652,7 @@
           flash('Copied');
         }));
       }
-      const milestones=section(parent,'Milestones');
+      const milestones=fold(parent,'Milestones','milestones');
       for(const m of rows(room.milestones)){
         const row=el('div','tk-entry');
         line(row,m.name||m.name_ja||m.id,'tk-emphasis');
@@ -775,16 +806,19 @@
           heading.append(button('Ticket ↗',()=>selectTicket(entry.ref,'overview'),'tk-go'));
         }
         sectionEl.append(heading);
+        cue(sectionEl,'Status',entry.status);
+        if(!entry.stale)cue(sectionEl,'Latest update',entry.gist);
         if(entry.stale&&!archive)line(sectionEl,'Review changes before speaking','tk-alert');
         const notes=entry.stale&&!archive?fold(sectionEl,'Show earlier script','review-'+i):sectionEl;
-        for(const [k,block] of rows(entry.blocks).entries()){
+        if(rows(entry.blocks).length)line(notes,'What to say','tk-label');
+        for(const block of rows(entry.blocks)){
           const spoken=rows(block.lines);
           if(entry.blocks.length>1)bilingual(notes,block.heading,block.heading_en);
           for(const value of spoken)bilingual(notes,value.ja_ruby,value.en);
         }
-        if(rows(entry.questions).length||rows(entry.answers).length){
-          const extra=fold(notes,'Questions & answers','qa-'+i);
-          for(const q of rows(entry.questions))bilingual(extra,q.ja_ruby,q.en);
+        asks(notes,entry.questions);
+        if(rows(entry.answers).length){
+          const extra=fold(notes,'If asked','qa-'+i);
           for(const a of rows(entry.answers)){
             line(extra,a.q||a.they_say,'tk-emphasis');
             bilingual(extra,a.say_ja,a.a||a.say_en);
@@ -792,7 +826,7 @@
         }
         const actions=el('div','run-actions');
         if(!locked&&entry.ref&&ticketsByRef.has(entry.ref)&&onHandoff)
-          actions.append(button('AI brief for ticket…',()=>onHandoff(entry.ref,revision,meeting.kind),'tk-go'));
+          actions.append(button('Share ticket with AI…',()=>onHandoff(entry.ref,revision,meeting.kind),'tk-go'));
         if(!locked&&!entry.stale&&window.navigator?.clipboard?.writeText)
           actions.append(button('Copy script',async()=>{
             const words=rows(entry.blocks).flatMap(block=>rows(block.lines))

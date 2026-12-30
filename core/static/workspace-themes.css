@@ -96,3 +96,21 @@
 @media(forced-colors:active){
   :root[data-theme] body::before,:root[data-theme] .logo::after,:root[data-theme] .landscape{display:none}
 }
+
+/* New Year print. The wool and the hills share a single inline drawing. */
+:root[data-theme=sheep]{
+  --bg:#f7efdc;--paper:#fffdf7;--fg:#233b34;--line:#ded8c5;--tint:#f9e5d9;
+  --muted:#52665c;--accent:#9d3921;--bar:#173e37;--on-bar:#fff7df;
+  --good:#a5eac4;--primary:#215747;--accent-line:#cc9941;--focus:#ac481e;
+  --shadow:0 3px 10px #73552909;
+}
+.sheep-print{display:none}
+[data-theme=sheep] .sheep-print{display:block;position:absolute;right:0;bottom:0;height:100%;
+  max-width:42%;z-index:-1;pointer-events:none}
+[data-theme=sheep] .theme-sample{background:#f7efdc}
+[data-theme=sheep] .theme-sample span{max-width:58%}
+[data-theme=sheep] #board>.intro{padding:8px 10px;min-height:92px;
+  background:linear-gradient(105deg,#fffcf4,#f9eacc);border:1px solid var(--line);border-radius:16px;overflow:hidden}
+@media screen and (max-width:700px){
+  [data-theme=sheep] #board>.intro .sheep-print{opacity:.34}
+}

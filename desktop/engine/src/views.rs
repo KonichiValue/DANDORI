@@ -52,6 +52,7 @@ pub(super) fn validate(data: &Value) -> Result<()> {
                     | "ai"
                     | "sakura"
                     | "christmas"
+                    | "sheep"
                     | "koke"
                     | "sumi"
                     | "yoru"

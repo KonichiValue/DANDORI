@@ -309,6 +309,25 @@ class Workspace(unittest.TestCase):
                 self.assertEqual(serve_ai.open_in_ai(dict(request, target="cursor", reviewed="approved"))[0], 409)
             launch.assert_not_called()
 
+    def test_weekly_huddle_uses_current_states_and_local_week(self):
+        import meeting_book
+        day = meeting_book.datetime(2027, 1, 1).date()
+        data = {"tickets": [{"ref": "One", "items": [
+            dict(title="Call", state="todo", due_by="2027-01-04", note="private"),
+            dict(title="Review", state="waiting", waits_on={"who": "Owner"}),
+            dict(title="Ship", state="sent", closed_at="2026-12-28T00:01:00+09:00"),
+            dict(title="Past", state="done", closed_at="2026-12-27T23:59:59+09:00"),
+            dict(title="Opened again", state="todo", closed_at="2026-12-31"),
+            dict(title="Cancelled", state="dropped", closed_at="2026-12-31"),
+        ]}]}
+        weekly = meeting_book.weekly_work(data, day)
+        self.assertEqual(weekly["since"], "2026-12-28")
+        self.assertEqual([x["title"] for x in weekly["finished"]], ["Ship"])
+        self.assertEqual(weekly["waiting"][0]["who"], "Owner")
+        self.assertEqual([x["title"] for x in weekly["active"]], ["Call", "Opened again"])
+        self.assertNotIn("private", str(weekly))
+        self.s.configure(dict(DEFAULTS, theme="sheep"), 1, 0)
+
     def test_meeting_history_follows_verified_script_only(self):
         from datetime import datetime, timedelta
         import meeting_book

@@ -18,7 +18,7 @@ import io_util
 DEFAULTS = {"role": "custom", "ai": "off", "interval": 5, "alerts": False,
             "home": True, "theme": "system", "name": "", "quiet": True, "share": False}
 DESK_THEMES = ("plain", "kraken", "ukiyoe", "ai", "sakura", "christmas", "koke", "sumi", "yoru")
-THEMES = ("system", "light", "dark", "desk", *DESK_THEMES)
+THEMES = ("system", "light", "dark", "sheep", "desk", *DESK_THEMES)
 ROLES = ("cdl", "ce", "custom")
 ASSISTANTS = ("off", "claude-desktop", "claude-code", "codex", "cursor", "grok-build", "chatgpt")
 SCHEMA = """

@@ -21,6 +21,7 @@
 <button id="meetingMode" aria-pressed="false" hidden>Meeting scripts</button>
 <button id="milestoneMode" aria-pressed="false" hidden>Milestones</button></div>
 
+<button id="quickUpdate" class="primary" hidden>Update and restart</button>
 <button id="health" title="Sync status" aria-controls="syncStatus" aria-expanded="false">Local workspace</button>
 <button id="settings" type="button" aria-label="Settings" title="Settings (,)"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.3"/><path d="M13.4 9.6a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg></button></nav></header>
 <div class="statusbar" id="syncStatus" hidden><div id="coverage"></div><section class="pulse" id="pulse" aria-label="Workspace overview">
@@ -36,6 +37,23 @@
 <div id="problem" hidden role="alert"></div>
 <section id="board" hidden>
 <div class="intro">
+<svg class="sheep-print" aria-hidden="true" viewBox="0 0 280 100">
+<g id="newYearPrint">
+<circle cx="203" cy="49" r="39" fill="#da5537"/>
+<path d="M3 100Q78 47 139 72T280 54V100Z" fill="#8fbaa0"/>
+<path d="M70 100Q115 88 169 87T280 72V100Z" fill="#2f7160"/>
+<g fill="none" stroke="#d69b46" stroke-width="2" stroke-linecap="round">
+<path d="M66 33h50m-39 6h18m-5-12h18m131 8h32m-22 6h17"/>
+<path d="M141 10v12m-6-6h12m102 38v10m-5-5h10"/>
+</g>
+<g stroke="#284940" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round">
+<path fill="#295346" d="M140 64l2 23h6l4-23m28 0 3 23h6l2-23"/>
+<path fill="#fffdf2" d="M126 58c-11-6-7-17 3-18-1-12 12-20 23-15 7-11 23-9 28 1 14-6 29 6 24 19 9 10 3 25-9 26-4 10-19 12-27 5-9 9-23 7-27-1-12 1-21-7-15-17Z"/>
+<path fill="#fffdf2" d="M197 44q18-13 24-2-5 10-18 9"/>
+<path fill="#f2d4ac" d="M179 44q4-16 20-9l11 21c3 12-21 16-27 3Z"/>
+<path fill="#f3bb62" d="M187 37c-6-17-31-9-25 9 4 11 21 9 20-2-1-8-11-8-11-1 0 3 3 4 5 2"/>
+<path fill="none" d="M193 48q3 4 6 0m3 12 3-1m-69-13q4-7 11-3m6 16q-2 7-9 5"/>
+</g></g></svg>
 <svg class="landscape" aria-hidden="true" viewBox="0 0 600 184" preserveAspectRatio="xMaxYMax slice">
 <circle cx="408" cy="94" r="67" fill="#ec5337"/>
 <g fill="none" stroke="currentColor" stroke-width="1.4" opacity=".34">
@@ -77,7 +95,7 @@
 <section id="changeSummary" aria-label="Update details" hidden></section>
 <div class="line" id="ticketTools" hidden>
 <button id="reviseTicket" aria-haspopup="dialog" title="Ask a question or edit this board with the delivery assistant"><svg viewBox="0 0 24 24" aria-hidden="true" width="18" height="18" fill="currentColor"><path d="M10 2C9 9 8 10 1 12c7 2 8 3 9 10 2-7 3-8 10-10-7-2-8-3-10-10ZM19 0l1.2 3.8L24 5l-3.8 1.2L19 10l-1.2-3.8L14 5l3.8-1.2Z"/></svg>Ask DANDORI</button>
-<button id="jobBrief" aria-haspopup="dialog" title="Preview and copy context or open it in another app"><svg viewBox="0 0 24 24" aria-hidden="true" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6M10 14 21 3m-7 0h7v7"/></svg>AI brief…</button>
+<button id="jobBrief" aria-haspopup="dialog" title="Preview and copy context or open it in another app"><svg viewBox="0 0 24 24" aria-hidden="true" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6M10 14 21 3m-7 0h7v7"/></svg><span id="briefLabel">Share with AI…</span></button>
 <button id="jumpDraft" hidden></button>
 </div>
 <div id="detailTabs" role="group" aria-label="Ticket details" hidden></div>
@@ -129,7 +147,7 @@
 <div class="line"><p id="revisionNotice" role="status"></p><button id="undoRevision" hidden>Undo edit</button></div>
 </dialog>
 <dialog id="briefDialog" aria-labelledby="briefTitle">
-<div class="line"><h2 id="briefTitle">AI brief</h2><button id="closeBrief">Close</button></div>
+<div class="line"><h2 id="briefTitle">Share with AI</h2><button id="closeBrief">Close</button></div>
 <p id="briefScope"></p>
 <div class="pair"><label>Destination<select id="handoffTarget">
 <option value="copy-brief">Copy only</option><option value="grok-build">Grok Build / Cursor</option>
@@ -159,14 +177,18 @@
 <p id="orderHelp" class="muted">Drag tabs to reorder them. You can also focus a tab and press Option + ← or →.</p>
 <p id="explain">Choose a starting point. You can change everything later.</p>
 <form id="profile">
-<div class="theme-choice"><label>Theme<select id="theme"><option value="desk" id="followDesk">Follow delivery desk</option><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option><option value="plain">Plain</option><option value="kraken">Kraken</option><option value="ukiyoe">Ukiyo-e</option><option value="ai">Ai 藍</option><option value="sakura">Sakura 桜</option><option value="christmas">Christmas</option><option value="koke">Koke 苔</option><option value="sumi">Sumi 墨</option><option value="yoru">Yoru 夜</option></select></label>
-<div class="intro theme-sample" aria-hidden="true"><span id="themeName"></span></div></div>
+<div class="theme-choice"><label>Theme<select id="theme"><optgroup label="Appearance">
+<option value="system">Match system</option><option value="light">Light</option><option value="dark">Dark</option></optgroup>
+<optgroup label="Colors"><option value="plain">Classic</option><option value="ai">Indigo</option><option value="koke">Moss</option><option value="yoru">Midnight</option><option value="sumi">Ink</option></optgroup>
+<optgroup label="Artwork"><option value="kraken">Kraken</option><option value="sakura">Cherry Blossom</option><option value="ukiyoe">Ukiyo-e</option></optgroup>
+<optgroup label="Seasonal"><option value="sheep">Year of the Sheep · 2027</option><option value="christmas">Christmas</option></optgroup></select></label>
+<div class="intro theme-sample" aria-hidden="true"><span id="themeName"></span><svg class="sheep-print" viewBox="0 0 280 100"><use href="#newYearPrint"/></svg></div></div>
 <fieldset id="roles"><legend>What do you do?</legend>
 <label><input type="radio" name="role" value="cdl"><b>Delivery</b><span>Commitments &amp; replies</span></label>
 <label><input type="radio" name="role" value="ce"><b>Engineering</b><span>Issues &amp; reviews</span></label>
 <label><input type="radio" name="role" value="custom"><b>Custom</b><span>Start with tasks</span></label></fieldset>
 <div class="pair"><label>Your name <input id="name" maxlength="80" placeholder="Optional"></label>
-<label>Default app for briefs<select id="ai" aria-describedby="aiHint"><option value="off">Copy only · item AI off</option><option value="claude-code">Claude Code · Terminal</option>
+<label>Share briefs with<select id="ai" aria-describedby="aiHint"><option value="off">Copy only</option><option value="claude-code">Claude Code · Terminal</option>
 <option value="claude-desktop">Claude Desktop</option><option value="chatgpt">ChatGPT</option><option value="codex">Codex</option><option value="grok-build">Grok Build</option><option value="cursor">Cursor</option></select></label></div>
 <p class="muted" id="aiHint">No messages are sent automatically.</p>
 <details id="more"><summary>Sync and privacy</summary>

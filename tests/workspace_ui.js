@@ -280,6 +280,8 @@ async function nativeUpdates(){
   assert.equal(get('managedInstall').hidden,true);
   report(55);
   assert.equal(get('managedInstall').hidden,false);
+  assert.equal(get('quickUpdate').hidden,false);
+  assert.equal(get('update').hidden,true);
   assert.match(get('updateStatus').textContent,/background service together/);
   report(9);
   assert.match(get('updateStatus').textContent,/Restart paused/);

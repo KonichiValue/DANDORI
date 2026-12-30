@@ -141,6 +141,11 @@ post-call Gemini/Notion meeting notes, and wrote only what moved to
      `decisions` / `pushback` only for an onsite or weekly review that uses them;
      place `order` in the room's priority order, e.g. `Top Priority -> Priority -> New -> Other`,
      and include `explainer` on newly added tickets).
+   - The ticket is already on screen. Begin with the latest verified change,
+     never repeat its title. Give one short status in `gist`, then the words to
+     say in `script`. Put a specific outstanding decision or request, who can
+     answer it and bilingual wording in `open_questions`. Leave this empty if
+     no answer is needed. Avoid repeating a question in both places.
    - Use `script: [{heading, heading_en, lines: [{ja_ruby, en}]}]` and stamp
      `built_at` after reviewing the latest event. Flat script blocks lose their lines.
    - If an open item for a newly added ticket card was temporarily created on

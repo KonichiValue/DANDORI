@@ -418,6 +418,7 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
             mock.patch.object(setup_page.setup, "CONFIG", cfg_path),
             mock.patch.object(B, "BOARD", board_path),
             mock.patch.object(B, "LOCKFILE", lock_path),
+            mock.patch.multiple(serve.keep, BOARD=board_path, HISTORY=state_dir / "history"),
             mock.patch.object(serve, "BOARD", board_path),
             mock.patch.object(serve, "ASKS", asks_path),
             mock.patch.object(render, "PREFS", prefs_path),
@@ -591,6 +592,10 @@ def cached_render_and_in_process_tick_hold(desk) -> list[str]:
                             bad.append(f"in-process tick posted did not move to waiting on Alex: {item_posted}")
                         if "Alex" not in pres.get("said", ""):
                             bad.append(f"in-process tick posted toast unexpected: {pres}")
+                backups = list((state_dir / "history").glob("board-*.json"))
+                if not backups or not all(json.loads(p.read_bytes())["tickets"][0]["ref"] == "T-101"
+                                          for p in backups):
+                    bad.append("tick and undo must only back up the isolated test board")
             finally:
                 serve.invalidate_render_cache()
                 render.invalidate_prefs_cache()

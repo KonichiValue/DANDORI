@@ -97,3 +97,7 @@
 }
 @media(max-width:760px){#ticket .runbar{top:0}}
 @media print{#ticket .runbar,#ticket .run-actions{display:none}#ticket .run-ticket{break-inside:avoid}}
+#ticket .tk-cue{background:var(--tint);padding:9px 13px;border-radius:10px;margin:9px 0;line-height:1.4}
+#ticket .tk-cue p{margin:2px 0}
+#ticket .tk-label{font-size:12px;font-weight:720;letter-spacing:.055em;color:var(--accent);text-transform:uppercase}
+#ticket .run-ticket>.tk-label{margin:15px 0 4px}

@@ -36,6 +36,16 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => box.hidden = true, 5800);
   }
+  function celebrate(){
+    const msg=$('message');
+    msg.classList.add('completed');
+    // A new element restarts the animation even for consecutive ticks.
+    const spark=el('span','','success-spark');
+    spark.setAttribute('aria-hidden','true');
+    for(let i=0;i<8;i++)spark.append(el('i'));
+    msg.append(spark);
+    spark.addEventListener('animationend',()=>spark.remove(),{once:true});
+  }
   class RevisionChanged extends Error {}
   class Unreachable extends Error {}
   async function api(action, input={}, url='/api/workspace', retry=true, abort=new AbortController()) {
@@ -817,6 +827,9 @@
       }
     }
     theme();
+    const destination={'claude-code':'Claude Code','claude-desktop':'Claude Desktop',chatgpt:'ChatGPT',
+      codex:'Codex','grok-build':'Grok Build',cursor:'Grok Build / Cursor'}[state.prefs.ai];
+    $('briefLabel').textContent=destination?'Share with '+destination+'…':'Copy AI brief…';
     $('board').hidden=false;
     if(data.reset){
       tabOrders=data.tabOrder||{};
@@ -857,6 +870,9 @@
   }
   async function refresh(){
     if(busy){queued=true;return;}
+    // An explicit refresh supersedes a pending long poll. Its old cursor
+    // must not schedule another fetch or delay the next subscription.
+    watching?.abort();watching=null;
     busy=true;clearTimeout(timer);
     let retryDelay=0;
     try {
@@ -935,7 +951,7 @@
     clearTimeout(timer);clearTimeout(linkTimer);clearTimeout(detailTimer);clearTimeout(authTimer);
     watching?.abort();watching=null;
   });
-  addEventListener('online',wake);
+  addEventListener('online',()=>{if(!busy)return wake();});
   addEventListener('focus',()=>{if(!busy && Date.now()-lastWake>350)return wake();});
   addEventListener('keydown',event=>{
     if(event.isComposing || event.defaultPrevented || document.querySelector('dialog[open]'))return;
@@ -973,7 +989,9 @@
   on('read',async()=>{if(reviewedView.ids.length){await api('review',reviewedView);await refresh();}});
   function fillProfile(prefs) {
     $('profile').elements.namedItem('role').value=prefs.role;
-    for(const id of ['ai','interval','theme','name'])$(id).value=prefs[id];
+    for(const id of ['ai','interval','name'])$(id).value=prefs[id];
+    // Resolve the former desk alias only when saving an existing profile.
+    $('theme').value=prefs.theme==='desk'?state.deskTheme||'system':prefs.theme;
     for(const id of ['home','alerts','quiet','share'])$(id).checked=prefs[id];
     suggest();aiHint();
   }
@@ -994,7 +1012,7 @@
     const target=$('ai').value;
     const hint=target==='off'?'Briefs default to Copy only. Item questions and MCP sharing require an assistant.':
       target==='claude-code'?'Briefs default to Claude Code. You can also ask it about an item after reviewing the evidence. An approved credential is required.':
-      'Preselects the destination in AI brief and labels the copy button for individual items. You can change the destination each time.';
+      'You can change the destination before sharing.';
     $('aiHint').textContent=hint+' Nothing is shared by selecting an app. This does not change the assistant behind Ask DANDORI.';
   }
   $('ai').onchange=aiHint;
@@ -1103,8 +1121,6 @@
     if(pendingPrefs())return;
     if(!state) return;
     revision=state.rev;
-    $('followDesk').disabled=!state.legacy;
-    $('followDesk').hidden=!state.legacy;
     fillProfile(state.rev?state.prefs:{...state.prefs,home:true,role:state.legacy?'cdl':'custom'});
     const onboarding=!state.rev&&!state.legacy;
     initialPrefs=JSON.stringify(profile());
@@ -1113,7 +1129,7 @@
     $('prefsTitle').textContent=onboarding?'Make DANDORI yours':'Workspace settings';
     $('welcome').textContent=onboarding?'Welcome':'DANDORI';
     $('explain').hidden=!onboarding;
-    $('more').open=!onboarding; $('home').disabled=!state.legacy||state.storage==='rust';
+    $('more').open=false; $('home').disabled=!state.legacy||state.storage==='rust';
     $('save').textContent=onboarding?'Start using Today':'Save settings';
     $('targets').hidden=!state.legacy;
     $('targetList').hidden=true;
@@ -1280,6 +1296,7 @@
     const progress=$('managedProgress');
     progress.hidden=false;
     managedBusy=true;
+    $('quickUpdate').disabled=$('managedInstall').disabled=true;
     const phases={starting:'Starting the updater…',downloading:'Downloading the signed release…',
       verifying:'Checking Apple notarization and testing the new app…',waiting:'Waiting for sync and edits to finish…',
       'check-sync':'Waiting for a current sync. Open sync status and check for changes.',
@@ -1323,16 +1340,24 @@
     }catch(e){
       progress.textContent=e.message;
       throw e;
-    }finally{managedBusy=false;}
+    }finally{managedBusy=false;$('quickUpdate').disabled=$('managedInstall').disabled=false;}
   }
   on('managedInstall',runManaged);
+  on('quickUpdate',async()=>{
+    if(hasUpdateEdits())throw Error('Save your work before updating.');
+    settings();
+    $('managedInstall').scrollIntoView({block:'center'});
+    await runManaged();
+  });
   function drawUpdatePanel(u) {
     clearTimeout(updateTimer);
     $('version').textContent=u.version;
     $('autoBox').hidden=$('update').hidden=u.mode!=='sparkle';
     $('autoUpdates').checked=!!u.automatic;
     $('update').disabled=!u.ready;
-    $('managedInstall').hidden=!(nativeUpdater && u.mode==='sparkle' && u.attached && u.found);
+    const offered=nativeUpdater && u.mode==='sparkle' && u.attached && u.found;
+    $('quickUpdate').hidden=$('managedInstall').hidden=!offered;
+    if(offered)$('update').hidden=true;
     $('updateStatus').textContent=({
       windows:'Windows manages background updates when installed through App Installer. Finish your work and reopen the app to use a new version.',
       manual:'This build has no signed update feed. Install the next verified package manually. Your workspace is stored separately.',
@@ -1361,6 +1386,7 @@
       drawUpdatePanel({version:$('version').textContent,mode:'sparkle',ready:f&2,
         automatic:f&4,waiting:f&8,attached:f&16,found:f&32});
     });
+    if(location.hash!=='#updates')nativeAction('status');
     addEventListener('dandori-update-ready',async()=>{
       if(stoppingForUpdate||!state?.desktop||busy||hasUpdateEdits())return;
       stoppingForUpdate=true;
@@ -1783,7 +1809,7 @@
     $('handoffScope').value=initial;
     $('briefGoal').value='';
     brief={ticket:ref,job:draftJob||row.job,number:draft,profile:state.rev,deliveryRevision:boundRevision};
-    $('briefTitle').textContent='AI brief · '+ref;
+    $('briefTitle').textContent='Share with AI · '+ref;
     $('briefScope').textContent='Review the text before sharing. Private Today notes stay here.';
     $('briefDialog').showModal();
     await previewBrief();
@@ -2229,7 +2255,7 @@
         };
         if(d.ja||d.ruby||d.en)actions.append(button('Edit draft',()=>openRevision(slot(),d)));
         actions.append(button('Ask DANDORI to revise',()=>openRevision(slot())));
-        actions.append(button('AI brief for draft…',()=>prepareBrief(d.number,'','','main',slot().job)));
+        actions.append(button('Share draft with AI…',()=>prepareBrief(d.number,'','','main',slot().job)));
         const tools=el('details','');
         tools.append(el('summary','Edit or share draft'),actions);
         entry.append(tools);
@@ -2436,10 +2462,7 @@
       const result=await api('move',{...fields,deliveryRevision:boundRevision,n:job,verb,compact:true},'/api/tick',false);
       if(String(showingJob)===String(job)){$('waitWho').value='';$('waitForm').hidden=true;editState();}
       flash(result.said);
-      if(verb==='done'||verb==='posted'||verb==='sent'){
-        const msg=$('message');
-        msg.classList.add('completed');
-      }
+      if(['done','posted','sent'].includes(verb)||verb==='step'&&!fields.off)celebrate();
       if(result.before){
         const undo=button('Undo',()=>move(job,'undo',{before:result.before}));
         $('message').append(' ',undo);
@@ -2466,7 +2489,7 @@
   };
   async function edit(action){
     if(action!=='note'&&$('note').value!==selected.note&&!confirm('Discard the unsaved changes?'))return;
-    const id=selected.id, note=$('note').value;
+    const id=selected.id, note=$('note').value, archiving=action==='done'&&!selected.done;
     try{
       await api(action,{...current(),note});
       if(selected?.id===id){
@@ -2474,7 +2497,9 @@
         if(action==='done' && !unsaved())resetDetail();
         else if(action==='undo')$('note').value=selected.note;
       }
-      await refresh();flash(action==='done'?'Updated Today. Source unchanged.':action==='undo'?'Note restored.':'Note saved.');
+      await refresh();
+      flash(action==='done'?(archiving?'Archived in Today. Source unchanged.':'Restored to Today.'):action==='undo'?'Note restored.':'Note saved.');
+      if(archiving)celebrate();
     }catch(e){if(selected?.id===id)$('outdated').hidden=false;throw e;}
   }
   on('saveNote',()=>edit('note'));on('undo',()=>edit('undo'));on('done',()=>edit('done'));

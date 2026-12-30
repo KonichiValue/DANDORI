@@ -18,7 +18,7 @@
 @property(copy) void (^resume)(void);
 @end
 typedef void (*Ready)(void);
-static Ready requestStop;
+static Ready requestStop, offerUpdate;
 static DDNDelegate *delegate;
 static id<DDNController> controller;
 
@@ -27,18 +27,10 @@ static id<DDNController> controller;
     if (!self.attached) return YES;
     // A registered service owns its deployment and could still be using
     // another build. An interactive update must not orphan its workspace.
-    if (!self.upgradeFound && NSApp.mainWindow) {
-        self.upgradeFound = YES;
-        NSAlert *alert = [NSAlert new];
-        alert.messageText = @"DANDORI has an update";
-        alert.informativeText = @"Open Settings → App updates and choose Update and restart. DANDORI checks the signed release and updates your app and background service together.";
-        [alert addButtonWithTitle:@"View release"];
-        [alert addButtonWithTitle:@"Later"];
-        [alert beginSheetModalForWindow:NSApp.mainWindow completionHandler:^(NSModalResponse result) {
-            if (result == NSAlertFirstButtonReturn)
-                [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/KonichiValue/DANDORI/releases/latest"]];
-        }];
-    }
+    // Hand managed offers to the workspace. Only the user's Update and
+    // restart action may start the signed, paired installer.
+    self.upgradeFound = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ offerUpdate(); });
     if (error) *error = [NSError errorWithDomain:@"app.dandori.native" code:1 userInfo:@{
         NSLocalizedDescriptionKey:@"Use the matching release for this background service."
     }];
@@ -57,7 +49,8 @@ static id<DDNController> controller;
 }
 @end
 
-int ddn_start(int attached, Ready onReady) {
+int ddn_start(int attached, Ready onReady, Ready onOffer) {
+    offerUpdate = onOffer;
     requestStop = onReady;
     NSBundle *bundle = NSBundle.mainBundle;
     NSDictionary *info = bundle.infoDictionary;
