@@ -605,7 +605,10 @@ async function ticketControls(older=false){
   assert.equal(get('ticketTags').children[0].dataset.priority,level);
   assert.equal(get('items').children[0].children[0].children[1].dataset.priority,level);
   assert.match(get('origin').textContent,/Waiting on Client/);
+  assert.equal(get('items').children[0].children[0].children[1].dataset.asanaColor,older?'blue':'red');
+  assert.equal(get('ticketTags').children[0].dataset.asanaColor,older?'blue':'red');
   ticket.priority='Other';ticket.section='Other';ticket.asana_url='';
+  ticket.priority_color='indigo';ticket.status_color='green';
   ticket.status_target='Ready for review';
   get('seeChanges').onclick();
   await settle();
@@ -614,6 +617,8 @@ async function ticketControls(older=false){
   assert.equal(get('ticketLink').children.length,0);
   assert.deepEqual(get('ticketTags').children.map(n=>n.textContent),['Priority: Other','Asana: In progress']);
   assert.equal(get('ticketTags').children[0].dataset.priority,'');
+  assert.equal(get('ticketTags').children[0].dataset.asanaColor,'indigo');
+  assert.equal(get('ticketTags').children[1].dataset.asanaColor,'green');
   assert.equal(get('changeSummary').children.some(n=>n.textContent==='Client requested Monday'),!older);
   assert.equal(calls.filter(a=>a==='activity').length,1);
   assert.ok(!calls.includes('asana'));

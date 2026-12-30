@@ -79,6 +79,16 @@ TypeScript reader is a separate comparison tool.
 - The schema stays compatible with the previous store. Run comparisons
   against disposable profiles. Keep live delivery data out of build inputs.
 
+## Publish a Mac update
+
+On a Mac with Xcode signing access, the existing Sparkle signing key and GitHub access, push the reviewed source to main first. Use a fresh staging path outside the checkout for each version.
+
+```sh
+python3 -B desktop/release_mac.py "$STAGING" --team "$TEAM" deliver --sparkle-archive "$SPARKLE_ARCHIVE" --sparkle-bin "$SPARKLE_BIN"
+```
+
+Add `--private-mirror OWNER/REPO NUMERIC_ID` for a private release mirror. The internal review branch stays separate. Add `--check-only` to compare the repository identities and main branch files without building or publishing. The full command pins the matching commits, builds once, submits to Apple, waits for notarization, signs and publishes the update, and verifies the public downloads. It uses the same protection against duplicate submissions as `resume`. Xcode and Keychain may still require sign-in or approval.
+
 ## Resume a Mac release
 
 Ticket edits, new comments and sync results use the running service. Batch application code changes into a tested release. From a clean checkout, use a fresh private staging path outside the checkout for each new build.

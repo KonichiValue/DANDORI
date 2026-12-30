@@ -71,6 +71,8 @@ class Promotion(unittest.TestCase):
         if repo == path:
             return dict(full_name=repo, id=identity, visibility=visibility,
                         permissions={"push": True}, archived=False)
+        if path.endswith("/commits/main"):
+            return {"sha": self.versions[i]}
         if path.endswith("/releases?per_page=100"):
             return [copy.deepcopy(self.rows[repo])] if repo in self.rows else []
         if "/git/matching-refs/tags/" in path:
@@ -100,6 +102,28 @@ class Promotion(unittest.TestCase):
     def ship(self):
         with patch("builtins.print"):
             mac.ship(self.work, self.team, self.work, self.versions)
+
+    def test_deliver_builds_once_and_uses_one_signed_package(self):
+        private = ("sample/private-app", 1234, "private")
+        self.repos[1] = private[0]
+        with patch.object(mac, "CHANNELS", (mac.CHANNELS[0], private)), patch("builtins.print"), \
+                patch.object(mac, "resume", return_value=self.work / mac.APP) as build:
+            mac.deliver(self.work, self.team, None, self.work, (private[0], "1234"))
+        build.assert_called_once()
+        self.prepare.assert_called_once()
+        self.download.assert_called_once()
+        self.assertEqual(list(self.rows), self.repos)
+
+    def test_deliver_preflight_cannot_submit_or_publish(self):
+        with patch.object(mac, "resume") as build, patch("builtins.print"):
+            mac.deliver(self.work, self.team, None, self.work, check_only=True)
+            with self.assertRaises(ValueError):
+                mac.deliver(self.work, self.team, None, self.work, (self.repos[1], "123"))
+            with patch.object(mac, "source_commit", side_effect=ValueError("different source")), self.assertRaises(ValueError):
+                mac.deliver(self.work, self.team, None, self.work)
+        build.assert_not_called()
+        self.prepare.assert_not_called()
+        self.assertFalse(self.calls)
 
     def test_public_only_never_touches_a_mirror(self):
         with patch("builtins.print"):

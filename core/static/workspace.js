@@ -361,7 +361,7 @@
     const action=waits?'Follow up':j.state==='hold'?'Revisit':'Due';
     const timing=day ? action+(day===state.today?' today':day<state.today?' overdue · '+targetDate(day):' '+targetDate(day)) :
       j.action_today?'Today':j.state==='hold'?j.hold?.until:'';
-    return {key:'job-'+id,job:id,task:j,item,ref:t.ref,priority:t.priority,title:j.title||t.title_en||t.ref,
+    return {key:'job-'+id,job:id,task:j,item,ref:t.ref,priority:t.priority,priorityColor:t.priority_color,title:j.title||t.title_en||t.ref,
       meta:[jobNumber(id),t.ref,waits?.who?'Waiting on '+waits.who:jobStates[j.state]||j.state],
       sub:[timing,j.after?'After #'+j.after:'',item?.draft_count?(j.state==='hold'?'Draft on hold':'Draft ready'):'',progress(j)],
       search:[t.title_en,t.title_ja,t.status,j.urgency,item?.summary]};
@@ -381,10 +381,11 @@
     if(['priority','high priority','high','p1','優先'].includes(name))return 'high';
     return '';
   }
-  function priorityChip(value,level){
+  function priorityChip(value,level,color){
     const text=/priority/i.test(value)?value:'Priority: '+value;
     const chip=el('span',text,'priorityChip');
     chip.dataset.priority=level;
+    chip.dataset.asanaColor=color || (level==='top'?'red':level==='high'?'blue':'');
     return chip;
   }
   function card(row){
@@ -396,7 +397,7 @@
     const level=priorityLevel(row.priority);
     if(row.job)b.dataset.job=row.job;else delete b.dataset.job;
     b.dataset.state=statusOf(row);b.dataset.tone=row.tone||'';
-    const sig=JSON.stringify([row.title,meta,sub,preview,info?.label,info?.at,row.priority]);
+    const sig=JSON.stringify([row.title,meta,sub,preview,info?.label,info?.at,row.priority,row.priorityColor]);
     if(b.dataset.sig!==sig){
       b.dataset.sig=sig;
       b.className='item'+(row.item && fresh(row.item)?' fresh':'');
@@ -414,7 +415,7 @@
       }
       const head=el('small',level?'':meta,'rowMeta');
       if(level){
-        head.append(el('span',meta),priorityChip(row.priority,level));
+        head.append(el('span',meta),priorityChip(row.priority,level,row.priorityColor));
       }
       b.replaceChildren(head,copy);
       nodes.set(row.key,b);
@@ -519,7 +520,7 @@
     const slot=ticketView.meetingSlot(desk.script,desk.sessions);
     const rows=[...desk.tickets]
       .sort((a,b)=>(a.order??Infinity)-(b.order??Infinity))
-      .map(t=>({key:'ticket-'+t.ref,ref:t.ref,priority:t.priority,title:t.title_en||t.title_ja||t.ref,
+      .map(t=>({key:'ticket-'+t.ref,ref:t.ref,priority:t.priority,priorityColor:t.priority_color,title:t.title_en||t.title_ja||t.ref,
         meta:[t.ref,t.has_script?slot.warning || (t.stale?'Review changes':'Script ready'):'No script yet',
           t.has_script?slot.label:''],
         sub:[state.changeLabels?.[t.ref]||"",t.status,progress(t)],search:[t.title_ja,...t.jobs.map(j=>jobNumber(j.id))]}));
@@ -581,7 +582,7 @@
         if(t.completed&&!primary)continue;
         const change=state.changeLabels?.[t.ref];
         const drafts=t.jobs.reduce((n,j)=>n+(j.draft_count||0),0);
-        rows.push({key:'work-ticket-'+t.ref,ref:t.ref,priority:t.priority,title:t.title_en||t.title_ja||t.ref,task:primary,
+        rows.push({key:'work-ticket-'+t.ref,ref:t.ref,priority:t.priority,priorityColor:t.priority_color,title:t.title_en||t.title_ja||t.ref,task:primary,
           meta:[t.ref,primary?jobStates[primary.state]:'Tracking',t.status,drafts?drafts+(drafts===1?' draft':' drafts'):''],
           sub:[change,primary?.action_today?'Due today':'',primary?.title,progress(t)],
           search:[t.title_ja,t.priority,...t.jobs.map(j=>jobNumber(j.id)+' '+j.title)],
@@ -2363,10 +2364,11 @@
     tags.replaceChildren();facts.replaceChildren();link.replaceChildren();
     ticketView.link(link,ticket.asana_url,'Open in Asana');
     // The job state already appears next to the job number in the header.
-    if(ticket.priority)tags.append(priorityChip(ticket.priority,priorityLevel(ticket.priority)));
+    if(ticket.priority)tags.append(priorityChip(ticket.priority,priorityLevel(ticket.priority),ticket.priority_color));
     if(link.children.length || ticket.status || ticket.completed){
       const chip=el('span','Asana: '+(ticket.completed?'Completed':ticket.status||'No status'));
       if(ticket.completed)chip.dataset.state='done';
+      else if(ticket.status_color)chip.dataset.asanaColor=ticket.status_color;
       tags.append(chip);
     }
     if(ticket.section && ticket.section!==ticket.status && ticket.section!==ticket.priority){

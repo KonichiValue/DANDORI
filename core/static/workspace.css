@@ -431,12 +431,30 @@ button[data-sort-group]{-webkit-user-select:none;user-select:none}
 #ticketFacts{font-size:var(--meta-size);color:var(--muted);column-gap:18px}
 #ticketFacts>span{min-width:0;max-width:100%}
 #statusReview{justify-self:start}
-.priorityChip[data-priority=top]{--chip-ink:#fff;--chip-bg:#b31b43}
-.priorityChip[data-priority=high]{--chip-ink:#804103;--chip-bg:#ffe6b1}
-:root:is([data-theme=dark],[data-theme=yoru]) .priorityChip[data-priority=top]{--chip-ink:#370c1c;--chip-bg:#ff9db4}
-:root:is([data-theme=dark],[data-theme=yoru]) .priorityChip[data-priority=high]{--chip-ink:#ffdb8c;--chip-bg:#503919}
+/* Asana field colors are independent of the local action (To do, Waiting, etc.). */
+[data-asana-color=red]{--asana:#e8384f}
+[data-asana-color=orange]{--asana:#fd612c}
+[data-asana-color=yellow-orange]{--asana:#fd9a00}
+[data-asana-color=yellow]{--asana:#d9b200}
+[data-asana-color=yellow-green]{--asana:#8fbf21}
+[data-asana-color=green]{--asana:#4fbf5c}
+[data-asana-color=blue-green]{--asana:#2fb59c}
+[data-asana-color=aqua]{--asana:#20aaea}
+[data-asana-color=blue]{--asana:#4186e0}
+[data-asana-color=indigo]{--asana:#7a6ff0}
+[data-asana-color=purple]{--asana:#aa62e3}
+[data-asana-color=magenta]{--asana:#d94fd9}
+[data-asana-color=hot-pink]{--asana:#ea4e9d}
+[data-asana-color=pink]{--asana:#f27a9b}
+[data-asana-color=cool-gray]{--asana:#8da3a6}
+[data-asana-color]:not([data-asana-color=""]){
+  --chip-ink:color-mix(in srgb,var(--asana,var(--muted)) 22%,var(--fg));
+  --chip-bg:color-mix(in srgb,var(--asana,var(--muted)) 21%,var(--paper));
+}
+#ticketTags [data-asana-color]:not(.priorityChip)::before{content:"";display:inline-block;width:.62em;height:.62em;
+  border-radius:50%;margin-inline-end:.4em;background:var(--asana,var(--muted))}
 .priorityChip:not([data-priority=""])::before{content:"";display:inline-block;width:.83em;height:.92em;
-  margin-inline-end:.36em;background:currentColor;vertical-align:-.1em;
+  margin-inline-end:.36em;background:var(--asana,currentColor);vertical-align:-.1em;
   clip-path:polygon(0 0,100% 0,77% 32%,100% 64%,15% 64%,15% 100%,0 100%)}
 #ticketTools {justify-content:flex-start;flex-wrap:wrap;margin:10px 0;gap:7px}
 #ticketTools button,#statusReview,#changeSummary button {padding:7px 10px;font-size:var(--meta-size)}

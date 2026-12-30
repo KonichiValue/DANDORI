@@ -431,6 +431,21 @@ def _find_tickets(s, body):
     return {"revision": rev, "matches": hits}
 
 
+def _asana_colors(result):
+    """Only expose palette tokens for labels present on this view."""
+    priorities = settings.section("asana").get("priority_colors")
+    colors = priorities if isinstance(priorities, dict) else {}
+    ticket = result.get("ticket")
+    for row in [ticket] if ticket else result.get("tickets", []):
+        color = colors.get(str(row.get("priority") or "").strip())
+        if isinstance(color, str) and re.fullmatch("[a-z-]{1,24}", color):
+            row["priority_color"] = color
+    if ticket:
+        status = settings.asana_status_color(str(ticket.get("status") or "").strip())
+        if status:
+            ticket["status_color"] = status
+
+
 def _delivery(s, body):
     import render
     ref = body.get("ref")
@@ -460,6 +475,7 @@ def _delivery(s, body):
             raise
         s.shadow(s.path.parent / "board.json")
         result = s.ticket_view(sig, ref, today, room, offset)
+    _asana_colors(result)
     if room == "week":
         _calendar_week(s, result, sig)
     if ref and (ticket := result.get("ticket")):

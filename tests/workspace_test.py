@@ -438,6 +438,17 @@ class Workspace(unittest.TestCase):
         with patch.object(self.s, "ticket_view", side_effect=change):
             self.assertEqual(app.dispatch({"action":"delivery", "ref":"READ-GAP", "revision":previous["revision"]})[0],409)
 
+    def test_colors_follow_project_without_exporting_its_settings(self):
+        cfg = {"priority_colors": {"Priority": "blue", "Other": "indigo", "Invalid": "url(test)"},
+               "status_field": {"options": {"Review": {"color": "green", "gid": "private"}}}}
+        result = {"tickets": [{"priority": "Priority "}, {"priority": "Invalid"}]}
+        detail = {"ticket": {"priority": "Other", "status": "Review"}}
+        with patch.object(settings, "section", return_value=cfg):
+            app._asana_colors(result)
+            app._asana_colors(detail)
+        self.assertEqual(result["tickets"], [{"priority": "Priority ", "priority_color": "blue"}, {"priority": "Invalid"}])
+        self.assertEqual(detail["ticket"], dict(priority="Other", status="Review", priority_color="indigo", status_color="green"))
+
     def test_text_size_is_optional_and_bounded(self):
         for rev, size in enumerate(("small", "standard", "large"), 1):
             self.s.configure(dict(DEFAULTS, textSize=size), rev, 0)

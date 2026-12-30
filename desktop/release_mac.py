@@ -118,6 +118,7 @@ def resume(work, team, sdk):
             delay = min(120, delay * 2)
     release.verify_signed.verify(app, team)
     print(f"Verified {app}", flush=True)
+    return app
 
 
 def gh(*args):
@@ -264,6 +265,42 @@ def ship(work, team, signer, refs, *, public_only=False):
     targets = [(repository(channel), ref) for channel, ref in zip(channels, refs)]
     for repo, ref in targets:
         source_commit(repo, ref)
+    publish_verified(work, team, signer, app, targets)
+
+
+def release_targets(mirror=None):
+    """Resolve and pin matching release branches before any Apple submission."""
+    channels = [CHANNELS[0]]
+    if mirror:
+        name, identity = mirror
+        require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name)
+                and all(part not in (".", "..") for part in name.split("/"))
+                and identity.isdecimal() and int(identity) > 0, "Expected a private repository and numeric ID.")
+        channels.append((name, int(identity), "private"))
+    targets = []
+    for channel in channels:
+        repo = repository(channel)
+        ref = api(repo + "/commits/main")["sha"]
+        source_commit(repo, ref)
+        targets.append((repo, ref))
+    return targets
+
+
+def deliver(work, team, sdk, signer, mirror=None, check_only=False):
+    targets = release_targets(mirror)
+    for repo, ref in targets:
+        print(f"Matched {repo} at {ref}", flush=True)
+    if check_only:
+        return
+    app = resume(work, team, sdk)
+    # Verify again against the frozen bundle inputs in case the checkout changed
+    # during notarization. Never resolve a moving branch a second time.
+    for repo, ref in targets:
+        source_commit(repo, ref)
+    publish_verified(work, team, signer, app, targets)
+
+
+def publish_verified(work, team, signer, app, targets):
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         assets = release.prepare(app, team, signer, Path(tmp) / "assets")
         version = settings.version()
@@ -292,6 +329,11 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     for action in ("prepare", "submit", "resume"):
         actions.add_parser(action).add_argument("--sparkle-archive", type=Path, required=True)
+    deliver_cmd = actions.add_parser("deliver", help="Build, notarize, sign and publish using matching main branches")
+    deliver_cmd.add_argument("--sparkle-archive", type=Path, required=True)
+    deliver_cmd.add_argument("--sparkle-bin", type=Path, required=True)
+    deliver_cmd.add_argument("--private-mirror", nargs=2, metavar=("OWNER/REPO", "ID"))
+    deliver_cmd.add_argument("--check-only", action="store_true", help="Only verify release repositories and source files")
     actions.add_parser("upload")
     actions.add_parser("verify")
     cmd = actions.add_parser("publish")
@@ -313,6 +355,8 @@ def main():
             "Choose a private staging folder outside the source tree.")
     if args.action == "verify-public":
         return verify_public(args.assets, args.commit)
+    if args.action == "deliver":
+        return deliver(work, args.team, args.sparkle_archive, args.sparkle_bin, args.private_mirror, args.check_only)
     if args.action == "resume":
         return resume(work, args.team, args.sparkle_archive)
     if args.action in ("prepare", "submit"):

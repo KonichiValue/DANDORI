@@ -4,7 +4,7 @@
 
 **A desktop workspace for the work between meetings.** Open Today to see what needs your attention, who owes you a reply and what to say on the next call. You can start with a single local task. Connect a delivery board when you need ticket history, prepared replies, bilingual scripts and milestones.
 
-**Stable download · 2.1.3 · Build 24**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.1.3/DANDORI-2.1.3-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.1.3)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
+**Stable download · 2.1.4 · Build 25**  ·  [Download for Mac](https://github.com/KonichiValue/DANDORI/releases/download/v2.1.4/DANDORI-2.1.4-notarized.zip)  ·  [Release details](https://github.com/KonichiValue/DANDORI/releases/tag/v2.1.4)  ·  [Connector guide](CONNECTORS.md)  ·  [Build from source](desktop/README.md)
 
 ![Today shows the pickup task, draft and checklist beside a queue of red, blue and amber jobs.](.github/guide/today.png)
 
@@ -20,7 +20,7 @@ Use **✦ Ask DANDORI** to ask about a ticket in place. Choose **Share with [app
 
 ### New Mac installation
 
-1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.1.3-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
+1. On an **Apple silicon Mac running macOS 12 or later**, download `DANDORI-2.1.4-notarized.zip` from the release above. The XML file is the signed update feed. GitHub’s source archives are for developers.
 2. Double-click the ZIP in Finder. Drag **DANDORI.app** into Applications, then launch it from there. Keep the installed copy in one place so that your Dock shortcut continues to work.
 3. Confirm that you see **Make DANDORI yours** or your existing workspace. Open the gear and scroll to **App updates** to check the installed version.
 
